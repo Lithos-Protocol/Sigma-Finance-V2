@@ -333,7 +333,10 @@ object ExchangeCommands {
     if (offers.isEmpty) println("No lend offers.")
     offers.foreach { o =>
       val m = o.market
-      println(s"Offer ${o.box.id}  (${m})")
+      println(s"Offer ${o.box.id}  (${m})" + (if (o.legacy) "  [LEGACY]" else ""))
+      if (o.legacy)
+        println("  NOTE: legacy LendOffer contract (deprecated); still fillable, cancellable and refundable, " +
+          "or cancel and recreate with `create-offer` to migrate to the current contract")
       println(s"  capital ${Units.amount(o.capital, m)} at a simple yield per 262800 blocks of ${o.curve.describe}, or better; " +
         s"bonds maturing in ${o.minBlocks} to ${o.maxBlocks} blocks; minimum price ${Units.amount(o.minPrice, m)}")
       println(s"  oracle-rule bonds at a ratio of at least ${Units.percent(o.floorBps)}, oracle at most ${o.maxAge} blocks old")

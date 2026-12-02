@@ -32,8 +32,13 @@ trait StandardOffers extends AppBase { self: StandardApp =>
 
   import StandardProtocol._
 
-  def offers(): Seq[StdOffer] =
-    decoded(nodeApi.unspentByTemplateHash(Base16.encode(protocol.offerTemplateHash))).flatMap(protocol.asOffer)
+  def offers(): Seq[StdOffer] = {
+    val hashes = (protocol.offerTemplateHash +: protocol.legacyOfferTemplateHashes).map(Base16.encode).distinct
+    val seen = scala.collection.mutable.HashSet.empty[String]
+    hashes.flatMap(h => decoded(nodeApi.unspentByTemplateHash(h)))
+      .filter(b => seen.add(b.id.toString))
+      .flatMap(protocol.asOffer)
+  }
 
   // ═══ CREATE, CANCEL, REFUND ═══════════════════════════════════════════════
 

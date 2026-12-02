@@ -689,4 +689,201 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
     plain.calls.map(_._1) shouldBe Seq("/blockchain/box/unspent/byTokenId/ab", "/blockchain/box/byId/cd")
     plain.calls.head._2.keySet should not contain "includeUnconfirmed"
   }
+
+  // ═══ LEGACY LEND OFFERS ═══════════════════════════════════════════════════
+
+  private def legacyErgOffer(w: World, owner: ErgoProver, value: Long = erg("20"), expiry: Option[Long] = None,
+                             auctionExpiry: Long = 0L, delivery: Option[OfferDelivery] = None): UTXO = {
+    val (fractional, meta, mint) = delivery match {
+      case None => (Seq.empty[Long], textsValue(), Array.empty[Byte])
+      case Some(OfferDelivery(t)) =>
+        val standard = StandardMetadata.shares(Market.Erg, t.auction, None)
+        (t.longs, textsValue(t.metadata(standard): _*),
+          if (t.auction.isDefined) protocol.market(Market.Erg).dutchMint.hashedPropBytes else protocol.contracts.fractionalMint.hashedPropBytes)
+    }
+    UTXO(StandardPins.legacyOffers(Market.Erg), value, Seq.empty,
+      Seq(bytesValue(hashOf(tree(owner).ergoTree)),
+        longsValue(1000L, 1L, 262800L, fee, reserve, 13000L, expiry.getOrElse(w.h + 500L), 1L, 30L, 0L, auctionExpiry),
+        bytesValue(protocol.market(Market.Erg).policy.hashedValueBytes),
+        longsValue(fractional: _*), meta, bytesValue(mint)))
+  }
+
+  private def legacySigUsdOffer(w: World, owner: ErgoProver, capital: Long = 1000L, fees: Long = erg("0.5"),
+                                expiry: Option[Long] = None): UTXO = {
+    val spend = fees - MinBox - fee
+    val reward = erg("0.2")
+    UTXO(StandardPins.legacyOffers(Market.SigUsd), fees, Seq(Token(SigUsd, capital)),
+      Seq(bytesValue(hashOf(tree(owner).ergoTree)),
+        longsValue(0L, 1L, 262800L, fee, reserve, 13000L, expiry.getOrElse(w.h + 500L), 1L, 30L, 0L, 0L,
+          capital, spend, 100L, reward),
+        bytesValue(protocol.market(Market.SigUsd).policy.hashedValueBytes),
+        longsValue(), textsValue(), bytesValue(Array.empty[Byte])))
+  }
+
+  property("legacy lend offers: asOffer, namedScriptRegister, nameOf, offers() and listOffers recognize both canonical and legacy trees while createOffer builds only canonical") {
+    val legacyErg = StandardPins.legacyOffers(Market.Erg)
+    val legacySig = StandardPins.legacyOffers(Market.SigUsd)
+    scorex.util.encode.Base16.encode(legacyErg.hashedPropBytes) shouldBe "5fac97abf7d708d6e83b0600404fbd0b0ff33466afb134fb09713f08bdbd1844"
+    scorex.util.encode.Base16.encode(legacySig.hashedPropBytes) shouldBe "314a145830e112d22cc1dc58a5cef3f59a2a771138324e23f8f2ce908b71437e"
+    scorex.util.encode.Base16.encode(protocol.legacyOfferTemplateHash) shouldBe "73daef976f7574a8fd350bd804f593eea14577faa6747959aad6efdf3f00b686"
+    templateHash(legacyErg.ergoTree).toSeq shouldBe templateHash(legacySig.ergoTree).toSeq
+    protocol.offerTemplateHash.toSeq should not be protocol.legacyOfferTemplateHash.toSeq
+
+    Market.all.foreach { m =>
+      val canonicalTree = protocol.market(m).offer.ergoTree
+      val legacyTree = StandardPins.legacyOffers(m).ergoTree
+      sameTree(canonicalTree, legacyTree) shouldBe false
+      protocol.namedScriptRegister(canonicalTree) shouldBe Some(4)
+      protocol.namedScriptRegister(legacyTree) shouldBe Some(4)
+      protocol.nameOf(canonicalTree) shouldBe Some(s"ZC_Standard_LendOffer $m")
+      protocol.nameOf(legacyTree) shouldBe Some(s"ZC_Standard_LendOffer $m (legacy)")
+    }
+
+    withCtx { ctx =>
+      val w = new World(ctx)
+      val (e, o) = (executor(ctx), other(ctx))
+      w.fund(e, erg("1"))
+      w.fund(o, erg("30"), Token(SigUsd, 2000L))
+
+      // createOffer MUST build only under the NEW canonical LendOffer trees.
+      val createdErg = w.app(o).createOffer(offerSpec(w))
+      sameTree(createdErg.tx.getOutputs.get(0).getErgoTree, protocol.market(Market.Erg).offer.ergoTree) shouldBe true
+      sameTree(createdErg.tx.getOutputs.get(0).getErgoTree, legacyErg.ergoTree) shouldBe false
+      w.run(o, createdErg)
+
+      val createdSig = w.app(o).createOffer(offerSpec(w).copy(market = Market.SigUsd, capital = 1000L, fees = erg("0.5"), yieldBps = 0L))
+      sameTree(createdSig.tx.getOutputs.get(0).getErgoTree, protocol.market(Market.SigUsd).offer.ergoTree) shouldBe true
+      sameTree(createdSig.tx.getOutputs.get(0).getErgoTree, legacySig.ergoTree) shouldBe false
+      w.run(o, createdSig)
+
+      // Seed both legacy ERG and SigUSD offers alongside the canonical ones.
+      val oldErg = w.seedFrom(o, legacyErgOffer(w, o))
+      val oldSig = w.seedFrom(o, legacySigUsdOffer(w, o))
+      protocol.asOffer(oldErg).map(x => (x.market, x.legacy)) shouldBe Some((Market.Erg, true))
+      protocol.asOffer(oldSig).map(x => (x.market, x.legacy)) shouldBe Some((Market.SigUsd, true))
+
+      val scanned = w.app(e).offers()
+      scanned.size shouldBe 4
+      scanned.filter(_.legacy).map(_.box.id).toSet shouldBe Set(oldErg.id, oldSig.id)
+      scanned.filterNot(_.legacy).map(_.market).toSet shouldBe Set(Market.Erg, Market.SigUsd)
+
+      // Listing marks legacy offers with [LEGACY] and leaves canonical ones unmarked.
+      val out = new java.io.ByteArrayOutputStream()
+      scala.Console.withOut(out) {
+        ExchangeCommands.dispatch(w.app(e), Args.parse(Args.tokenize("offers")), _ => false)
+      }
+      val listing = out.toString("UTF-8")
+      listing should include(s"Offer ${oldErg.id}  (ERG)  [LEGACY]")
+      listing should include(s"Offer ${oldSig.id}  (SigUSD)  [LEGACY]")
+      scanned.filterNot(_.legacy).foreach { c =>
+        listing should include(s"Offer ${c.box.id}  (${c.market})")
+        listing should not include s"Offer ${c.box.id}  (${c.market})  [LEGACY]"
+      }
+    }
+  }
+
+  property("legacy lend offers: cancel, expiry refund, pack, matchOrder, matchAsk, Var(64) disclosure and batch chaining all succeed and preserve the legacy tree on continuations") {
+    withCtx { ctx =>
+      val w = new World(ctx)
+      val (b, l, e, o) = (borrower(ctx), lender(ctx), executor(ctx), other(ctx))
+      w.fund(b, erg("80"), Token(collateralToken, 300L))
+      w.fund(l, erg("30"), Token(SigUsd, 1000L))
+      w.fund(e, erg("2"))
+      w.fund(o, erg("10"), Token(SigUsd, 1000L))
+      w.oracle(500000000L, w.h)
+
+      val legacyErgTree = StandardPins.legacyOffers(Market.Erg).ergoTree
+      val legacySigTree = StandardPins.legacyOffers(Market.SigUsd).ergoTree
+
+      // 1. Cancel legacy ERG and SigUSD offers.
+      val toCancelErg = w.seedFrom(o, legacyErgOffer(w, o, value = erg("3")))
+      val toCancelSig = w.seedFrom(o, legacySigUsdOffer(w, o, capital = 500L))
+      val oErg0 = w.nano(o)
+      val oSig0 = w.tokens(o).getOrElse(SigUsd, 0L)
+      w.run(o, w.app(o).cancelOffer(toCancelErg.id.toString))
+      w.run(o, w.app(o).cancelOffer(toCancelSig.id.toString))
+      w.nano(o) shouldBe oErg0 + erg("3") + erg("0.5") - 2L * Parameters.MinFee
+      w.tokens(o).get(SigUsd) shouldBe Some(oSig0 + 500L)
+
+      // 2. Refund expired legacy ERG offer directly and pack expired legacy SigUSD offer.
+      val expErg = w.seedFrom(o, legacyErgOffer(w, o, value = erg("2"), expiry = Some(w.h.toLong)))
+      val expSig = w.seedFrom(o, legacySigUsdOffer(w, o, capital = 400L, expiry = Some(w.h.toLong)))
+      w.app(e).batchScan().work.flatMap(_.packBox).toSet shouldBe Set(expErg.id.toString, expSig.id.toString)
+      val oErg1 = w.nano(o)
+      val oSig1 = w.tokens(o).getOrElse(SigUsd, 0L)
+      w.run(e, w.app(e).refundOffer(expErg.id.toString))
+      w.run(e, w.app(e).pack(Seq(expSig.id.toString)))
+      w.nano(o) shouldBe oErg1 + erg("2") - fee + erg("0.5") - fee
+      w.tokens(o).get(SigUsd) shouldBe Some(oSig1 + 400L)
+
+      // 3. Partial-fill matchOrder on a legacy ERG offer delivering shares: preserves legacy tree AND discloses owner in Var(64).
+      val shareDelivering = w.seedFrom(o, legacyErgOffer(w, o, value = erg("20"),
+        delivery = Some(OfferDelivery(ShareTerms(pullFee = fee, mintFee = fee)))))
+      w.run(b, w.app(b).createOrder(oracleLoan(w, 40L, repayment = erg("6"))))
+      w.run(b, w.app(b).createOrder(oracleLoan(w, 50L, repayment = erg("6.5"))))
+      val better = w.app(e).orders().find(_.repayment == erg("6.5")).get
+      val preparedOrderMatch = w.app(e).matchOrder(shareDelivering.id.toString, better.box.id.toString)
+      preparedOrderMatch.notes.exists(_.contains("discloses 1 script")) shouldBe true
+      val filledTx = w.run(e, preparedOrderMatch)
+      w.disclosed(filledTx.getId, e) shouldBe Seq(tree(o).ergoTree.bytes.toSeq)
+      val ergCont1 = w.app(e).offers().loneElement
+      ergCont1.legacy shouldBe true
+      sameTree(ergCont1.box.input.getErgoTree, legacyErgTree) shouldBe true
+
+      // Batch chaining finds the legacy continuation (and its Var(64)-disclosed owner) and fills the second order.
+      val batchLog = w.app(e).runBatch(w.runner(e))
+      batchLog.exists { case (cmd, ok) => ok && cmd.startsWith(s"match-offer ${ergCont1.box.id} --order ") } shouldBe true
+      val ergCont2 = w.app(e).offers().loneElement
+      ergCont2.legacy shouldBe true
+      sameTree(ergCont2.box.input.getErgoTree, legacyErgTree) shouldBe true
+      w.run(o, w.app(o).cancelOffer(ergCont2.box.id.toString))
+
+      // 4. Partial-fill matchAsk on a legacy ERG offer buying a whole bond unit AND partial Selective shares.
+      val shareBuyer = w.seedFrom(o, legacyErgOffer(w, o, value = erg("20"), auctionExpiry = 2160L))
+      val bond1 = w.liveBond(oracleLoan(w, 30L), l)
+      w.run(l, w.app(l).sell(bond1.asset.toString, 1L, Market.Erg, FixedPrice(erg("5.2")), Some(1L), w.h + 100L, erg("0.002")))
+      val unitAsk = w.app(e).asks().loneElement
+      w.run(e, w.app(e).matchAsk(shareBuyer.id.toString, unitAsk.box.id.toString, None))
+      w.tokens(o).get(bond1.asset) shouldBe Some(1L)
+      val afterUnitAsk = w.app(e).offers().loneElement
+      afterUnitAsk.legacy shouldBe true
+      sameTree(afterUnitAsk.box.input.getErgoTree, legacyErgTree) shouldBe true
+
+      val bond2 = w.liveBond(oracleLoan(w, 60L), l)
+      w.run(l, w.app(l).fractionalize(bond2.asset.toString,
+        ShareTerms(100L, fee, fee, auction = Some(AuctionTerms(15000L, 8000L, 720L, 2160L, StandardProtocol.SelectiveThreshold)))))
+      val req2 = w.app(e).shareRequests().find(_.bondAsset == bond2.asset).get
+      w.run(e, w.app(e).mintShares(req2.box.id.toString))
+      w.run(l, w.app(l).sell(req2.shareId.toString, 60L, Market.Erg, YieldPrice(100000L), Some(1L), w.h + 100L, erg("0.002")))
+      val shareAsk = w.app(e).asks().loneElement
+      w.run(e, w.app(e).matchAsk(afterUnitAsk.box.id.toString, shareAsk.box.id.toString, Some(40L)))
+      w.tokens(o).get(req2.shareId) shouldBe Some(40L)
+      val afterShareAsk = w.app(e).offers().loneElement
+      afterShareAsk.legacy shouldBe true
+      sameTree(afterShareAsk.box.input.getErgoTree, legacyErgTree) shouldBe true
+      w.run(o, w.app(o).cancelOffer(afterShareAsk.box.id.toString))
+
+      // 5. Partial-fill matchOrder and matchAsk on a legacy SigUSD offer preserve the legacy SigUSD tree.
+      val legacySig = w.seedFrom(o, legacySigUsdOffer(w, o, capital = 1000L))
+      w.run(b, w.app(b).createOrder(loan(Market.SigUsd, principal = 400L, repayment = 450L,
+        collateralErg = erg("10"), collateral = Seq.empty, rule = OracleChoice(15000L, 60L))(w)))
+      val sigOrder = w.app(e).orders().loneElement
+      w.run(e, w.app(e).matchOrder(legacySig.id.toString, sigOrder.box.id.toString))
+      val sigCont1 = w.app(e).offers().loneElement
+      sigCont1.legacy shouldBe true
+      sigCont1.market shouldBe Market.SigUsd
+      sigCont1.capital shouldBe 600L
+      sameTree(sigCont1.box.input.getErgoTree, legacySigTree) shouldBe true
+
+      val sigBond = w.liveBond(loan(Market.SigUsd, principal = 400L, repayment = 500L,
+        collateralErg = erg("10"), collateral = Seq.empty, rule = OracleChoice(15000L, 60L))(w), l)
+      w.run(l, w.app(l).sell(sigBond.asset.toString, 1L, Market.SigUsd, FixedPrice(400L), Some(1L), w.h + 100L, erg("0.002")))
+      val sigAsk = w.app(e).asks().find(_.market == Market.SigUsd).get
+      w.run(e, w.app(e).matchAsk(sigCont1.box.id.toString, sigAsk.box.id.toString, None))
+      val sigCont2 = w.app(e).offers().loneElement
+      sigCont2.legacy shouldBe true
+      sigCont2.capital shouldBe 200L
+      sameTree(sigCont2.box.input.getErgoTree, legacySigTree) shouldBe true
+    }
+  }
 }

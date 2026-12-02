@@ -123,4 +123,78 @@ class ZcStandardOfferIsolationSpec extends AnyPropSpec with ZcStandardSpecBase {
       }
     }
   }
+
+  property("secondary plain delivery requires empty R4") {
+    withCtx { ctx =>
+      val f = flow(ctx, ErgBond)
+      val fill = filled(f)
+      val state = spendOutput(fill, 1)
+      val market = marketOf(ctx, ErgBond)
+      val request = inputAt(UTXO(market.dutchMint, 6000000L, Seq(Token(f.asset, 1L)),
+        eip4() ++ Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(1000L, 2000000L, 2000000L, 15000L, 10000L, 300L, 500L, 100L),
+          textsValue("Shares", "Bond shares", "0"))), ctx, 10)
+      val ownerHash = hashOf(lenderTree(ctx))
+      val execTree = Contract(executor(ctx).getAddress.toErgoContract.getErgoTree)
+      val execHash = hashOf(execTree)
+
+      val expiredAsk = UTXO(market.saleOrder, minBox, Seq(Token(request.id, 100L)),
+        Seq(bytesValue(ownerHash), longsValue(1000000L, 1L, 1L, f.height + 10L)))
+      val offer = UTXO(market.offer, 20L * Parameters.OneErg, Seq.empty[Token],
+        Seq(bytesValue(ownerHash),
+          longsValue(0L, 1L, 100000L, batchingFee, f.fee, 13000L, f.height + 5000L, 1L, 30L, 0L, 1000000L),
+          bytesValue(alwaysTrue(ctx).hashedValueBytes), longsValue(), textsValue(), bytesValue(Array.emptyByteArray)))
+      val otherSale = UTXO(execTree, minBox, Seq(Token(request.id, 1L)), Seq(bytesValue(execHash)))
+
+      val expiredAskIn = inputAt(expiredAsk, ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0))
+      val otherSaleIn = inputAt(otherSale, ctx, 1)
+      val paid = 50000000L
+      val offerIn = inputAt(offer, ctx, 2)
+        .withCtxVar(0.toByte, ErgoValue.of(2))
+        .withCtxVar(1.toByte, liqVar(alwaysTrue(ctx)))
+        .withCtxVar(2.toByte, ErgoValue.of(1))
+        .withCtxVar(3.toByte, ErgoValue.of(0))
+        .withCtxVar(4.toByte, bytesValue(f.orderIn.bytes))
+        .withCtxVar(5.toByte, ErgoValue.of(0))
+        .withCtxVar(6.toByte, bytesValue(request.bytes))
+        .withCtxVar(7.toByte, ErgoValue.of(1))
+
+      val taggedBox = UTXO(lenderTree(ctx), minBox, Seq(Token(request.id, 100L)),
+        Seq(bytesValue(expiredAskIn.id.getBytes), bytesValue(Array.emptyByteArray),
+          bytesValue(Array.emptyByteArray), bytesValue(offerIn.id.getBytes)))
+      val otherPayout = UTXO(execTree, paid, Seq.empty[Token],
+        Seq(bytesValue(otherSaleIn.id.getBytes), ErgoValue.of(100L)))
+      val offerNext = offerSuccessor(offer.subValue(batchingFee + minBox + paid), offerIn.id)
+      val keepShare = UTXO(execTree, minBox, Seq(Token(request.id, 1L)))
+
+      accepts(executor(ctx), buildAt(ctx, f.height + 20, Seq(expiredAskIn, funding(ctx, executor(ctx), 9)),
+        Seq(taggedBox), executor(ctx).getAddress))
+
+      val combinedTx = buildAt(ctx, f.height + 20,
+        Seq(expiredAskIn, otherSaleIn, offerIn, funding(ctx, executor(ctx), 8)),
+        Seq(taggedBox, otherPayout, offerNext, keepShare),
+        executor(ctx).getAddress, Seq(state))
+      rejectsAtSigning(executor(ctx), combinedTx)
+
+      val realDelivery = UTXO(lenderTree(ctx), minBox, Seq(Token(request.id, 100L)),
+        Seq(bytesValue(Array.emptyByteArray), bytesValue(Array.emptyByteArray),
+          bytesValue(Array.emptyByteArray), bytesValue(offerIn.id.getBytes)))
+      val realSale = UTXO(execTree, minBox, Seq(Token(request.id, 100L)), Seq(bytesValue(execHash)))
+      val realSaleIn = inputAt(realSale, ctx, 1)
+      val realOfferIn = inputAt(offer, ctx, 2)
+        .withCtxVar(0.toByte, ErgoValue.of(2))
+        .withCtxVar(1.toByte, liqVar(alwaysTrue(ctx)))
+        .withCtxVar(2.toByte, ErgoValue.of(0))
+        .withCtxVar(3.toByte, ErgoValue.of(0))
+        .withCtxVar(4.toByte, bytesValue(f.orderIn.bytes))
+        .withCtxVar(5.toByte, ErgoValue.of(0))
+        .withCtxVar(6.toByte, bytesValue(request.bytes))
+        .withCtxVar(7.toByte, ErgoValue.of(1))
+      val realPayout = UTXO(execTree, paid, Seq.empty[Token],
+        Seq(bytesValue(realSaleIn.id.getBytes), ErgoValue.of(100L)))
+      accepts(executor(ctx), buildAt(ctx, f.height + 20,
+        Seq(realSaleIn, realOfferIn, funding(ctx, executor(ctx), 8)),
+        Seq(realDelivery, realPayout, offerNext),
+        executor(ctx).getAddress, Seq(state)))
+    }
+  }
 }

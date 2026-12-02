@@ -142,16 +142,17 @@
     //
     // DELIVERY
     // Unit itself: a box at the owner script holding (X, 1), at least 1000000 nanoERG, R7 = SELF.id.
-    // R4-R6 remain available for EIP-4 metadata. Existing shares use the same R7 delivery tag.
+    // On a new-bond (primary) fill, R4-R6 remain available for EIP-4 metadata. On a secondary fill
+    // (existing bond unit or existing shares), R4 is empty and R7 carries the delivery tag.
     // Fractional: a box at the script named by R9 holding (X, 1) with R7 = owner ++ SELF.id, R8 = this R7,
     //   R9 = this R8, funded with 2000000 nanoERG plus both fees. Any batcher then mints the shares.
     //
     // WHAT MAY LEAVE THE BOX
     // The price, the batcher fee, the delivery funding, a new bond's fee reserve, and at most
     // 1000000 nanoERG of box minimum on a token offer. Everything else stays in the continuation.
-    // The delivery and continuation are tagged with SELF.id, so independent offers may fill in
-    // one transaction, including different deployments following this convention. Neither output
-    // can satisfy another offer. Additional inputs and independent matches are allowed.
+    // The delivery and continuation are tagged with SELF.id, so independent offers cannot share
+    // outputs in one transaction, including different deployments following this convention. Additional
+    // inputs and independent matches are allowed.
     //
     // EXPIRY REFUND (anyone, once HEIGHT >= R5(6))
     // Var 0 names the refund: at the owner script, R4 = this box's id, every token of this box, and
@@ -336,7 +337,8 @@
                 unit.tokens.size == 1 &&
                 unit.value >= deliveryFunding && (
                     if (plain) blake2b256(unit.propositionBytes) == ownerHash &&
-                        unit.R7[Coll[Byte]].get == SELF.id
+                        unit.R7[Coll[Byte]].get == SELF.id &&
+                        (primary || unit.R4[Coll[Byte]].get.size == 0)
                     else {
                         blake2b256(unit.propositionBytes) == SELF.R9[Coll[Byte]].get &&
                         unit.R7[Coll[Byte]].get == ownerHash ++ SELF.id &&
