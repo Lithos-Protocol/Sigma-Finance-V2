@@ -655,7 +655,7 @@ Because `Bond` can burn all 3 bond units directly on Extinguish (unconstrained o
    Extinguish leaves outputs unconstrained, `borrowerAuth` releases a live bond completely (matching
    `Order`/`PricedOrder` cancel), extending that full-custody surface from the order-open window to
    the bond's entire life whenever an adversary can acquire `(asset, 1)`. Any smart contract used as
-   `borrowerHash` (e.g., a Nautilus v2 intent proxy, DAO treasury, Refinance Router, or self-repaying
+   `borrowerHash` (e.g., a DAO treasury, Refinance Router, or self-repaying
    `WrapVault` borrower) must either keep permissionless/batcher-spendable intent boxes under a
    separate script hash, or pin exact `INPUTS` on every permissionless path—pinning outputs alone is
    not enough, because an attacker can attach the live bond plus `(asset, 1)` and append an output.
@@ -756,7 +756,7 @@ nothing has run on a live node.
   updated live-test Track G (`G6`) to extinguish bond G directly after un-fractionalizing its shares in `G5`.
 - **Extension rules documented.** Added "Extension and composition rules for Extinguish" covering mandatory
   `CONST_VAULT_HASH` pinning for future pullable vaults/Series Pools, `INPUTS`-pinning/script-isolation
-  requirements for future contract borrowers (e.g. Nautilus v2 proxies, DAOs, routers), the `PricedAsk`
+  requirements for future contract borrowers (e.g. DAOs, routers), the `PricedAsk`
   `INPUTS`/`CONTEXT.dataInputs` overlap caveat, and `BondVault` receipt behavior for derivatives.
 
 Changed trees and expressions: `Bond`, `Order`, `PricedOrder`, `FractionalVault`, `FractionalMint`,

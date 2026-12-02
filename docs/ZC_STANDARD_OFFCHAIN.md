@@ -513,11 +513,10 @@ opening and floor of a lot.
    and provision tokens can refuse a raw owner NFT in any order, ask or lot, and offer to wrap it. The
    CLI does not yet; LithosDex's guard reads context variable 64, which this profile reserves for script
    disclosure on `INPUTS(0)`, so keep provision boxes off `INPUTS(0)` in ZC transactions.
-7. Nautilus (ErgoTree v2 only) users: v2 intent contracts batched by Lithos clients. Edge contracts,
-   planned after the standard is final; notes in the local plan. Note that because `ZC_Standard_Bond`'s
-   Extinguish path releases a live bond with unconstrained outputs on `borrowerAuth` + a 3-unit burn,
-   any contract borrower (including a Nautilus v2 borrower proxy) must isolate batcher-spendable intent
-   boxes from `borrowerHash` or pin `INPUTS` on every permissionless spend path.
+7. Contract borrowers: because `ZC_Standard_Bond`'s Extinguish path releases a live bond with
+   unconstrained outputs on `borrowerAuth` + a 3-unit burn, any smart-contract borrower (e.g. a DAO
+   treasury or refinance router) must isolate batcher-spendable intent boxes from `borrowerHash` or
+   pin `INPUTS` on every permissionless spend path.
 
 ## CLI status
 
