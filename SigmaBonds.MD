@@ -67,7 +67,7 @@ state box*: the live bond before settlement, the vault after. That is one lookup
 off-chain and one data-input check on-chain, with no ancestry walk. Because a live bond can also
 burn all 3 units on extinguish, **burning all 3 units no longer proves `BondVault` was spent**: any
 contract holding `(X, 1)` with a permissionless pull or sweep path (such as `FractionalVault`,
-`DutchAuctionVault`, or a future Bond Series Pool) must explicitly pin `CONST_VAULT_HASH`.
+`DutchAuctionVault`, or an experimental [series pool](./docs/SERIES_POOLS.md)) must explicitly pin `CONST_VAULT_HASH`.
 
 **One asset per loan.** A standard loan is lent and repaid in the same single asset, the bond's
 repayment asset. Every bond therefore has its principal P and repayment R in one unit, so simple

@@ -1,0 +1,53 @@
+{
+    // Deposit (0) or redeem (1), executable by anyone before expiry.
+    // R4 Coll[Byte] owner tree hash. R5 Coll[Byte] verified LP id.
+    // R6 Coll[Long] = action, minimum raw output, batcher fee, expiry height.
+    // An ERG deposit lends value minus the fee and 1000000 for the delivery.
+    // A token deposit carries only that token. ERG beyond its fee and delivery floor
+    // caps the contribution to the pool's ERG reserve. The owner keeps any surplus.
+    // A redemption carries only LP units.
+    // CONST_REPAYMENT_TOKEN is empty for ERG. CONST_POOL_GUARD_HASH pins this market.
+    //
+    // ASSUMPTIONS
+    // The owner verifies the LP mint and terms before posting and discloses the owner script
+    // off chain. Co-spending an owner input grants unrestricted cancellation authority.
+    // The unique reserve can only spend beside this script via Pool_DepositRedeem. It checks
+    // every intent at this hash including its tagged payout, share, reserve contribution,
+    // fee and minimum. A deposit may wait for the final sweep, subject to expiry and cutoff.
+    // Expiry refunds use var 0 (Int output index), independently packable without a pool.
+
+    val owner = SELF.R4[Coll[Byte]].get
+    val cancel = INPUTS.exists { (b: Box) =>
+        b.id != SELF.id && blake2b256(b.propositionBytes) == owner
+    }
+    if (cancel) {
+        sigmaProp(true)
+    } else {
+        val terms = SELF.R6[Coll[Long]].get
+        val fee = terms(2)
+        if (terms.size != 4 || fee < 2000000L || SELF.value - fee < 1000000L) {
+            sigmaProp(false)
+        } else if (HEIGHT.toLong >= terms(3)) {
+            val refund = OUTPUTS(getVar[Int](0).get)
+            sigmaProp(
+                blake2b256(refund.propositionBytes) == owner &&
+                refund.R4[Coll[Byte]].get == SELF.id &&
+                refund.tokens == SELF.tokens && refund.value >= SELF.value - fee
+            )
+        } else {
+            val id = SELF.R5[Coll[Byte]].get
+            val deposit = terms(0) == 0L
+            val funded = if (deposit && CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)) {
+                SELF.tokens.size == 0 && SELF.value - fee > 1000000L
+            } else {
+                SELF.tokens.size == 1 &&
+                SELF.tokens(0)._1 == (if (deposit) CONST_REPAYMENT_TOKEN else id)
+            }
+            val pool = INPUTS.exists { (b: Box) =>
+                blake2b256(b.propositionBytes) == CONST_POOL_GUARD_HASH &&
+                b.tokens(0)._1 == id && b.tokens(0)._2 > 1000000000000000L
+            }
+            sigmaProp(funded && pool && (deposit || terms(0) == 1L) && terms(1) >= 0L)
+        }
+    }
+}

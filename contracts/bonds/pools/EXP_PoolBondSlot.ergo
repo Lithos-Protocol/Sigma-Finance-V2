@@ -1,0 +1,137 @@
+{
+    // Custody of one whole bond for a verified pool. R9 Byte = holding 0, auction 1, cash 2.
+    // R4..R6 Coll[Byte] EIP-4 on primary issuance, empty on secondary and after pull.
+    // R7 Coll[Byte] LP id. R8 Coll[Long] = face, principal, pull fee, sweep fee, opening
+    // bps, floor bps, fall length, expiry, fallback length, start (0 until auction).
+    // A holding slot contains (bond,1) then (slot token,1). After pull that token is
+    // first, then the settlement's assets. Only currency may remain after a sale.
+    // CONST_REPAYMENT_TOKEN empty for ERG. CONST_VAULT_HASH authenticates BondVault.
+    // CONST_POOL_GUARD_HASH authenticates this market's unique reserve.
+    //
+    // Var 0 Int successor for pull or sale. Var 1 Int pool input for a direct repaid
+    // sweep or cash sweep. Var 9 Int refresh successor. Each selects exactly one path.
+    // ASSUMPTIONS: the issuing purchase initialized and funded this slot. Only the guard's
+    // sweep operation admits slot inputs and requires ALL their slot tokens and net proceeds.
+    // In a batch, pair non-sweep spends by input index to prevent sharing a successor.
+    // Sale outputs other than the successor are the buyer's. After both phases anyone
+    // may take even worthless dust without payment, but never the held currency.
+
+    val state = SELF.R9[Byte].get
+    val terms = SELF.R8[Coll[Long]].get
+    val id = SELF.R7[Coll[Byte]].get
+    val holding = state == 0.toByte
+    val marker = if (holding) SELF.tokens(1) else SELF.tokens(0)
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val refresh = getVar[Int](9)
+    val sweep = getVar[Int](1)
+    val output = getVar[Int](0)
+    val valid = marker._2 == 1L && terms.size == 10 && state >= 0.toByte && state <= 2.toByte &&
+        (!holding || (SELF.tokens.size == 2 && SELF.tokens(0)._2 == 1L))
+
+    // Extinguish burns three too. Require the actual two-unit vault on BOTH pull paths.
+    val pulling = holding && !refresh.isDefined
+    val sources = if (pulling) {
+        val asset = SELF.tokens(0)._1
+        INPUTS.filter { (b: Box) =>
+            b.tokens.size > 0 && b.tokens(0) == (asset, 2L) &&
+            blake2b256(b.propositionBytes) == CONST_VAULT_HASH
+        }
+    } else Coll(SELF)
+    val source = sources(0)
+    val settled = if (pulling) {
+        val burned = OUTPUTS.forall { (b: Box) =>
+            b.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != SELF.tokens(0)._1 }
+        }
+        sources.size == 1 && burned && (source.R5[Byte].get == 0.toByte || source.R5[Byte].get == 1.toByte)
+    } else true
+
+    if (!valid || !settled) {
+        sigmaProp(false)
+    } else if (sweep.isDefined) {
+        val pool = INPUTS(sweep.get)
+        sigmaProp(
+            !refresh.isDefined && !output.isDefined &&
+            (state == 2.toByte || (holding && source.R5[Byte].get == 0.toByte)) &&
+            blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
+            pool.tokens(1)._1 == marker._1 && pool.tokens(0)._1 == id && pool.tokens(0)._2 > 1000000000000000L
+        )
+    } else {
+        val index = if (refresh.isDefined) refresh.get else output.get
+        val next = OUTPUTS(index)
+        val nextTerms = next.R8[Coll[Long]].get
+        val alone = INPUTS.forall { (b: Box) =>
+            b.id == SELF.id || b.propositionBytes != SELF.propositionBytes
+        }
+        val carried = (alone || index == CONTEXT.selfBoxIndex) &&
+            next.propositionBytes == SELF.propositionBytes && next.R7[Coll[Byte]].get == id &&
+            nextTerms.size == 10 && nextTerms.slice(0, 9) == terms.slice(0, 9)
+        val floor = 1000000L + terms(3)
+        val empty = SELF.id.slice(0, 0)
+        val stripped = next.R4[Coll[Byte]].get == empty && next.R5[Coll[Byte]].get == empty &&
+            next.R6[Coll[Byte]].get == empty
+
+        if (refresh.isDefined) {
+            val stamp = next.creationInfo._1
+            val keep = if (holding) floor + terms(2) else floor
+            // A bounty must not switch an ERG auction between excess and floor pricing.
+            val sameMode = state != 1.toByte || !erg ||
+                (((SELF.value - terms(3)).toBigInt * 10000L.toBigInt >= terms(0).toBigInt * terms(5).toBigInt) ==
+                 ((next.value - terms(3)).toBigInt * 10000L.toBigInt >= terms(0).toBigInt * terms(5).toBigInt))
+            sigmaProp(
+                !output.isDefined && carried && sameMode && SELF.creationInfo._1 < HEIGHT - 525600 &&
+                stamp > HEIGHT - 1000 && stamp <= HEIGHT && next.value >= keep &&
+                next.value >= SELF.value - 10000000L && next.tokens == SELF.tokens &&
+                next.R4[Coll[Byte]].get == SELF.R4[Coll[Byte]].get &&
+                next.R5[Coll[Byte]].get == SELF.R5[Coll[Byte]].get &&
+                next.R6[Coll[Byte]].get == SELF.R6[Coll[Byte]].get &&
+                nextTerms == terms && next.R9[Byte].get == state
+            )
+        } else if (holding) {
+            val proceeds = source.tokens.slice(1, source.tokens.size)
+            val other = proceeds.exists { (t: (Coll[Byte], Long)) => t._1 != CONST_REPAYMENT_TOKEN }
+            val auction = source.R5[Byte].get == 1.toByte && (other || (!erg && next.value > floor))
+            val start = nextTerms(9)
+            val clock = if (auction) {
+                start > 0L && start >= HEIGHT.toLong - 8L && start <= HEIGHT.toLong
+            } else start == 0L
+            sigmaProp(
+                carried && stripped && clock && next.value >= floor &&
+                next.value - source.value >= SELF.value - terms(2) &&
+                next.tokens == Coll(marker).append(proceeds) &&
+                next.R9[Byte].get == (if (auction) 1.toByte else 2.toByte)
+            )
+        } else if (state == 1.toByte) {
+            val held = if (erg) SELF.value - terms(3) else SELF.tokens.fold(0L, {
+                (a: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_REPAYMENT_TOKEN) a + t._2 else a
+            })
+            val after = if (erg) next.value - terms(3)
+                else if (next.tokens.size == 2) next.tokens(1)._2 else 0L
+            val pure = next.tokens == Coll(marker) ||
+                (!erg && next.tokens == Coll(marker, (CONST_REPAYMENT_TOKEN, after)))
+            val elapsed = HEIGHT.toLong - terms(9)
+            val face = terms(0).toBigInt
+            val opening = terms(4)
+            val target = terms(5)
+            val expiry = terms(7)
+            val fallback = terms(8)
+            val priced = if (elapsed <= expiry) {
+                val length = terms(6)
+                val since = if (elapsed < length) elapsed else length
+                val excess = held.toBigInt * 10000L.toBigInt >= face * target.toBigInt
+                val counted = if (excess) after - held else after
+                val end = if (excess) 0L else target
+                counted.toBigInt * 10000L.toBigInt * length.toBigInt >=
+                    face * (opening.toBigInt * length.toBigInt - (opening - end).toBigInt * since.toBigInt)
+            } else {
+                val left = expiry + fallback - elapsed
+                left <= 0L || after.toBigInt * 10000L.toBigInt * fallback.toBigInt >=
+                    face * target.toBigInt * left.toBigInt
+            }
+            sigmaProp(
+                carried && stripped && nextTerms == terms && next.R9[Byte].get == 2.toByte &&
+                pure && next.value >= floor && elapsed >= 0L && priced && after >= held &&
+                (after > held || elapsed > expiry + fallback)
+            )
+        } else sigmaProp(false)
+    }
+}

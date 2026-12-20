@@ -30,7 +30,7 @@ How it works, in brief:
   circulates (or all 3 burn together directly on the bond's extinguish path when the borrower holds
   the circulating unit). The box holding 2 units is always the bond's state box, so one lookup by
   token id finds it, and one check that the asset's minting box was a standard order proves the
-  asset genuine. Pullable vaults (`FractionalVault`, `DutchAuctionVault`, and future Series Pools)
+  asset genuine. Pullable vaults (`FractionalVault`, `DutchAuctionVault`, and experimental series pools)
   pin `CONST_VAULT_HASH` explicitly.
 - A loan is lent and repaid in one asset, so every bond's simple yield to maturity is defined.
 - Each market (ERG, SigUSD, ...) has one address per contract, and all markets share one template
@@ -38,6 +38,16 @@ How it works, in brief:
 - Nobody has to come back online: mints, pulls, liquidations and expiry refunds are run by anyone for
   a fee the user committed when posting, and anyone refreshes a bond or vault older than two years for
   a 0.01 ERG bounty, before storage rent could take it.
+
+## Experimental series pools
+
+[Fixed-maturity series pools](./docs/SERIES_POOLS.md) raise capital before lending opens, then
+fund standard orders and buy whole bonds from asks. Deposits can reopen before cutoff when
+every position has been swept back to cash. Each pool issues one fungible asset for lenders.
+Separate slot tokens authenticate the bonds it owns. The ERG and SigUSD contracts in
+`contracts/bonds/pools/` have signed offline specs, including an AMM swap. Their
+[pins](./docs/SERIES_POOLS_REFERENCE.md) are separate from the ZC Standard registry.
+The CLI and live plan do not yet operate these pools.
 
 ## First generation (`contracts/old/`)
 
