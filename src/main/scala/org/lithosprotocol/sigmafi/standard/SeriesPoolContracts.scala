@@ -21,15 +21,30 @@ case class SeriesPoolContracts(mint: Contract, guard: Contract, slot: Contract, 
     policy.hashedValueBytes ++ slot.hashedPropBytes ++ intent.hashedPropBytes
 }
 
-object SeriesPoolContracts {
+object SeriesPoolContracts extends SeriesPoolCompiler("", "EXP_")
+object ContinuousSeriesPoolContracts extends SeriesPoolCompiler("continuous/", "EXP_Continuous")
+
+/** The two products share purchase, settlement and refresh logic. They have separate
+ *  compilers and caches. Binding the guard gives even the shared slot and intent
+ *  sources different tree hashes, so the two products cannot authorize one another.
+ */
+sealed abstract class SeriesPoolCompiler(directory: String, prefix: String) {
   private var cache: Option[Map[Market, SeriesPoolContracts]] = None
+
+  def scriptName(name: String): String =
+    if (!name.startsWith("Pool_") || name == "Pool_DepositRedeem") prefix + name
+    else "EXP_" + name
 
   def compile(ctx: BlockchainContext): Map[Market, SeriesPoolContracts] = synchronized {
     cache.getOrElse {
       val zc = StandardContracts.compile(ctx)
       def build(name: String, bindings: (String, Any)*): Contract = {
         val constants = bindings.foldLeft(ConstantsBuilder.create()) { case (b, (k, v)) => b.item(k, v) }.build()
-        Contract.fromErgoContract(ctx.compileContract(constants, ScriptGenerator.mkScript("bonds/pools/EXP_" + name)))
+        val source = name match {
+          case "SeriesPoolMint" | "SeriesPoolGuard" | "Pool_DepositRedeem" => directory + scriptName(name)
+          case _ => "EXP_" + name
+        }
+        Contract.fromErgoContract(ctx.compileContract(constants, ScriptGenerator.mkScript("bonds/pools/" + source)))
       }
       def hash(tree: Contract) = Colls.fromArray(tree.hashedPropBytes)
       val vault = "CONST_VAULT_HASH" -> hash(zc.vault)

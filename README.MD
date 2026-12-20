@@ -41,13 +41,17 @@ How it works, in brief:
 
 ## Experimental series pools
 
-[Fixed-maturity series pools](./docs/SERIES_POOLS.md) raise capital before lending opens, then
-fund standard orders and buy whole bonds from asks. Deposits can reopen before cutoff when
-every position has been swept back to cash. Each pool issues one fungible asset for lenders.
-Separate slot tokens authenticate the bonds it owns. The ERG and SigUSD contracts in
-`contracts/bonds/pools/` have signed offline specs, including an AMM swap. Their
-[pins](./docs/SERIES_POOLS_REFERENCE.md) are separate from the ZC Standard registry.
-The CLI and live plan do not yet operate these pools.
+Both fixed-maturity pool families fund standard orders and buy whole bonds from asks.
+Each pool issues one fungible asset for lenders. Separate slot tokens authenticate its positions.
+
+- [Cash-only subscriptions](./docs/SERIES_POOLS.md) protect an initial fundraising period.
+  Deposits can reopen before cutoff when every position has been swept back to cash.
+- [Continuous series pools](./docs/CONTINUOUS_SERIES_POOLS.md) can lend immediately and
+  accept deposits alongside live loans. Entry prices use discounted face value until
+  positions are swept, so settlement timing can shift value between holders and entrants.
+
+Each family has its own ERG and SigUSD pins and signed [offline specs](./TESTING.md#experimental-series-pools),
+including a native AMM swap. The CLI and live plan do not yet operate these pools.
 
 ## First generation (`contracts/old/`)
 

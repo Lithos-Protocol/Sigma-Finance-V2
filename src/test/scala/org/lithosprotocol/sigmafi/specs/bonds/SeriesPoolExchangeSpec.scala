@@ -4,10 +4,12 @@ package specs.bonds
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.app.NodeJson
 import org.lithosprotocol.sigmafi.mutations.{Contract, Token, UTXO}
-import org.scalatest.propspec.AnyPropSpec
+import org.lithosprotocol.sigmafi.standard.{SeriesPoolCompiler, SeriesPoolContracts}
 import scala.io.Source
 
-class SeriesPoolExchangeSpec extends AnyPropSpec with SeriesPoolSpecBase {
+class SeriesPoolExchangeSpec extends SeriesPoolExchangeChecks(SeriesPoolContracts)
+
+abstract class SeriesPoolExchangeChecks(compiler: SeriesPoolCompiler) extends SeriesPoolSuite(compiler) {
   import BondSpecBase._
 
   // Public ErgoDEX native-pair tree from box 730d34e5a5a74ad10dab2f5be7ec46968b5ad7643d7fecf297977955a3ab1690.

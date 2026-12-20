@@ -4,13 +4,15 @@ package specs.bonds
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
-import org.scalatest.propspec.AnyPropSpec
+import org.lithosprotocol.sigmafi.standard.{SeriesPoolCompiler, SeriesPoolContracts}
 
-class SeriesPoolLiquiditySpec extends AnyPropSpec with SeriesPoolSpecBase {
+class SeriesPoolLiquiditySpec extends SeriesPoolLiquidityChecks(SeriesPoolContracts)
+
+abstract class SeriesPoolLiquidityChecks(compiler: SeriesPoolCompiler) extends SeriesPoolSuite(compiler) {
   import BondSpecBase._
   import ZcStandardSpecBase.SigUSD
 
-  private def intent(w: World, amount: Long, i: Int, redeem: Boolean = false,
+  protected def intent(w: World, amount: Long, i: Int, redeem: Boolean = false,
                      minimum: Long = 1, expiry: Long = maturity + 500L, id: ErgoId = lpId,
                      reserveBudget: Long = 0L): InputUTXO = {
     val assets = if (redeem) Seq(Token(id, amount)) else w.currency(amount)
@@ -19,7 +21,7 @@ class SeriesPoolLiquiditySpec extends AnyPropSpec with SeriesPoolSpecBase {
       longsValue(if (redeem) 1L else 0L, minimum, minFee, expiry))), w.ctx, i)
   }
 
-  private def lp(w: World, in: UTXO, next: Option[UTXO], inputs: Seq[InputUTXO], payouts: Seq[UTXO],
+  protected def lp(w: World, in: UTXO, next: Option[UTXO], inputs: Seq[InputUTXO], payouts: Seq[UTXO],
                  height: Int, burn: Seq[Token] = Nil): UnsignedTransaction = {
     val pool = op(inputAt(in, w.ctx, 0), w.p.depositRedeem)
     val spend = if (next.isDefined) at(pool, 4, payouts.size) else pool
@@ -27,7 +29,7 @@ class SeriesPoolLiquiditySpec extends AnyPropSpec with SeriesPoolSpecBase {
   }
 
   for (kind <- kinds) {
-    property(s"$kind direct deposits use only settled cash, floor shares and respect both funding boundaries") {
+    if (!continuous) property(s"$kind direct deposits use only settled cash, floor shares and respect both funding boundaries") {
       withCtx { ctx =>
         val w = World(ctx, kind)
         val amount = if (w.erg) 1000000000L else 1000L
@@ -63,7 +65,7 @@ class SeriesPoolLiquiditySpec extends AnyPropSpec with SeriesPoolSpecBase {
         val w = World(ctx, kind)
         val d = if (w.erg) 100000000L else 10L
         val shares = d * w.scale
-        val topUp = if (w.erg) 0L else ceilDiv(BigInt(w.buffer - minBox) * d, w.seed)
+        val topUp = if (w.erg || continuous) 0L else ceilDiv(BigInt(w.buffer - minBox) * d, w.seed)
         def batch(n: Int, minimum: Long = 1L, move: Long = 0L, swap: Boolean = false,
                   redirect: Boolean = false, skim: Long = 0L, height: Int = w.h,
                   outstanding: Long = 0L) = {
@@ -93,7 +95,7 @@ class SeriesPoolLiquiditySpec extends AnyPropSpec with SeriesPoolSpecBase {
       }
     }
 
-    property(s"$kind a batch floors shares and rounds reserve costs per owner, returning every unused nanoERG") {
+    if (!continuous) property(s"$kind a batch floors shares and rounds reserve costs per owner, returning every unused nanoERG") {
       withCtx { ctx =>
         val w = World(ctx, kind)
         val d = if (w.erg) 1000000000L else 1000L

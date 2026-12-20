@@ -9,6 +9,10 @@ The lender holds a transferable share in the pool's eventual proceeds. Borrowers
 existing order, bond and settlement contracts. A pool can also buy a whole live bond from
 an ask. It does not acquire fractional or auction-vault shares.
 
+This guide covers **cash-only subscriptions** with a protected fundraising window.
+For immediate lending and deposits during active loans, see
+[continuous series pools](CONTINUOUS_SERIES_POOLS.md) and their separate script pins.
+
 ## What a lender owns
 
 | Asset | Supply | Where it goes |
@@ -132,8 +136,8 @@ pins all three and enforces the initial R6. The guard preserves it byte for byte
 | 21 | Maximum number of collateral tokens at purchase, 1 to 30 |
 | 22 | First lending height `H`, strictly after mint and strictly before `K` |
 
-This revision appends R5(22) and changes the experimental script pins. Builders must
-use the updated registry and 23 terms. The earlier 22-term mint layout is rejected.
+This mint requires 23 terms. The continuous mint uses indices 0 through 21 and a
+different registry. Select the family by the mint pin before interpreting the terms.
 
 ## Spending the pool
 

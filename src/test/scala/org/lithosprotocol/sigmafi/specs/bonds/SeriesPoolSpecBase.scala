@@ -4,8 +4,11 @@ package specs.bonds
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
-import org.lithosprotocol.sigmafi.standard.{Market, SeriesPoolContracts}
+import org.lithosprotocol.sigmafi.standard.{ContinuousSeriesPoolContracts, Market, SeriesPoolCompiler}
+import org.scalatest.propspec.AnyPropSpec
 import specs.harness.ContractSpecBase
+
+abstract class SeriesPoolSuite(protected val family: SeriesPoolCompiler) extends AnyPropSpec with SeriesPoolSpecBase
 
 /** Signed examples share the standard issuers, oracle, settlements and transaction builder.
  *  Mutations use logical register numbers (R4 is withRegNum(4, ...)).
@@ -13,6 +16,9 @@ import specs.harness.ContractSpecBase
 trait SeriesPoolSpecBase extends ZcStandardSpecBase {
   import BondSpecBase._
   import ZcStandardSpecBase.SigUSD
+
+  protected def family: SeriesPoolCompiler
+  protected def continuous: Boolean = family == ContinuousSeriesPoolContracts
 
   protected val maxShares = 1000000000000000L
   protected val issued = 2 * maxShares + 1
@@ -34,13 +40,13 @@ trait SeriesPoolSpecBase extends ZcStandardSpecBase {
     val erg = kind == ErgBond
     val market = if (erg) Market.Erg else Market.SigUsd
     val zc = ZcStandardSpecBase.compiled(ctx).market(market)
-    val p = SeriesPoolContracts.compile(ctx)(market)
-    p.trees.foreach { case (name, c) => ContractSpecBase.nameScript(c, s"EXP_$name $market") }
+    val p = family.compile(ctx)(market)
+    p.trees.foreach { case (name, c) => ContractSpecBase.nameScript(c, s"${family.scriptName(name)} $market") }
     val runner = executor(ctx)
-    val h = ctx.getHeight + 10 // first lending height, matching the standard order fixture
+    val h = ctx.getHeight + 10 // standard order fixture height and hybrid lending start
     val basicTerms = Vector(400L, 30L, maturity.toLong, batchingFee, batchingFee, 13000L,
       maturity - 720L, 1L, 30L, 8000L, 1000L, 5000L, 9800L, 1L, minFee, minFee,
-      12000L, 9000L, 100L, 200L, 100L, 30L, h.toLong)
+      12000L, 9000L, 100L, 200L, 100L, 30L) ++ (if (continuous) Vector.empty else Vector(h.toLong))
     val seed = if (erg) 20000000000L else 2000L
     val scale = if (erg) 1L else 1000000L
     val buffer = 500000000L

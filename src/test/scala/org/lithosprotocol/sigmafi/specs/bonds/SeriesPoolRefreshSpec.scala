@@ -3,9 +3,11 @@ package specs.bonds
 
 import org.ergoplatform.appkit._
 import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
-import org.scalatest.propspec.AnyPropSpec
+import org.lithosprotocol.sigmafi.standard.{SeriesPoolCompiler, SeriesPoolContracts}
 
-class SeriesPoolRefreshSpec extends AnyPropSpec with SeriesPoolSpecBase {
+class SeriesPoolRefreshSpec extends SeriesPoolRefreshChecks(SeriesPoolContracts)
+
+abstract class SeriesPoolRefreshChecks(compiler: SeriesPoolCompiler) extends SeriesPoolSuite(compiler) {
   import BondSpecBase._
 
   private val bounty = 10000000L

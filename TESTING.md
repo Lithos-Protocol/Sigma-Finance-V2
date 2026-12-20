@@ -29,22 +29,31 @@ shared with c-bonds; anything in this file or the repository takes precedence ov
 
 ## Experimental series pools
 
-Run the six suites with `sbt "testOnly *SeriesPool*"`. They use the same offline V6 context,
-signer and cost log as the ZC Standard. See the [contract guide](./docs/SERIES_POOLS.md) for
-the transaction layouts, measured sizes and costs. `SeriesPoolSpecBase` builds both markets.
-The suites cover mint and pins, primary and secondary purchases, liquidity and intents,
-slot settlement and auctions, refresh and isolation, and a native-pair ErgoDEX swap.
-Both markets exercise the protected fundraising period and the exclusive deposit cutoff.
-A signed two-loan lifecycle combines early repayment, oracle liquidation, a partial sweep,
-sale, final sweep, reopening at the realized cash price and another loan. The liquidity
-suite checks per-owner rounding, the SigUSD reserve contribution and excess ERG refunds.
-The AMM fixture is a serialized pool tree with locally constructed inputs. No live pair is needed.
+Run `sbt "testOnly *SeriesPool*"` for both families or `sbt "testOnly *ContinuousSeriesPool*"`
+for the continuous contracts alone. Each family runs six suites in the standard offline V6
+context. Shared checks sign mint, purchases, liquidity, intents, settlement, auctions, refresh
+and native-pair ErgoDEX swaps in both markets. The AMM fixture uses a serialized tree and
+local reserves. See the guides for the transaction layouts, measured sizes and costs.
 
-After changing the experimental scripts run
-`sbt "Test / runMain org.lithosprotocol.sigmafi.specs.bonds.SeriesPoolReference --write"`.
-Use `--check` to verify [the pins](./docs/SERIES_POOLS_REFERENCE.md) and
-[`contracts.tsv`](./src/main/resources/series-pools/contracts.tsv). `SeriesPoolMintSpec`
-checks both registries and their independence from the standard pins.
+- [Cash-only subscriptions](./docs/SERIES_POOLS.md) cover protected fundraising, the SigUSD
+  reserve contribution and refunds. A two-loan chain signs early repayment, oracle liquidation,
+  a partial sweep, sale, final sweep, reopening at the realized cash price and another loan.
+- [Continuous subscriptions](./docs/CONTINUOUS_SERIES_POOLS.md) cover immediate lending,
+  discounted entry on both sides of the kink, mixed-family rejection and the cutoff.
+  `ContinuousSeriesPoolSlotSpec` signs alternative deposit and sweep orders for the same
+  repayment and auction proceeds. The difference in shares is intentional.
+
+Check the [cash-only pins](./docs/SERIES_POOLS_REFERENCE.md) and
+[continuous pins](./docs/CONTINUOUS_SERIES_POOLS_REFERENCE.md) with their respective tree registries.
+Both mint suites also check the ZC Standard registry.
+
+```text
+sbt "Test / runMain org.lithosprotocol.sigmafi.specs.bonds.SeriesPoolReference --check"
+sbt "Test / runMain org.lithosprotocol.sigmafi.specs.bonds.ContinuousSeriesPoolReference --check"
+```
+
+Use `--write` in place of `--check` to regenerate a family's reference and TSV after an
+intentional script change. Changes to shared sources can affect both families.
 
 ## Layout
 

@@ -4,13 +4,15 @@ package specs.bonds
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
-import org.scalatest.propspec.AnyPropSpec
+import org.lithosprotocol.sigmafi.standard.{SeriesPoolCompiler, SeriesPoolContracts}
 
-class SeriesPoolSlotSpec extends AnyPropSpec with SeriesPoolSpecBase {
+class SeriesPoolSlotSpec extends SeriesPoolSlotChecks(SeriesPoolContracts)
+
+abstract class SeriesPoolSlotChecks(compiler: SeriesPoolCompiler) extends SeriesPoolSuite(compiler) {
   import BondSpecBase._
   import ZcStandardSpecBase.{SigUSD, scripts}
 
-  private case class Position(w: World, f: Flow, slot: InputUTXO, bond: InputUTXO, pool: InputUTXO) {
+  protected case class Position(w: World, f: Flow, slot: InputUTXO, bond: InputUTXO, pool: InputUTXO) {
     val ctx = w.ctx
     val price = if (w.erg) f.data(1) else f.principal.tokens.head.amount
     val face = f.data.head
@@ -36,6 +38,24 @@ class SeriesPoolSlotSpec extends AnyPropSpec with SeriesPoolSpecBase {
              burn: Long = 3L, height: Int = maturity): UnsignedTransaction =
       buildAt(ctx, height, Seq(at(slot, 0, 0), vault) ++ extra, Seq(result), w.runner.getAddress,
         burn = Seq(Token(f.asset, burn)))
+
+    def startEarlyAuction(height: Int): InputUTXO = {
+      val oracle = oracleBox(f, price = if (w.erg) 100000000L else 2000000000L, created = height)
+      val vault = liquidate(height, Seq(oracle))
+      val auction = pulled(vault, auction = true, height = height + 1)
+      output(accepts(w.runner, pull(vault, auction, height = height + 1)), 0)
+    }
+
+    // Halfway through the fallback from 90%, after the initial 200 blocks.
+    def sellHalfway(lot: InputUTXO): InputUTXO = {
+      val height = lot.parseCollReg[Long](4)(9).toInt + 250
+      val recovery = face * 45 / 100
+      val sold = lot.toUTXO.setValue(minFee + (if (w.erg) recovery else minBox))
+        .setTokens((lot.tokens.head +: w.currency(recovery)): _*)
+        .withRegNum(9, ErgoValue.of(2.toByte)).setCreationHeight(height)
+      val buyer = funding(ctx, w.runner, 6, slack, w.currency(recovery))
+      output(accepts(w.runner, buildAt(ctx, height, Seq(at(lot, 0, 0), buyer), Seq(sold), w.runner.getAddress)), 0)
+    }
 
     def swept(value: Long, cash: Long): UTXO =
       w.credit(pool, value, cash, -1L, -face, -price).setCreationHeight(maturity)
@@ -77,7 +97,7 @@ class SeriesPoolSlotSpec extends AnyPropSpec with SeriesPoolSpecBase {
       }
     }
 
-    property(s"$kind only the last sweep reopens deposits after early repayment and an oracle liquidation") {
+    if (!continuous) property(s"$kind only the last sweep reopens deposits after early repayment and an oracle liquidation") {
       withCtx { ctx =>
         val w = World(ctx, kind)
         val h = w.h
@@ -109,20 +129,13 @@ class SeriesPoolSlotSpec extends AnyPropSpec with SeriesPoolSpecBase {
         rejectsAtSigning(w.runner, subscribe(oneLeft, h + 3))
 
         // The Bond, its vault and its auction can all advance without touching the guard.
-        val oracle = oracleBox(b.f, price = if (w.erg) 100000000L else 2000000000L, created = h + 4)
-        val vault = b.liquidate(h + 4, Seq(oracle))
-        val auction = b.pulled(vault, auction = true, height = h + 5)
-        val lot = output(accepts(w.runner, b.pull(vault, auction, height = h + 5)), 0)
+        val lot = b.startEarlyAuction(h + 4)
         rejectsAtSigning(w.runner, subscribe(oneLeft, h + 6))
-        val recovery = b.face * 45 / 100 // halfway through the fallback from 90%
-        val sold = auction.setValue(minFee + (if (w.erg) recovery else minBox))
-          .setTokens((lot.tokens.head +: w.currency(recovery)): _*)
-          .withRegNum(9, ErgoValue.of(2.toByte)).setCreationHeight(h + 255)
-        val buyer = funding(ctx, w.runner, 6, slack, w.currency(recovery))
-        val sale = accepts(w.runner, buildAt(ctx, h + 255, Seq(at(lot, 0, 0), buyer), Seq(sold), w.runner.getAddress))
+        val sold = b.sellHalfway(lot)
+        val recovery = b.face * 45 / 100
         rejectsAtSigning(w.runner, subscribe(oneLeft, h + 255))
         val next = w.credit(oneLeft, sold.value - minFee, recovery, -1, -b.face, -b.price)
-        val sweep = w.sweep(oneLeft, Seq(output(sale, 0)), next, height = h + 256)
+        val sweep = w.sweep(oneLeft, Seq(sold), next, height = h + 256)
         val reopened = output(accepts(w.runner, sweep), 0)
         reopened.parseCollReg[Long](0).toSeq shouldBe Seq(0L, 0L, 0L)
         cash(reopened) shouldBe cash(oneLeft) + recovery

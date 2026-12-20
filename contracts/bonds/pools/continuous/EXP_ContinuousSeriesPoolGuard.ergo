@@ -1,0 +1,58 @@
+{
+    // Continuous fixed-maturity pool. One singleton per issued LP id.
+    // tokens(0) is the LP reserve. tokens(1) is the dedicated slot-token reserve.
+    // Only nonzero token-market cash follows, in position 2.
+    // R4 Coll[Long] = unswept count, face, principal. R5 Coll[Long] = mint terms.
+    // R6 Coll[Byte] = policy hash ++ slot tree hash ++ intent tree hash. No R7.
+    // SeriesPoolMint binds the latter two after compiling this guard, avoiding cyclic pins.
+    //
+    // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
+    // CONST_OP_HASHES: expression hashes in order primary, secondary, LP, sweep, refresh.
+    // Var 0 is the operation. Var 1 is the collateral policy for purchases only.
+    // Both are serialized expressions executed here with the pool as SELF.
+    // Var 4 selects the successor (6 on secondary, absent only for final redemption).
+    //
+    // ASSUMPTIONS
+    // Readers verify mint provenance. The mint establishes the token and register shapes.
+    // ContinuousPool_DepositRedeem prices unswept positions through the deposit cutoff.
+    // A slot or intent relying on the pool input MUST run with its corresponding operation.
+    // Matching by script here (before reading any partner registers) also fences off unrelated
+    // batches. One guard input per market, independent of the chosen operation.
+
+    val op = CONST_OP_HASHES.indexOf(blake2b256(getVar[Coll[Byte]](0).get), 0)
+    val pins = SELF.R6[Coll[Byte]].get
+    val isolated = INPUTS.forall { (b: Box) =>
+        val h = blake2b256(b.propositionBytes)
+        (b.id == SELF.id || b.propositionBytes != SELF.propositionBytes) &&
+        (op == 3 || h != pins.slice(32, 64)) &&
+        (op == 2 || h != pins.slice(64, 96))
+    }
+
+    val closing = if (op == 2) getVar[Int](4).isDefined == false else false
+    val carried = if (closing) true else {
+        val index = if (op == 1) getVar[Int](6).get else getVar[Int](4).get
+        val next = OUTPUTS(index)
+        val state = next.R4[Coll[Long]].get
+        val circulating = 2000000000000001L - next.tokens(0)._2
+        val validState = state.size == 3 && state(0) >= 0L && next.tokens(1)._1 == SELF.tokens(1)._1 &&
+            next.tokens(1)._2 == 9223372036854775807L - state(0) &&
+            state(1) >= 0L && state(2) >= 0L &&
+            (if (state(0) == 0L) state(1) == 0L && state(2) == 0L
+             else state(1) > 0L && state(2) > 0L)
+        val cash = next.tokens.size == 2 || (next.tokens.size == 3 &&
+            CONST_REPAYMENT_TOKEN != SELF.id.slice(0, 0) && next.tokens(2)._1 == CONST_REPAYMENT_TOKEN)
+        validState && cash && circulating > 0L && circulating <= 1000000000000000L &&
+        next.propositionBytes == SELF.propositionBytes &&
+        next.tokens(0)._1 == SELF.tokens(0)._1 &&
+        next.value >= 1000000L &&
+        next.R5[Coll[Long]].get == SELF.R5[Coll[Long]].get &&
+        next.R6[Coll[Byte]].get == pins &&
+        next.R7[Coll[Byte]].isDefined == false
+    }
+
+    sigmaProp(op >= 0 && isolated && carried) && executeFromVar[SigmaProp](0) &&
+        (if (op == 0 || op == 1) {
+            sigmaProp(blake2b256(getVar[Coll[Byte]](1).get) == pins.slice(0, 32)) &&
+                executeFromVar[SigmaProp](1)
+        } else sigmaProp(true))
+}

@@ -3,17 +3,18 @@ package specs.bonds
 
 import org.ergoplatform.appkit._
 import org.lithosprotocol.sigmafi.mutations.{Contract, Token, UTXO}
-import org.lithosprotocol.sigmafi.standard.{Market, SeriesPoolContracts}
-import org.scalatest.propspec.AnyPropSpec
+import org.lithosprotocol.sigmafi.standard.{Market, SeriesPoolCompiler, SeriesPoolContracts}
 import sigma.Coll
 import sigma.ast.SCollection.SByteArray
 
-class SeriesPoolMintSpec extends AnyPropSpec with SeriesPoolSpecBase {
+class SeriesPoolMintSpec extends SeriesPoolMintChecks(SeriesPoolContracts)
+
+abstract class SeriesPoolMintChecks(compiler: SeriesPoolCompiler) extends SeriesPoolSuite(compiler) {
   import BondSpecBase._
 
   property("v3 trees share market templates, pin all counterparties and agree with both registries") {
     withCtx { ctx =>
-      val compiled = SeriesPoolContracts.compile(ctx)
+      val compiled = family.compile(ctx)
       def pins(holder: Contract, dependency: Contract): Unit =
         holder.ergoTree.constants.exists(c => c.tpe == SByteArray &&
           c.value.asInstanceOf[Coll[Byte]].toArray.sameElements(dependency.hashedPropBytes)) shouldBe true
@@ -40,7 +41,7 @@ class SeriesPoolMintSpec extends AnyPropSpec with SeriesPoolSpecBase {
           .value.asInstanceOf[Coll[Coll[Byte]]].toArray.toSeq.map(_.toArray.toSeq)
         hashes shouldBe p.operations.map(_._2.hashedValueBytes.toSeq)
       }
-      SeriesPoolReference.check(ctx)
+      if (continuous) ContinuousSeriesPoolReference.check(ctx) else SeriesPoolReference.check(ctx)
       ZcStandardReference.check(ctx)
     }
   }
@@ -59,7 +60,8 @@ class SeriesPoolMintSpec extends AnyPropSpec with SeriesPoolSpecBase {
         val transfer = accepts(lender(ctx), buildAt(ctx, w.h - 1, Seq(units, funding(ctx, lender(ctx), 6)),
           Seq(UTXO(otherTree(ctx), minBox, Seq(Token(g.input.id, split)))), lender(ctx).getAddress))
         output(transfer, 0).tokens shouldBe Seq(Token(g.input.id, split))
-        rejectsAtSigning(w.runner, w.fill(moveFill(w.order(), w.h - 1), pool))
+        val early = w.fill(moveFill(w.order(), w.h - 1), pool)
+        if (continuous) accepts(w.runner, early) else rejectsAtSigning(w.runner, early)
         val fill = accepts(w.runner, w.fill(w.order(), pool))
         output(fill, 0).tokens(1) shouldBe Token(pool.tokens(1).id, 1L)
         output(fill, 3).tokens(1).amount shouldBe Long.MaxValue - 1
@@ -94,17 +96,20 @@ class SeriesPoolMintSpec extends AnyPropSpec with SeriesPoolSpecBase {
     withCtx { ctx =>
       val w = World(ctx, ErgBond)
       val g = genesis(w)
-      accepts(w.runner, g.tx(atHeight = w.h - 1))
-      rejectsAtSigning(w.runner, g.tx(atHeight = w.h))
+      val last = if (continuous) w.basicTerms(6).toInt else w.h
+      accepts(w.runner, g.tx(atHeight = last - 1))
+      rejectsAtSigning(w.runner, g.tx(atHeight = last))
       rejectsAtSigning(w.runner, genesis(w, _.dropRight(1)).tx())
       rejectsAtSigning(w.runner, genesis(w, _ :+ 0L).tx())
-      rejectsAtSigning(w.runner, genesis(w, _.updated(22, w.basicTerms(6))).tx())
-      accepts(w.runner, genesis(w, _.updated(22, w.basicTerms(6) - 1L)).tx())
+      if (!continuous) {
+        rejectsAtSigning(w.runner, genesis(w, _.updated(22, w.basicTerms(6))).tx())
+        accepts(w.runner, genesis(w, _.updated(22, w.basicTerms(6) - 1L)).tx())
+        rejectsAtSigning(w.runner, genesis(w, _.updated(22, ctx.getHeight.toLong)).tx())
+      }
       Seq(0 -> -1L, 1 -> 29L, 2 -> (maturity - 720L), 3 -> (minFee - 1), 4 -> -1L, 5 -> 0L,
         6 -> (maturity - 29L), 7 -> 0L, 8 -> 100001L, 9 -> 10000L, 10 -> 399L,
         11 -> 1000001L, 12 -> 7999L, 13 -> 0L, 14 -> 1999999L, 15 -> 1999999L,
-        16 -> 8999L, 17 -> -1L, 18 -> 0L, 19 -> 99L, 20 -> 0L, 21 -> 31L,
-        22 -> ctx.getHeight.toLong).foreach { case (i, n) =>
+        16 -> 8999L, 17 -> -1L, 18 -> 0L, 19 -> 99L, 20 -> 0L, 21 -> 31L).foreach { case (i, n) =>
         withClue(s"R5($i)") { rejectsAtSigning(w.runner, genesis(w, _.updated(i, n)).tx()) }
       }
       val malformed = inputAt(g.request.withRegNum(5, emptyBytes), ctx, 4)

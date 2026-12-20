@@ -3,9 +3,11 @@ package specs.bonds
 
 import org.ergoplatform.appkit._
 import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
-import org.scalatest.propspec.AnyPropSpec
+import org.lithosprotocol.sigmafi.standard.{SeriesPoolCompiler, SeriesPoolContracts}
 
-class SeriesPoolPurchaseSpec extends AnyPropSpec with SeriesPoolSpecBase {
+class SeriesPoolPurchaseSpec extends SeriesPoolPurchaseChecks(SeriesPoolContracts)
+
+abstract class SeriesPoolPurchaseChecks(compiler: SeriesPoolCompiler) extends SeriesPoolSuite(compiler) {
   import BondSpecBase._
   import ZcStandardSpecBase.{SigUSD, scripts}
 
@@ -13,7 +15,10 @@ class SeriesPoolPurchaseSpec extends AnyPropSpec with SeriesPoolSpecBase {
     property(s"$kind the deposit cutoff can be the last eligible lending block") {
       withCtx { ctx =>
         val w = World(ctx, kind)
-        val g = genesis(w, _.updated(22, w.h - 1L).updated(6, w.h.toLong).updated(1, maturity - w.h.toLong))
+        val g = genesis(w, terms => {
+          val t = terms.updated(6, w.h.toLong).updated(1, maturity - w.h.toLong)
+          if (continuous) t else t.updated(22, w.h - 1L)
+        })
         val pool = output(accepts(w.runner, g.tx()), 1)
         def deposit(h: Int) = w.deposit(pool, w.seed / 10, w.seed * w.scale / 10, h, (w.buffer - minBox) / 10)
         accepts(w.runner, deposit(w.h - 1))
@@ -138,10 +143,11 @@ class SeriesPoolPurchaseSpec extends AnyPropSpec with SeriesPoolSpecBase {
               Seq(paid, out, successor), w.runner.getAddress, Seq(state, oracle))
           }
           accepts(w.runner, buy())
-          // The same live ask and matching continuation must wait for this pool's start.
-          val later = inputAt(w.pool(terms = w.basicTerms.updated(22, w.h + 1L)), ctx, 1)
-          val laterNext = w.purchase(f, later, price, primary = false)._2
-          rejectsAtSigning(w.runner, buy(source = later, successor = laterNext))
+          if (!continuous) {
+            val later = inputAt(w.pool(terms = w.basicTerms.updated(22, w.h + 1L)), ctx, 1)
+            val laterNext = w.purchase(f, later, price, primary = false)._2
+            rejectsAtSigning(w.runner, buy(source = later, successor = laterNext))
+          }
           rejectsAtSigning(w.runner, buy(origin = w.order(face = f.data.head + 1).orderIn.bytes))
           rejectsAtSigning(w.runner, buy(state = inputAt(f.bond.setContract(scripts(ctx).vault), ctx, 7)))
           rejectsAtSigning(w.runner, buy(state = inputAt(f.bond.removeToken(f.asset, 1), ctx, 7)))
