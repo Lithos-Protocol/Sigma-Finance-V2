@@ -1,26 +1,48 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 2 · 20 December 2026 · Experimental contracts, signed offline**
+**Revision 6 · 23 December 2026 · Accrual Series**
 
-This revision updates the 19 December 2026 draft against `Sigma-Finance-V2` on
-`series-pools`, based on `master` at `17b7079`. The two pool families are implemented
-locally. The client integration, optional protected orders and Lithos settlement
-rules below are proposals. No deployment, live market or audit is claimed.
-Repository links resolve from the `docs` directory of that branch.
+**Build accrual Series first.** A pool is a closed fund with one maturity.
+Everyone who enters after the first loan pays the same price, in which each
+loan rises on a straight line from its purchase price to its face. Loans are
+charged the average rate over the utilization they use, so splitting a loan
+saves nothing. A lender who wants proof that no settled loan is hiding in
+the price can post a separate Lithos order. It needs no change to the pool
+and gets no special price. This replaces the hybrid plan of revision 5, in
+which ordinary entry paid face and only a verified Lithos batch could use
+the discounted model.
+
+The `series-pools` branch of `Sigma-Finance-V2` starts at `master` `17b7079`.
+The two committed contract families are engineering baselines and neither is
+the proposed product. The accrual pool, the average-rate rule and the order
+exist as **test-only prototypes** with signed offline examples (§8.6). They
+omit mint, secondary purchases and native intents. No node has validated
+them, and no deployment or audit is claimed. Repository links resolve from
+the `docs` directory of that branch.
 
 | Scope | Status | Reference |
 |---|---|---|
 | Fundraising with cash-only reopening | Implemented in `d0e7385` | [Guide](SERIES_POOLS.md) · [Pins](SERIES_POOLS_REFERENCE.md) |
-| Continuous deposits | Restored separately in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
+| Continuous deposits | Implemented in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
+| Product 1 · Accrual entry | Agreed direction. Prototype signed in ERG and SigUSD | §4.8, §8.6 |
+| Product 1 · Average-rate loans | Agreed direction. Prototype signed in ERG and SigUSD | §4.9, §8.6 |
+| Protected Lithos order | Prototype signed, with chained checks, sweeps and fill | §6.7–6.10, §8.6 |
 | Client batching and auction routing | Proposed integration with `Lithos-Client` at `dc3961771` | §6.1–6.6 |
-| Optional protected deposits and Lithos block proofs | Design only, no compiled contract or measured premium | §6.7–6.10 |
+| Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
+| 30-block cycle on ordinary Ergo blocks | Deferred research, isolated live-position check signed | §6.11–6.13, §8.4 |
 
-**Reading guide.** [Choose an entry policy](#1-what-the-pool-offers) ·
+**Reading guide.** [Product sequence](#11-product-sequence) ·
+[Accrual entry](#48-accrual-entry-for-product-1) ·
+[Average-rate loans](#49-average-rate-loan-pricing) ·
+[Protected order](#67-the-protected-lithos-order) ·
+[Chained check](#68-checking-a-portfolio-of-any-size) ·
+[Pool input contention](#pool-input-contention) ·
+[Liquidation](#12-borrower-friendly-liquidation) · [Entry and routing](#13-entry-and-routing) ·
 [Lifecycle](#2-system-topology-and-lifecycle) · [Contracts](#3-contract-specification) ·
-[Pricing](#4-utilization-rates-and-deposit-pricing) · [Limits](#5-guarantees-and-limits) ·
-[Client and Lithos proposals](#6-proposed-lithos-client-integration) ·
-[Protected orders](#67-optional-protected-deposit-orders) · [Evidence](#8-implementation-and-verification)
+[Recovery ceiling](#45-an-enforceable-recovery-ceiling) · [Limits](#5-guarantees-and-limits) ·
+[Integrated market](#7-series-with-integrated-liquidity) · [Interactive worksheet](SERIES_POOL_ECONOMICS.html) ·
+[Evidence](#8-implementation-and-verification) · [Prototypes](#86-accrual-and-order-prototypes)
 
 ---
 
@@ -33,7 +55,136 @@ shares in the same pool. The lender takes a proportional interest in the final
 proceeds, including any losses. The purchase rate is a threshold for each loan.
 Idle cash earns no interest.
 
-### Choosing between the two implemented families
+### 1.1 Product sequence
+
+The lender chooses a currency, maturity and amount. Show an estimated
+payout, downside, costs and the earliest redemption conditions. All holders
+of a given `L` have the same rights however they acquired it. The underlying
+ZC bonds keep their separate asset IDs and three-unit supply.
+
+| Decision | Product 1 · Accrual Series | Product 2 · Series with integrated liquidity |
+|---|---|---|
+| Purpose | Learn whether users want pooled fixed maturities and where trading demand concentrates | Protect existing recoveries on new issues and fund a market for transfers |
+| Primary issuance | §4.8 accrual price on every path | §4.6 maximum remaining credit on every path |
+| Loan pricing | §4.9 average rate and a fixed charge per loan | Same |
+| Fundraising | Opening window before the first loan | Same option. Market funding is a separate commitment |
+| Liquidation | Return borrower surplus under §1.2 | Same objective plus exact per-slot limits on all net LP credits |
+| Early exit | Independent bids, asks and AMMs where available | The same routes plus a dedicated, finite bid |
+| Principal risk | An unswept loss still counts on its line. Later repayments and defaults are shared | Entrants can pay for unrealized gains. The market sponsor bears inventory risk |
+
+**A closed fund, with limited late entry.** Lenders subscribe before the
+first loan, the pool lends until its last purchase height, then collects and
+pays out. Entry after lending starts is a convenience. Late money dilutes
+the unlent cash and arrives with less time to earn, so the usual answer for
+a late lender is the next series.
+
+| Term | Status | Rule |
+|---|---|---|
+| Accrual entry price | Agreed | §4.8, one price for direct deposits, intents and orders |
+| Average-rate loans | Agreed | §4.9 |
+| Opening window | Agreed | An immutable first lending height `H`. Zero means immediate lending, otherwise `mint height < H < K` |
+| Earlier deposit cutoff | Proposed | Set `K` well before `M - Dmin`. Return falls quickly for late entrants (§4.8) |
+| Loan size cap | Proposed | Limit one loan to a share of `C + P`, so one default cannot dominate a series |
+| Redemption while slots remain | Proposed | After `M`, let a holder take their share of current cash and give up the unswept claims. One stuck slot then cannot block everyone |
+| Auction length limits | Proposed | The terms admit about 2,000,000 blocks, near 7.6 years. Choose a bound that fits a dated product |
+| Few templates per maturity | Proposed | One or two standard term sets per date, so liquidity is not split |
+
+Borrow the first-lending-height check from the fundraising family for both
+primary and secondary purchases. Before `H` admit cash deposits and prevent
+purchases. Keep the §3 custody model, `2N + 1` supply and dedicated slot
+markers. Update register lengths, mint, operations, intent budgets, compiler
+pins and client recognition together. Neither committed family implements
+these combined rules.
+
+**Separate releases.** Decide the product at genesis. A series priced on
+accrual cannot promise universal non-dilution retroactively. A future
+integrated series has its own `L`. Avoid opening two thin markets for
+identical dates by default. Keep the verified origin, terms and product
+visible in every route.
+
+### 1.2 Borrower-friendly liquidation
+
+The borrower should keep realizable collateral value above the contractual
+debt and disclosed liquidation costs. Distinguish **returning surplus** from
+**how new lenders pay for old claims**. Product 1 requires the former and
+prices unswept loans on their accrual line. It needs no aggregate recovery
+ceilings. Product 2 additionally constrains every receipt under §4.5,
+including voluntary overpayments and residual ERG.
+
+The [standard bond](../contracts/bonds/core/ZC_Standard_Bond.ergo) pins
+the vault, two reserve units, originating bond box ID and liquidation tag.
+It executes the expression committed in R8. The [current oracle rule](../contracts/bonds/liquidations/ZC_Standard_ERG_SigUSD_Liquidation.ergo)
+requires the collateral to enter the vault. A new expression can enforce
+a different split at liquidation. The [collateral policy](../contracts/bonds/policies/ZC_Standard_ERG_SigUSD_CollateralPolicy.ergo)
+must authorize that exact new expression on primary and secondary purchases.
+A later auction is a separate spend. The [vault](../contracts/bonds/core/ZC_Standard_BondVault.ergo)
+alone does not bind the destinations of a holder's subsequent claim.
+
+**Candidate settlement rules, subject to design review**
+
+1. Keep separate eligibility checks for a fresh pre-maturity ratio breach
+   and maturity default. Keep the [fill guard](../contracts/bonds/policies/ZC_Standard_ERG_SigUSD_FillGuard.ergo).
+   A refund reduces the cost of an immediate liquidation. The guard can
+   prevent originating the distressed loan in the first place.
+2. For collateral already in the repayment currency, allocate the required
+   debt and permitted costs once. Return the excess to the original
+   borrower with the correct bond ID tag. Exclude the lender's execution
+   reserve from borrower collateral. If recovery is short, record the
+   actual loss. A liability limit cannot make a shortfall disappear.
+3. For collateral requiring conversion, define whether the borrower gets
+   assets in kind at liquidation or the realized excess after sale. Prefer
+   realized proceeds for a pooled auction. Preserve the borrower script
+   hash, position identity and immutable cost terms through every custody
+   change. Enforce the split on the final spend, including a ready path
+   with no auction. A promise extending to ordinary, non-Series lenders
+   needs its own enforceable settlement path. A freely claimable vault
+   cannot make those lenders honor a future auction refund.
+4. Fund dust and claim boxes before accepting the loan. No borrower
+   signature should be necessary to recover pool funds. Reconcile every
+   token and nanoERG, including later collateral additions, and block
+   reuse of a refund across bonds. Define the treatment of third-party
+   excess payments separately from collateral surplus.
+
+Before launch, fix the liquidation charge, treatment of mixed lots,
+rounding, box funding and stale-oracle behavior at maturity. Compare the
+borrower's cost of repayment with waiting for default. A free or cheaper
+default can change incentives. Do not silently assign surplus to the
+executor or force an auction to accept a particular maximum bid.
+
+### 1.3 Entry and routing
+
+A single **Lend** action can compare primary issuance with acquisition of
+the same `L` from existing holders. Compute executable output after the
+posting fee, execution fee, liquidity charge if any, price impact and reserve
+funding. Show recoverable box value separately. A swap moves outstanding
+claims. Only the net primary contribution funds new loans. An exit before
+maturity is a sale, subject to available bids.
+
+- **Ordinary.** Quote cash plus accrued loans on the actual input. A lender
+  may use this route in any block. Requote after every change to the pool.
+  Show the possible cost of entering before a loss is swept, 16.3% of the
+  shares in the §4.8 example.
+- **Protected order.** The same price, filled only when every open loan was
+  live at the end of the previous block and every settled one has been swept
+  (§6.7). Show the fee, expected wait, minimum shares and expiry. An
+  unfilled order costs no execution fee and falls back only if its owner
+  posts something else.
+- **Split.** Compare marginal units at actual depth, including fixed costs
+  and integer rounding. Stop buying existing shares when the next unit
+  costs more than the available primary alternative or the lender's limit.
+  Promise an atomic aggregate minimum only if a contract verifies all legs.
+  Otherwise quote separate transactions, bound partial fills and preserve
+  a refund path.
+
+In Product 2 a lender entering at the ceiling earns little on an already
+deployed book unless new lending adds value. With 100 original shares and
+110 due, an entrant paying 11 receives 10 shares. If only the new 11 is lent
+for a 10% term return, the entrant receives just `10/110 × 1.1 = 0.1` ERG
+of that interest, about 0.91% on their capital. The example assumes full
+collection and ignores fees and rounding. Quote the expected return on the
+lender's purchase price, never the loan rate as a pool APY.
+
+### Existing contract families
 
 | Decision | Fundraising with cash-only reopening | Continuous series |
 |---|---|---|
@@ -42,6 +193,7 @@ Idle cash earns no interest.
 | When a loan settles elsewhere | Deposits wait for the last sweep | Unswept face still enters the price |
 | Deposit valuation | Realized cash per outstanding share | Cash plus discounted unswept face per share |
 | SigUSD execution reserve | Each entrant funds a proportional share above the box floor | Top-ups voluntary, reserve excluded from the quote |
+| Series pool in this revision | Supplies the opening window | Supplies the live-loan entry path, repriced in §4.8 |
 | Useful when | Lenders want a funding window and an entry price based on settled cash | A creator wants to deploy the seed immediately and admit later lenders |
 | Main limitation | One remaining position can close entry through the cutoff | Settlement timing and model error can transfer value between cohorts |
 
@@ -50,6 +202,10 @@ been swept. A pending deposit gives no reservation of price, capacity or priorit
 A creator selects the family at issuance. Its terms and scripts stay fixed. A
 deposit order can impose stricter conditions on its own execution. It cannot
 advance the opening height or loosen the pool's rules.
+
+The fundraising family's cash-only reopening remains a tested reference.
+The recurring 30-block cycle in §6.11–6.13 and the rolling ladder in §7.8
+are outside the initial product scope.
 
 ### Compatibility with the ZC Standard
 
@@ -544,6 +700,9 @@ Recompute every leg against its own successor.
 
 ### 4.2 Kinked yield curve and loan acceptance
 
+This section describes the committed contracts. Product 1 keeps the curve and
+replaces the acceptance test with §4.9.
+
 The annual simple rate in basis points is the exact fraction `Y/W`. Interpolate
 between base, kink and full utilization. Keep the rational value until the final
 comparison. The graph is schematic and uses illustrative term values.
@@ -622,7 +781,8 @@ positive cash. The rate curve has no role in pricing this deposit.
 shares_i = floor(d_i × S / C)
 ```
 
-**Continuous series.** Evaluate the same rate curve using
+**Existing continuous series only.** Evaluate the
+same rate curve using
 `U_num = P`, `U_den = C + d + P`. All entrants in the transaction use the
 same post-deposit utilization. With `Q` defined above,
 
@@ -637,7 +797,7 @@ With positive cash and no positions the price reduces to the cash formula.
 A larger deposit can lower the rate and raise the assigned value of the existing
 claims. Batch composition and time to maturity can therefore affect a quote.
 The aggregate calculation runs in constant time with respect to portfolio
-size. A shared maturity makes the discount calculation simple. It supplies
+size. A shared maturity makes this calculation simple. It supplies
 no evidence about the realizable value of a specific loan.
 
 **Worked continuous quote.** With 1,000 displayed shares, 200 ERG cash,
@@ -673,7 +833,8 @@ some value earned before entry. Before the sale sweep the entrant receives
 fewer shares, absorbing part of an earlier loss. A minimum output can reject
 a bad quote for the entrant. It cannot prevent later issuance to someone
 else. The fundraising family excludes both early entries by waiting for the
-last sweep. §6.7 describes an optional order for a narrower guarantee.
+last sweep. Product 1 replaces this price with the accrual line in §4.8. Product 2
+protects every issue using the hard bound in §4.5–4.6.
 
 ### 4.4 Operating costs and SigUSD reserves
 
@@ -685,7 +846,7 @@ intent's ERG above the fee and delivery floor caps that owner's contribution.
 Reject an insufficient budget and return the unused balance to the owner.
 This preserves the pre-deposit ERG backing per share.
 
-For continuous pools the balance cannot decrease during deposit. An outside
+For the existing continuous contracts the balance cannot decrease during deposit. An outside
 top-up is possible, but the ordinary SigUSD intent returns its ERG less the
 fee. Remaining ERG above the floor participates in redemption. Its per-share
 amount can fall even when every settled claim is swept first.
@@ -701,6 +862,361 @@ For example, at 10% with 21,600 blocks left, 0.1 ERG principal and a
 full repayment and recovery of the liquidation reserve and floors, spending
 0.002 ERG on each of pull and sweep leaves a loss of about 0.003137 ERG.
 
+### 4.5 An enforceable recovery ceiling
+
+**Product 2 only.** Define the most each position can ever
+add to the assets shared by `L` holders. Price new shares against that
+maximum until the position is swept. A borrower can still repay the whole
+debt and a buyer can still pay the clearing price for the collateral.
+Enforcement belongs in the pool and slot scripts. The underlying ZC bond,
+vault, three bond units, `2N + 1` LP issuance and separate `A` supply can
+stay as they are. Every share of one series has the same rights and can
+trade on an AMM.
+
+#### What the current scripts actually bound
+
+- [Bond settlement](../contracts/bonds/core/ZC_Standard_Bond.ergo)
+  accepts at least the required repayment. ERG includes the lender fee
+  reserve. A token repayment has a separate ERG requirement. Liquidation
+  returns collateral whose composition may have changed since purchase.
+- [Slot custody and sale](../contracts/bonds/pools/EXP_PoolBondSlot.ergo)
+  impose minimum amounts. The auction opening is a starting **ask**.
+  A buyer may pay more. With enough currency already held, even the ask
+  applies to additional proceeds. A slot can also receive extra ERG.
+- [Sweep](../contracts/bonds/pools/EXP_Pool_SweepSlots.ergo) requires the
+  entire net amount described in §3.3, including overpayments. Refusing to
+  sweep an excessive receipt could strand the position and delay every
+  redemption. Reducing the credit by one unit already fails today.
+
+In the ERG example in §4.3, `C = 13.984`, `S = 20`, `R = 7` and `d = 2`.
+The same 120% opening admitted both of the high bids below. The columns
+through "Current shares" are offline signing results for alternative
+histories. The last two columns illustrate a **proposed** net limit of
+7.007 ERG on the same position, holding the starting cash fixed.
+
+| Outcome | Net ERG today | Current shares if swept first | LP credit with cap | ERG outside pool |
+|---|---:|---:|---:|---:|
+| Normal repayment | 7.007 | 1.905578581 | 7.007 | 0 |
+| Repayment plus 1 ERG | 8.007 | 1.818925924 | 7.007 | 1 |
+| Sale at 120% of face | 8.400 | 1.786990707 | 7.007 | 1.393 |
+| Sale at 150% of face | 10.500 | 1.633719980 | 7.007 | 3.493 |
+| Sale at 45% of face | 3.150 | 2.334539512 | 3.150 | 0 |
+
+Before **any** of these sweeps the current model issued 1.912827996 shares.
+There is no useful ceiling in these rules based solely on face, initial
+collateral or opening bps. A fixed entry fee calibrated to ordinary
+repayment can leave substantial dilution on a high sale.
+
+#### Fix the entitlement when buying the bond
+
+One candidate gives lenders the ordinary full repayment economics. All
+amounts below are raw units. Let `r_i` be the **actual** lender reserve
+`bond.R9(0)`, including on secondary purchases. It can differ from the new
+pool's fee setting. With slot funding `g = 2m + pullFee + sweepFee`, charging
+both scheduled fees once leaves `2m`. Use `m` as the standard token
+repayment box allowance for the quote. The bond's required ERG floor can
+be smaller.
+
+| Market | Maximum lending currency `b_i` | Separate maximum nanoERG `e_i` |
+|---|---:|---:|
+| ERG | `R_i + r_i + 2m` | 0, already included |
+| SigUSD | `R_i` in raw SigUSD | `r_i + m + 2m` |
+
+For the fixtures `r_i = 0.005` ERG. Ordinary repayment therefore contributes
+at most 7.007 ERG or 7 SigUSD plus 0.008 ERG. A higher immutable limit
+could retain more auction upside. It raises the entry price of every
+unswept claim with that limit, even if it ultimately repays normally.
+These are proposed terms, never a promised recovery or an oracle valuation.
+
+1. At mint initialize two additional R4 totals `T = sum(b_i)` and
+   `Terg = sum(e_i)` to zero. At both primary and secondary purchase check
+   the genuine bond, derive the limits and add exactly one pair to the
+   totals alongside `n, F, P`. Carry the pair in an extended slot R8.
+   If refunding the borrower, also bind the original `bond.R5` script hash,
+   for example in an extended slot R7 beside `L`. The vault does not supply
+   it later. Preserve these commitments through pull, auction, sale and
+   refresh, including when stripping metadata.
+2. Keep gross custody through settlement. At the final sweep compute the
+   actual net receipt `x_i` as in §3.3. A direct repayment deducts pull
+   and sweep once. A ready slot already paid for its pull and deducts only
+   sweep. Exclude any separately reserved refund funding. In SigUSD compute
+   the net ERG amount `y_i` independently. Pin fees and their disposition
+   so retained execution budgets cannot bypass the limits.
+3. For each position credit **exactly** `min(x_i, b_i)` and in SigUSD
+   **exactly** `min(y_i, e_i)`. Route every remaining unit to the committed
+   destination in that transaction. Enforce exact pool deltas, distinct
+   outputs tagged by the spent slot ID and conservation in both currencies.
+   Return one genuine `A` and subtract the original limits exactly once,
+   even on a loss. Check for zero totals when the last position leaves.
+4. Use wide arithmetic before addition and multiplication. Bound stored
+   totals, future cash plus maximum credits, token quantities and output
+   values to encodable ranges. Reject a purchase or subscription that
+   exhausts required headroom. Preserve the totals on every other path.
+   Recompile and pin the full family, including mint, guard, operations,
+   slot and intent. A change confined to the quote or the order leaves
+   other entry and recovery paths free to break the invariant.
+
+Apply the limit **per slot** before summing. With two limits of 7.007,
+receipts of 3.150 and 10.500 credit 10.157 and send 3.493 outside the pool.
+Capping the combined 13.650 at 14.014 would credit it all. A batcher could
+then change the payout by grouping a gain with a loss.
+
+#### Who receives the excess
+
+**Return liquidation surplus to the original borrower.** One candidate
+is a separate claim using §1.2. The treatment of other overpayments remains
+open. Returning every excess unit to the borrower would also give them
+amounts overpaid by a third party. Specify that choice before issuance.
+A discretionary batcher output or a promise to return the excess to the
+same shares later would defeat the design.
+
+Even one nanoERG or one token unit needs a spendable destination. One
+implementation would pre-fund a fixed ERG amount per slot, separate from
+`g`, at purchase. Preserve it outside the auction lot, held balance,
+refresh bounty and LP credit. At sweep create a small pinned claim holding
+that funding and any excess, bound to the slot ID and beneficiary hash.
+Require the claim to pay its beneficiary under a specified withdrawal rule.
+This lets a sweep finish without the borrower online or their full script
+available. Always sending the funding to the beneficiary, even at zero
+excess, is simple but costs the pool money on every purchase. Include it
+in utilization, funding and net yield estimates. Test minimum value, rent,
+fees, token dust and unavailable beneficiaries. Another design must account
+explicitly for unused funding without adding an unpriced LP receipt.
+
+The ceiling has to be part of the original lender rights. Switching it on
+only when a new depositor appears could take an already-earned surplus from
+incumbents. Existing uncapped series keep their rights.
+
+**Compare the amounts before choosing a cap.** In the 150% sale, waiting
+for the sweep would leave the original holders with 24.484 ERG. Under
+today's model an early 2 ERG deposit leaves those holders with a claim on
+`20 × 26.484 / (20 + 1.912827996)`, about 24.1721 ERG. The transfer caused
+by issuance is about **0.3119 ERG**. A 7.007 limit prevents that transfer
+but gives up **3.493 ERG** of sale proceeds even without a deposit. This
+example tests the rules with a funded bid. It gives no estimate of how
+often such a bid occurs. Evaluate high-sale frequency and net yield before
+choosing a face-based ceiling. If all liquidation upside must stay with
+holders, cash-only reopening or buying existing `L` on a secondary market
+avoids issuing against unknown receipts.
+
+### 4.6 Issuing shares without diluting existing recoveries
+
+For Product 2 read the **pre-deposit** supply `S`, settled cash `C`
+and remaining maximum credits. Write `U` for the upper bound in lending
+currency and `Uerg` for the independent SigUSD operating balance bound.
+The pool floor `m` is excluded, as in §3.3. For each order use
+
+```text
+U          = C + T
+shares_i   = floor(d_i × S / U)
+Uerg       = (pool.value - m) + Terg                 [SigUSD only]
+required_i = ceil(shares_i × Uerg / S) nanoERG       [SigUSD only]
+```
+
+Use the same inputs for every owner. Require positive supply, denominator,
+deposit and allocation, enforce `minOut`, owner fee and ERG budgets, and
+respect the circulating cap. The entire `d_i` must reach lending cash.
+Return unused funding. Sum individual floors and reserve ceilings without
+awarding rounding leftovers to the executor. For a direct path use the
+same rule with one contribution or disable the path. Apply it to **all**
+issuance, including any Lithos route. Keep §4.1–4.2 for purchase eligibility.
+Entry no longer depends on guessing the market rate of a live position.
+
+**Proof.** Consider the same outcomes for the old book with and without a
+deposit. Let `V` be old cash plus all actual net credits from those positions.
+Each credit is bounded, so `0 <= V <= U`. For total new shares `s` and net
+new cash `d`, the issuance rule implies
+
+```text
+s × V <= s × U <= d × S
+(V + d) / (S + s) >= V / S
+```
+
+Thus adding the deposit cannot reduce the old holders' proportional claim
+on that cash and those recoveries. The independent ERG contribution gives
+the same inequality for the SigUSD reserve. At a sweep the bound falls by
+the unused part of that position's entitlement. At another issue the proof
+applies again to the then-current book. When no positions remain, the rule
+reduces to §4.3 cash pricing and §4.4 proportional reserve funding.
+
+**Scope.** This isolates the effect of issuance. Defaults still hurt all
+holders. New lending decisions, execution costs, refresh, rent, terminal
+box value and redemption rounding are outside the comparison. There is no
+guarantee of return, time to recovery or AMM price. A depositor paying the
+full cap receives no discount for waiting on old loans. Their prospective
+yield can depend mostly on redeployment. Near `K`, that may be unattractive.
+
+For the ERG example the upper bound is `13.984 + 7.007 = 20.991`. Depositing
+2 ERG buys **1.905578581 shares** before settlement, exactly the normal
+repayment quote at this precision. If only 3.150 is recovered the bound
+falls to 17.134 and the same deposit after the sweep buys **2.334539512**.
+The early entrant bears the pricing disadvantage. A completed high sale
+still credits at most 7.007 under these terms.
+
+### 4.7 Entry fees and the value of better timing
+
+An issuance discount can compensate existing lenders without enumerating
+addresses. Keep all the new cash inside the pool and issue fewer shares.
+A fee paid to a batcher does not fund LP backing. A separate transfer out
+of the deposit reduces `d` and must reduce the share calculation too.
+
+Let `Vmodel` denote the §4.3 continuous estimate at this batch's size.
+Ignoring integer rounding, the reduction in modeled shares needed to reach
+the conservative quote is `max(0, 1 - Vmodel / U)`. Compute the actual floor
+directly from `U`. Do not charge this difference twice. The deposit itself
+funds the protection. Entrants also participate in the resulting pool.
+
+In the worked example `Vmodel` is about 20.911446 ERG. Reducing modeled
+shares by about 37.90 bps would cover the normal repayment. A fixed 40 bps
+would miss the uncapped 150% sale, which would require about 1,459.14 bps
+for that realized outcome. Neither number is a recommended fee.
+
+Product 2 could add an explicit surcharge above the universal
+minimum. A protected order can
+help clear losses sooner and lower `U`. It cannot discount outstanding
+rights. To release a larger `s` for the same `d`, a sponsor must add at
+least `max(0, ceil(s × U / S) - d)` of real lending cash and cover any ERG
+shortfall. Quote proof fees separately. Start with no extra surcharge until
+there is evidence that it improves execution or participation.
+
+### 4.8 Accrual entry for Product 1
+
+Every deposit after genesis, on every path, values each unswept loan on a
+straight line from its purchase price to its face at maturity.
+
+```text
+at purchase, height h0      slope_i = floor((R_i - p_i) × 10^6 / (M - h0))
+stored in the pool          G = sum(slope_i), Rsum = sum(r_i)
+value at height h           V = C + F - G × (M - h) / 10^6 + allowance
+allowance, ERG market       Rsum + 2m × n
+allowance, SigUSD market    0, with ERG handled separately below
+
+shares_i = floor(d_i × S / V)
+SigUSD ERG due_i = ceil(shares_i × E / S)
+E = (pool.value - m) + Rsum + 3m × n
+```
+
+`R_i` is face, `p_i` the price paid and `r_i` the liquidation reserve
+`bond.R9(0)`. All loans in a pool share `M`, so one sum of slopes replaces
+the whole list and a quote takes constant time. The contract keeps the
+`10^6` scale on both sides: `shares × V × 10^6 <= d × S × 10^6`. With no
+loans the price is realized cash.
+
+**State.** Pool R4 becomes `(n, F, P, G, Rsum)`. Slot R8 gains `slope_i` and
+`r_i`. A purchase adds both, every slot transition preserves them and a sweep
+subtracts them once. Require all five totals to be zero together. Deposits,
+refresh and redemption leave them unchanged.
+
+**Rounding.** Flooring a slope can only raise the value, against the entrant,
+by less than `(M - h0) / 10^6` raw units per loan. That is under one raw
+unit for any loan shorter than about 3.8 years.
+
+**Bounds.** With `S <= 10^15 < 2^50`, Long totals and the `10^6` scale, both
+sides of the share check stay below `2^136`. Reject a purchase whose slope or
+running total does not fit a Long.
+
+#### Why accrual
+
+| Price for an open loan | Effect on holders | Effect on entrants | Main weakness |
+|---|---|---|---|
+| Face plus reserves (revision 5 ordinary route) | An entrant can never buy earned or unearned interest cheaply | Pays today for interest not yet earned, so late entry earns little | Discourages top-ups |
+| Curve at current utilization (revision 5 verified route, §4.3) | Value moves when utilization moves, without any loan changing | Gains when a loan repays | Can value a new loan below its cost, and depends on deposit size |
+| **Accrual line** | Starts at cost and reaches face. Earned interest stays with holders | Pays for interest as it is earned | Still counts an unswept loss, and an early repayment pays the rest of the line at once |
+
+On the example curve, a loan at 98% utilization with 30 days left costing
+1,000 is worth 974.4 under the curve price on the day it is made. One 90 ERG
+loan made at 80% utilization lowers pool value from 998.1 to 986.5. On the
+accrual line a new loan changes pool value only by its execution fees.
+
+**Signed comparison.** One loan of 30% of a pool, half way to maturity, and
+a deposit of 10% of the seed. Raw shares, ERG market.
+
+| When the deposit lands | Face | Accrual |
+|---|---:|---:|
+| Loan live | 1,901,817,950 | 1,951,387,368 |
+| After its repayment is swept | 1,901,817,950 | 1,901,817,950 |
+| After a sale at 45% of face is swept | 2,331,997,329 | 2,331,997,329 |
+
+A deposit just ahead of an early repayment gains about 2.6% on the shares.
+Face pricing removes that gain. Entering before the loss is swept costs the
+entrant 18.4% of the shares under face and 16.3% under accrual. SigUSD gave
+the same proportions.
+
+**Simulation.** 1,500 random 90-day series per scenario, with sweeps within
+a day. Yearly return by time of entry, in percent.
+
+| Price | No default: founders / first half / second half | 5% of loans default |
+|---|---:|---:|
+| Face | 25.2 / 17.9 / 7.0 | 11.2 / 1.6 / −18.7 |
+| Curve | 20.4 / 25.0 / 20.6 | 6.5 / 8.5 / −5.3 |
+| **Accrual** | **21.4 / 22.7 / 20.3** | **7.5 / 6.2 / −5.6** |
+
+Accrual gives the closest returns across entry times without default. Late
+entrants lose under every price when loans default, because they share the
+losses with little time to earn. That supports an earlier cutoff. The best
+and worst instant gains from timing were +0.32% and −1.55% under accrual,
+and zero once everything was swept. The curve price gave a well-timed
+entrant about +5.2%, and +5.0% even on a swept book. The levels come from
+the example curve and strong demand. They compare prices and forecast
+nothing.
+
+#### How other protocols handle the same problem
+
+| Protocol | Approach | Relevance |
+|---|---|---|
+| [Maple](https://docs.maple.finance/technical-resources/pools/pool-accounting.md) | One aggregate issuance rate accrues interest in a straight line. [Deposits ignore and withdrawals include](https://docs.maple.finance/technical-resources/pools/exchange-rates.md) unrealized losses | Same constant-time sum. The same choice as here: an entrant pays the price before the loss |
+| [Morpho, fixed-rate vault adapter](https://github.com/morpho-org/vault-v2/pull/1252) | Values each position from its own entry rate. The linked pull request was closed | Price from purchase terms, never from today's rate |
+| [Exactly](https://docs.exact.ly/guides/features/earnings-accumulator.md) | Releases fixed-rate earnings gradually through an accumulator | Avoids a jump that a fast depositor could take |
+| [Notional](https://docs.notional.finance/notional-v3/product-guides/providing-liquidity.md) | Values fixed-rate assets at market rates | Closer to the curve price, with a traded market behind it |
+
+None of them removes the information advantage of someone who knows about a
+repayment or default first. They shrink the step in price, or restrict exits.
+
+### 4.9 Average-rate loan pricing
+
+**The problem.** The committed contracts charge a whole loan the rate at the
+utilization it leaves behind. Borrowing 900 ERG from a fresh 1,000 ERG pool
+for 30 days costs about 22.19 ERG in one loan and 7.32 ERG in nine. That
+rewards splitting, which costs block space and slots.
+
+**The rule.** Charge the average of the curve over the utilization the loan
+uses. Let `T = C' + P + p`, unchanged by a loan apart from its costs, and
+let `y(u)` be the §4.2 curve in basis points.
+
+```text
+interest >= (D / B) × T × integral of y(u) du,  from P/T to (P + p)/T
+R - p    >= interest + fixed
+fixed     = perLoanCharge                                  SigUSD
+fixed     = perLoanCharge + batcherFee + pullFee + sweepFee   ERG
+```
+
+The integral depends only on its two ends. Two loans that cover the same
+range at the same height pay the same interest between them, rounded up
+once more. Each also pays its own fixed amount, so splitting costs the same
+or more. The 900 ERG example pays 6.247 ERG of interest however it is split.
+The kink is integrated exactly, in integers, and the test is a single
+comparison.
+
+`perLoanCharge` is a new immutable term in the lending currency. It matters
+most in SigUSD, where today's check counts no execution cost at all. ERG
+counts only the batcher fee today, and the prototype counts all three.
+
+| Signed total of interest and costs, 920 of a 1,000 pool | 1 loan | 2 loans | 4 loans |
+|---|---:|---:|---:|
+| 9.2 ERG, nanoERG | 96,485,723 | 105,868,775 | 124,641,796 |
+| 9.20 SigUSD, raw units, zero fixed charge | 9 | 9 | 11 |
+
+**Effect on borrowers.** A single large loan becomes much cheaper than
+today and a sequence of small ones slightly dearer. Lenders earn less at
+high utilization than the current curve suggests. Choose `rOpt` and `rMax`
+again for the average, since the same numbers give a gentler curve.
+Splitting across blocks, accounts or pools remains possible. It no longer
+pays in a single pool, except to the extent that cash returns in between.
+
+**Bounds.** With cash and principal below `2^63` each, rates at most `10^6`
+bps and fewer than `2^31` blocks, the interest side is below `2^225` and
+the other side below `2^203`. Both fit a signed 256-bit integer.
+
 ---
 
 ## 5. Guarantees and limits
@@ -710,6 +1226,7 @@ full repayment and recovery of the liquidation reserve and floors, spending
 | Counterfeit pool or slot | Verify mint provenance and the guard's majority of `L`. A genuine `A` is required even after a slot no longer holds a bond. A copied R7 or tree proves nothing by itself. |
 | Extinguish | Both claim paths pin the two-unit vault and require a three-unit burn. The ordinary borrower Extinguish path supplies no vault. |
 | Reuse of an output or mixed pools | One input at the given guard script, exact script routing, matching pool ID and marker, indexed non-sweep successors and tagged per-intent payments. Validate every leg before signing a composite transaction. |
+| Entry price and unswept losses | §4.8 counts an unswept claim on its line, so a new entrant can overpay after a loss and gain a little before an early repayment. The protected order covers one entrant against the first case. |
 | Early bank run | No redemption before maturity and complete recovery. Secondary exits rely on liquidity and do not remove pool cash. |
 | First deposit and rounding | The seed and cap constrain initial supply. Require positive allocations. Individual floors, the SigUSD ceilings and terminal residue are specified in §3–4. |
 | Stale or impaired claims | The continuous model can misprice unswept claims in either direction. A live bond can already be undercollateralized. A position count alone says nothing about credit quality. |
@@ -723,11 +1240,12 @@ full repayment and recovery of the liquidation reserve and floors, spending
 
 ## 6. Proposed Lithos Client integration
 
-**Design only.** The pool scripts in §3 do not depend on Lithos. A wallet
+**Design only, except the order prototype in §6.7–6.10.** The pool scripts in §3 do not depend on Lithos. A wallet
 or an independent batcher can submit their ordinary transactions. This
 section describes work for `Lithos-Client`, based on its existing ZC and
 LithosDex V2 paths at `dc3961771`. The cited modules exist, while the pool
-extensions, configuration and endpoints below are proposed.
+extensions, configuration and endpoints below are proposed. The cycle
+in §6.11 also works as a design for independent batchers.
 
 ### 6.1 Module-by-module integration map
 
@@ -740,13 +1258,13 @@ existing candidate and arbitrage stages for producer-specific dependencies.
 | Readers | `ZcBoxes.scala` | Parse mint, pool, slot and intent defensively. Check types, sizes, bounds, pins, marker ID and schedule before indexing. Reject truncated or ambiguous states. |
 | Tracking | `ZcBook.scala`, `ZcTracker.scala`, `ZcFeed.scala` | Index by `L`, slot by pool and bond asset, intent by pool. Maintain parent-anchored confirmed state, candidate changes and a separate `CompleteMempool` overlay. Roll back all three on a branch change. |
 | Resolution | `ZcResolver.scala`, `ZcBatchPlanner.warmCaches` | Resolve verified request origins, collateral policies and variable-64 disclosures in the background. Bound positive and negative caches, invalidate on a reorg. |
-| Price and rules | `ZcPricing.scala`, `ZcRules.scala` | Port the exact kink, purchase limits, window choice, subscription floors, reserve ceilings, auction targets and maturity checks. Expose a refusal reason per path. |
+| Price and rules | `ZcPricing.scala`, `ZcRules.scala` | Port the §4.8 accrual price, the §4.9 integral, purchase limits, reserve requirements, auction targets and maturity checks. Expose a refusal reason per path. |
 | Matching | `ZcMatcher.scala`, `ZcPrecomputedMatches`, `ZcBatcher.cachedMatches` | Let verified pools compete with offers. Simulate successive signed outputs and invalidate stale matches. |
 | Transactions | `ZcBatchTransactions.scala`, `ZcSizing.scala` | Build mint, primary, secondary, pull, direct and mixed sweep, deposit, redemption, refund and both refresh paths. Check actual serialized bytes, costs and minimum value at each output. |
-| Scheduling | `ZcBatchPlanner.scala`, `ZcBatcher.scala` | Order spends per pool, declare every dependency, isolate invalid pieces, and stop dependent chains after refusal. |
+| Scheduling | `ZcBatchPlanner.scala`, `ZcBatcher.scala` | Coordinate public and candidate claims, select the first guard spend, advance signed successors and rebuild stale chains under §6.4. |
 | Liquidations | `ZcCollateralPricing.scala`, `ZcCollateralArb.scala`, `ZcMempoolArb.scala`, `ArbStage` | Add a slot target using §3.4. Treat the carried marker and protected currency separately from saleable collateral. |
 | Accounting | `BatchingStatistics.scala` | Attribute execution fees to SigmaFi and realized auction trading profit to arbitrage, counting each once. |
-| API and wallet | `ZcReads.scala`, `ZcWrites.scala`, `ZcJson.scala`, `ZcDrafts.scala`, `ZcUserTransactions.scala` | Expose pool discovery, creation, deposit and redemption. Show family, dates, idle cash, unswept claims, auction exposure, execution reserve, quote, fees, minimum, expiry and proof cutoff. |
+| API and wallet | `ZcReads.scala`, `ZcWrites.scala`, `ZcDrafts.scala`, `ZcJson.scala`, `ZcUserTransactions.scala` | Expose pool discovery, creation, deposit and redemption. Show family, dates, idle cash, unswept claims, auction exposure and reserve. Return the accrual quote, input ID, cutoff, fees, minimum and expiry. For a protected order add the count of live and unswept loans and an estimated wait. |
 
 Suggested records are `ZcSeriesPoolMint`, `ZcSeriesPool`, `ZcPoolSlot` and
 `ZcPoolIntent`. Index pools by LP ID, then slots by pool and underlying
@@ -792,14 +1310,15 @@ the matching maturity. Price the actual order size again before signing.
 A pool is a singleton. Each successor spend must take the actual signed
 output of its predecessor. Record all parents, including vault, oracle,
 slot and funding dependencies. The following is a preferred scheduling
-policy for ordinary transactions. The snapshot rule in §6.8 is stricter.
+policy. Decide whether a protected fill will use the pool **before**
+committing any other guard spend (§6.4). Its sweeps must include the order.
 
 | Stage | Proposed action | Pool effect |
 |---:|---|---|
 | 0 | Include available repayments, eligible liquidations and independent packed refunds or refreshes. | A bond can become a vault without spending the pool. |
 | 1 | Pull vaults as needed, retaining the direct repayment route where possible. Sell eligible auction lots when a buyer exists. | Holding can become ready or auction. Sale can make it ready. No R4 change yet. |
 | 2 | Sweep up to 12 direct repayments and ready slots per spend, chaining additional sweeps when affordable. | Credit actual cash, return markers, update counters. |
-| 3 | Quote eligible deposits on that successor. Defer ordinary continuous entries under the proposed policy when recovery is unresolved. | Issue shares and add cash. The fundraising guard requires a complete sweep. |
+| 3 | Fill protected orders on the previous block's pool box or a sweep they joined. Then quote other deposits on the latest input. | Issue shares and add cash. The legacy fundraising guard requires a complete sweep. |
 | 4 | Fill one primary order or purchase one existing bond per pool spend. | Deploy cash and create authenticated custody. |
 | 5 | At maturity, after the final sweep, pay redemptions in place of new deposits and lending. | Replenish the reserve or close. |
 | Independent | Open valid requests, process expiry refunds and refresh aged boxes where eligible. | A mint creates a new chain. A pool refresh spends the current singleton. |
@@ -825,13 +1344,81 @@ or defer the deposit. Never treat a planned auction as realized cash.
 | Conflicts | Resolve competing spends, inclusion of parents and available budget as a package. | Skip spent, refused and pending-conflict inputs until the configured wait clears. |
 | Oracle updates | Include the exact required ancestor before dependent purchases. | Defer if the referenced oracle is being refreshed and stale execution is possible. |
 | Failure | Keep only a valid prefix with every required ancestor. | Never submit a child after a parent is refused. Rebuild on the next eligible state. |
-| Quotes | Compute the exact batch allocation at the target height. | For the existing three-block quote policy, recompute every candidate height. A native continuous batch may need height-specific rebuilding. |
-| Protected execution | Obtain the correct parent proof and any same-height witness before signing. | A public relay cannot promise a future Lithos block or a future parent root. Relay the order and let an eligible builder construct the spend. |
+| Quotes | Compute the exact batch allocation at the target height. | For the existing three-block quote policy, check every possible inclusion height. Accrual prices are independent of the curve and rise each block by at most `G / 10^6`. The input, cutoff or expiry can also change. |
+| Protected execution | Sign checks, joined sweeps and fill for this height, with the parent proof and the producer input in mode 1. | A mode 0 chain is valid only in the next block. Rebuild it after every new block. |
 
 A minimum share check alone does not make one fixed transaction valid
 throughout a height window. Native continuous allocations must equal the
 individual floors at inclusion. If those floors vary, the signed outputs
 can be wrong even when every quote clears the owner's minimum.
+
+#### Pool input contention
+
+**First-release batching requirement.** Every subscription, sweep, purchase,
+redemption and guard refresh for one `L` competes for the same live pool
+box. A stale quote can also lose its proof, a producer funding input or a
+shared ancestor. Run one coordinated plan per series and check its input
+claims against other series and candidate stages. Parallelize discovery,
+proof preparation and independent work. Only one selected transaction can
+consume each box ID.
+
+**Reuse the LithosDex V2 planning patterns.** These are implementation
+references in `Lithos-Client` at `dc3961771`. The Series planner still needs
+its own pricing, evidence, priority and conflict tests.
+
+| Reference under `app/transactions/` | Behavior to carry over |
+|---|---|
+| `batching/lithosdex/LD2ArbSource.scala` · `prepare`, `commit` and sequential rounds | Prepare by parent off the signing path. Exclude claimed inputs, carry missing selected ancestors once, check the budget, then advance local state from the signed outputs. Continue only on progress. |
+| `candidate/CandidateBundle.scala` · `carriesItsParents` and admission | Declare dependencies, reject duplicate input claims and missing package parents, and budget the complete selected package. Local package admission gives no on-chain guarantee that a later child will be included. |
+| `batching/lithosdex/LD2FallbackExecutor.scala` and `engine/PublicTxRetry.scala` | Check a fresh complete mempool view at the expected parent, exclude pending spends and held inputs, and mark pool boxes used after an accepted broadcast. Bound retries and release unused funding. |
+
+**Select the first spend before signing descendants.** Index verified
+series by `L` and reservations by the concrete input box ID. Pin the parent
+header, target height, pool box ID, selected order IDs, progress, fee inputs
+and relevant oracle versions to each plan. Track read-only witnesses
+separately from ordinary spend claims. Deduplicate unconfirmed ancestors
+and include them before their children. Do not treat two observations of the
+same box as two available spends.
+
+1. **Resolve recovery and maturity first.** Prioritize needed sweeps, and
+   eligible redemptions once the book is clear at maturity. Keep independent
+   bond settlement, slot work and refunds serviceable. When protected orders
+   wait on the same pool, run their checks first and let them join the sweeps.
+2. **Give the first guard spends to at most one protected chain.** If every
+   loan is live or can be swept now, group the compatible orders and fill
+   them once. An ordinary deposit, purchase or public worker that spends the
+   pool first breaks the chain for this block. If the proof or producer input
+   is unavailable, release the reservation promptly. Never withhold the pool
+   waiting for a future Lithos block.
+3. **Advance one transaction at a time.** Reparse the exact guard successor,
+   verify its script, ID tokens, reserves, counters, terms and cash, then
+   reprice the next compatible batch or purchase. Stop
+   at close, lack of progress, budget, ancestor depth or deadline. Rebuild
+   the affected suffix if a signed parent, order set, fee input or quote
+   changes. Never promote an unsigned output or a dropped candidate to
+   confirmed state.
+4. **Coordinate public and candidate workers.** Maintain separate confirmed,
+   candidate and mempool views with a shared local reservation check.
+   Recheck freshness, conflicts and expiry before signing
+   and before broadcast or final admission. A fresh snapshot must account
+   for in-flight public submissions and retry holds. Do not publish a rival
+   spend of a locally reserved box. Follow a pending successor only when
+   the path permits it and all ancestors are available. A mempool successor
+   cannot satisfy the parent proof of a protected fill.
+5. **Recover without blocking others.** On contention, rejection, timeout,
+   dropped ancestors or reorg, discard invalid proofs and descendants.
+   Reconcile outstanding broadcasts and holds before releasing inputs.
+   Rebuild from the winning authenticated successor or the restored parent.
+   Bound the queue, conflicts retried per parent, proof work and wall time
+   per pool. Rotate across series. Track order age, skipped windows, stale
+   proofs, competing spends, rebuilt descendants and confirmed fills by
+   mode. Local reservations coordinate this client only.
+
+**Example.** A parent pool `P0` has three loans, one of them repaid earlier
+and unswept. In block `h` the producer checks the two live loans, joins the
+sweep that turns `P0` into `P1`, and fills the protected orders from `P1`,
+creating `P2`. An ordinary batch can spend `P2` and a purchase the next
+successor. A second protected chain for this series waits for the next block.
 
 ### 6.5 Collateral sales and arbitrage
 
@@ -852,13 +1439,14 @@ guaranteed. The pool counts proceeds only after the resulting slot is swept.
 ### 6.6 Bounds, configuration and attribution
 
 The first two limits are on-chain. The remaining proposed settings are
-starting points for load tests. A tracking or proof cap can make a protected
-quote unavailable. It must never authorize a partial portfolio proof.
+starting points for load tests. A cap can delay a protected order. It must
+never count a partial portfolio as complete.
 
 | Bound | Value | Scope |
 |---|---:|---|
 | `MaxSweepSlotsPerTx` | 12 | Contract limit, ready and direct combined |
 | `MaxIntentsPerTx` | 12 | Contract limit for native intents |
+| `MaxLoansPerCheck` | 200 | Suggested, the largest step measured. Chain further steps |
 | `MaxTrackedPools` | 256 | Suggested verified pool cache, with isolation for high-activity pools |
 | `MaxPoolsPerPass` | 16 | Suggested CPU bound |
 | `MaxPoolFillsPerPool` | 8 | Suggested chain bound within the overall match budget |
@@ -870,7 +1458,7 @@ resolver reads, 16 matches per build and 32 standalone actions. Bound
 tracked slots, intents, proof bytes, stale cache entries and queued
 parents separately. Filter malformed and unknown origins before expensive
 work. Bisect a failing native batch to isolate bad inputs, recomputing every
-quote and successor. Never bisect a required proof into incomplete coverage.
+quote and successor. Split a portfolio check into chained steps, never into partial coverage.
 
 Illustrative configuration for future implementation, to reconcile with
 `SigmaFiBatchingConfig` and shipped defaults before enabling it.
@@ -891,231 +1479,682 @@ to `sigmafi`. Record profitable auction legs under `arb`. Track any protected
 service fee separately from its base execution cost, miner fee and refundable
 budget. Distinguish projected fees, signed packages and confirmed outcomes.
 
-### 6.7 Optional protected deposit orders
+### 6.7 The protected Lithos order
 
-**Proposal only.** Keep the ordinary continuous pool, existing
-low-fee intent and fungible share `L`. Add a separate, batchable protected
-deposit order. The user chooses a condition when committing funds. The
-premium pays for a demonstrable execution service. A larger fee on today's
-`PoolIntent` by itself buys no additional guarantee.
+**What it promises.** *Fill my deposit only if every open loan in this pool
+was live at the end of the previous block, and every settled one has been
+swept.* The price is the pool's ordinary accrual price. The order is a
+separate contract using the direct deposit path, so a pool needs no Lithos
+code and other lenders are unaffected.
 
-| User choice | When a deposit can fill | What the order adds |
+**Is it useful?** Yes, for one specific risk. A loss that has happened but
+not been swept still counts on its line, and entering then costs 16.3% of
+the shares in the §4.8 example. An ordinary deposit can only set a minimum,
+which does not tell the lender why a quote is good or bad. In simulation the
+book was fully swept 71–72% of the time when sweeps took up to a day, and
+97% when they took up to an hour. The order turns that uncertainty into a
+wait, on average 3.3 to 3.4 hours in the slower case.
+
+It is worth less when keepers are quick, and nothing on a pool without
+loans. It cannot see a loan about to default, a collateral shortfall or a
+settlement in the same block. It protects the entrant. Holders gain only
+because sweeps are paid for sooner.
+
+**Why it carries no special price.** A discount would make existing holders
+pay for the entrant's protection, and the evidence does not show that the
+loans are worth less. It would also need pool code that trusts Lithos, proof
+that orders were committed early, and a second price in every path. Charge
+the entrant a service fee for the work instead. Miners earn that fee and the
+sweep and pull fees behind it.
+
+**Terms.** The prototype has this layout.
+
+| Field | Content |
+|---|---|
+| R4 | Owner script hash, for delivery, cancellation and refund |
+| R5 | Series ID `L` and slot marker ID `A`, 64 bytes. The wallet verifies both before posting |
+| R6 | Minimum shares, fill fee, refund fee, expiry height, mode. Mode 1 requires the Lithos producer |
+| R7 | Last bond asset ID checked |
+| R8 | Height of the check, live loans counted, 1 if linked to a sweep |
+
+| Operation | Who | Effect |
 |---|---|---|
-| Standard | Whenever the selected pool and ordinary intent allow it | Current minimum shares, owner delivery and expiry. No extra witness fee. |
-| Cash only | The pool input has `R4 = (0,0,0)`, positive cash and an open cutoff | A continuous subscriber can wait for the same realized-price condition as a fundraising subscriber. No portfolio scan is needed. |
-| Verified portfolio | All remaining positions pass the complete prior-block check in §6.8 | Refuse stale settled claims at the agreed snapshot. Live loans may remain outstanding. |
-| Lithos execution | An eligible protected condition passes and a Lithos witness is present | Add the block or producer requirement from §6.9. This is a separate choice from portfolio completeness. |
+| Check | Anyone | Verifies more loans and records progress. Value, tokens and terms stay fixed |
+| Join a sweep | Anyone | Rides along with a sweep that clears loans settled before this block |
+| Fill | Anyone, or the producer in mode 1 | Requires a complete check. Pays exact shares, tagged with the order ID |
+| Refund | Anyone after expiry | Returns the deposit less the refund fee |
+| Cancel | Owner, at any time | Co-spend at the owner script |
 
-The existing fundraising pool already enforces cash-only pricing for every
-subscription. Use its ordinary intent for that service. Paying a premium cannot
-allow a live-loan deposit there. A continuous pool could support both ordinary
-and protected subscribers without creating another LP token or dividing its
-secondary liquidity. A cash-only order on a continuous pool cannot reserve a
-fundraising interval or prevent a different buyer from spending the pool first.
+Several orders for the same pool, with the same progress and mode, share
+each transaction. The first does the shared work once and the rest check
+that it did. Each owner gets the individual floor, and the pool's total
+release must equal the sum. Nobody can add an unprotected deposit to the
+same spend. A failed or incomplete check costs the owner nothing.
 
-#### How a separate order could use the existing contracts
+Native intents and protected orders need separate transactions, because the
+pool's direct path requires that no native intent is spent.
 
-The mint fixes a single native intent hash in pool R6. Op 2 counts inputs at
-**that exact hash**. An additional script cannot register as a second native
-intent. When the native intent count is zero, the guard exposes the direct
-deposit path. A new order could co-spend that path and enforce its own
-requirements atomically. There is no need to release an ordinary, weaker
-intent between posting and execution.
+### 6.8 Checking a portfolio of any size
+
+One transaction can check a few hundred loans. The order carries its
+progress in registers, so a chain of transactions can check any number.
 
 ```text
-Inputs    current authenticated PoolBox + protected orders for the same L
-          + optional fee funding or authenticated producer input
-Data      proof boxes and any required Lithos witnesses
-Outputs   one successor PoolBox + one tagged LP payment per order
-          + authorized service payment, network fee and bounded change
+order ── check loans 1..200 ── check 201..400 ── join sweep ── fill
+            (h, 200)              (h, 400)        (h, 400, linked)
 ```
 
-Keep protected orders and native intents in separate transactions. Its order script must
-enforce the following requirements independently of the existing intent code.
+For each loan the transaction reads two boxes: the slot, which must hold one
+`A` and be in the holding state, and the live bond, which must have the
+pinned script and hold two units of the asset named by the slot. A settled
+loan has a vault in place of the bond and fails.
 
-1. **Commit to terms.** Bind owner, network and market, verified `L`, allowed
-   family and script pins, net principal, minimum raw shares, exclusive expiry,
-   protection mode, any producer requirement, execution and refund fee limits
-   and maximum reserve contribution. Do not rely on a batcher-selected mode.
-2. **Bind the spend.** Require exactly one matching majority-reserve guard,
-   its real op 2 deposit and its actual successor. Pin the expression and
-   link the chosen successor index to the guard input's context. Check increasing
-   lending cash, decreasing share reserve, preserved terms and counters, and
-   no native intents or unrelated pool operations. Selling existing LP tokens
-   from a wallet cannot satisfy a protected deposit.
-3. **Verify once per compatible group.** A deterministic coordinator, for
-   example the first input of the protected script, checks the complete batch
-   and proof once. Every participant must bind to that coordinator's actual
-   execution branch, the same pool, terms and proof mode. Reject inconsistent
-   indices, cancellation or refund branches in the execution group and
-   unaccounted orders. This coordination mechanism requires signed tests.
-4. **Account for every unit.** Sum only authorized principal. Require the exact
-   corresponding pool cash increase, agreed ERG contribution and reserve
-   release. Check owner script, unique order-ID tag, token ID, exact allocation,
-   `minOut` and ERG refund for every output. Recompute using one pre-deposit
-   supply and one post-batch rate. No fees may come out of the promised net
-   deposit or the pool's existing balance.
-5. **Protect cancellation and expiry.** Permit owner cancellation and permissionless tagged
-   expiry refunds with a separately capped refund cost. A failed proof, missed
-   cutoff or unprofitable batch leaves the order unfilled. Never silently
-   downgrade to ordinary execution or pay the proof premium on expiry.
+**Why the count is complete.** Four facts carry the argument.
 
-**Rounding matters.** A continuous direct deposit permits the sum of the
-individual floors because it is at most the aggregate maximum. Require exactly
-that sum in the proposed order. A fundraising direct deposit requires the
-aggregate floor. With `S = 5`, `C = 3` and two contributions of one raw unit,
-the aggregate floor is 3 and the two separate floors total 2. Native fundraising
-intents already handle their own separate floors. Use that native route, or
-specify a deterministic residual distribution in a new adapter, for example
-largest fractional remainder with order ID as the tie-break. Allocate every
-released share, and charge reserve ceilings using the actual allocations.
-A batcher must never keep the difference.
-For a continuous SigUSD order the owner could opt into a separately capped
-proportional ERG contribution, but ordinary deposits into the same pool
-would remain free to omit it.
+1. **No loan counts twice.** Bond asset IDs must strictly increase within
+   and across transactions. The order needs to remember only the last one,
+   and the cost stays linear. Comparing every pair is quadratic (§8.4).
+2. **Every loan counted was live at the end of the previous block.** A data
+   input either existed then or was created in this block. A settled bond
+   cannot become live again, so a live bond seen now was live then. A loan
+   added in this block needs the pool to be spent first, which breaks the
+   next condition.
+3. **The pool's count is exact.** The fill proves the pool box itself under
+   `CONTEXT.LastBlockUtxoRootHash`. The pool holds every marker except one
+   per open loan. Counted equal to `n` therefore leaves none unchecked.
+4. **Progress is bound to one block.** A count recorded at another height is
+   read as zero. An order that misses its block needs no repair and simply
+   starts again.
 
-**Fee example, illustrative only.** Suppose each of four depositors authorizes
-0.002 ERG base execution plus at most 0.001 ERG extra. If a shared proof is
-quoted at 0.003 ERG for the batch, equal division adds 0.00075 ERG per order.
-Each pays 0.00275 ERG and receives 0.00025 ERG of unused premium back. If the
-batch shrinks to two orders, the same quote exceeds their combined caps.
-Wait, requote within the caps or obtain an explicit sponsor. Bind the actual
-fee formula or quoted amount to the order, distribute any integer remainder
-deterministically, and cap total fee outputs. Show the wallet posting fee,
-execution fee, premium, refundable delivery value and reserve funding separately.
-No measurement yet establishes that a small premium covers the work.
+**Sweeping in the same block.** Without more, a producer who sweeps a
+settled loan could not fill until the next block, since the new pool box is
+absent from the previous one. The order can instead join the sweep. That
+step proves two things under the previous root: the pool being spent, and
+the repayment vault or cash slot of **every** loan being removed. The order
+and the new pool are then outputs of one transaction, and the fill compares
+their transaction IDs. More sweeps can follow, each linked to the last.
 
-### 6.8 A complete portfolio check at a defined cutoff
+The second proof is essential. Suppose loan X is live, loan Y is settled but
+unswept, and X repays and is swept in this block. An old view of X could
+then stand in for Y and the count would still match. Requiring that every
+swept loan had already settled keeps the two sets apart. A signed test
+rejects this case.
 
-For a deposit in block `h`, use the state at the end of `h - 1`. The proposed
-witness uses the same `CONTEXT.LastBlockUtxoRootHash.getMany` technique as
-the venue initialization in `LD2_SettlementLogic.ergo`. SigmaFi would supply
-its own proof over its own positions. An LD2 venue digest contains no such
-inventory.
+The join step does not insist that the pool spend is a sweep. Joining a
+deposit or purchase is safe for the same reason: a settled loan that was not
+swept stays in the pool's count, so the totals cannot match. A signed test
+joins an ordinary deposit, fills after it, and fails if one loan is unchecked.
 
-1. Verify membership of the **exact pool input** under the parent root.
-   Read its authenticated slot ID `A` and count `n`. Check that the pool
-   holds `Long.MaxValue - n` markers. For zero positions use the cheaper
-   positive-cash check if allowed by the signed mode.
-2. Require exactly `n` distinct parent-state holding slots for this `L`.
-   Check their IDs, script pin, R7, R8, R9, one genuine `A` per slot and
-   one distinct underlying bond unit per slot. Reject repeated IDs or data
-   indices. Reconcile the sums of recorded face and price with `F` and `P`.
-3. For every slot require the corresponding parent-state live bond under
-   the correct market pin with the same asset ID, exactly two units, matching
-   face and maturity. Use the current bond version so a valid refresh or
-   recollateralization can be recognized. A settlement vault fails this test
-   even when the holding slot has yet to be pulled.
-4. Bind every witnessed box ID to the actual input or data input and require
-   successful membership for the complete set under one root. Reject missing,
-   duplicate, wrong-pool or wrong-height evidence. Do not trust the tracker
-   to declare that a subset is complete.
-5. If an order also requires collateral health, specify a separate oracle,
-   age, policy and threshold check for every live position. Mere existence
-   of a bond cannot establish its resale value or rule out liquidation.
+**Measured cost** of one check step with one order and its funding input.
+Each loan adds about 290 cost units and 64 bytes.
 
-**Why the count helps.** The pool keeps all except `n` markers. Producing
-`n` distinct boxes at one snapshot, each with one such marker, accounts
-for every marker outside the guard. Every one of those slots must then
-match a live bond. Omitting a ready slot, open auction or already repaid
-position cannot be remedied by presenting the same healthy bond twice.
+| Loans in one step | ERG cost | ERG bytes | SigUSD cost | SigUSD bytes |
+|---:|---:|---:|---:|---:|
+| 1 | 15,445 | 2,728 | 15,849 | 2,795 |
+| 25 | 22,351 | 4,265 | 22,759 | 4,332 |
+| 50 | 29,544 | 5,865 | 29,958 | 5,932 |
+| 100 | 43,932 | 9,068 | 44,355 | 9,135 |
+| 200 | 72,706 | 15,468 | 73,150 | 15,535 |
 
-**Timing example.** At the end of block 100 a pool has three slots. Two
-bonds are live and the third has a repayment vault. A verified entry in
-block 101 fails even if the third slot still says holding. Sweep it in 101.
-Block 102 can verify the resulting pool and the other two bonds against the
-root of 101. The pool input created by the sweep cannot itself have been
-present at the end of 100. A simpler cash-only order can spend a same-block
-final sweep successor because it needs no parent membership proof.
+The fill after those 200 checks cost 21,991 in ERG and 22,716 in SigUSD.
+The harness limit is 1,000,000 per transaction. Steps larger than 200 were
+not run. Chains multiply the fixed cost of about 15,000, so use large steps.
 
-A settlement in the deposit block lies outside the verified snapshot.
-Even a producer who sees a pending repayment could leave it for a later block.
-A committed order placed before the snapshot may reduce selective entry,
-but it cannot compel inclusion or ensure a fair choice of competing orders.
-The parent snapshot can be checked independently of Lithos. Lithos adds
-candidate coordination and an optional execution condition.
-
-The basic proof covers `1 + 2n` box IDs for `n` outstanding positions. The
-slot and bond boxes can be data inputs. Proof bytes, validation work, fetching
-and uniqueness checks grow with the portfolio. Sharing one proof across
-depositors amortizes that work only within a compatible batch. A signed
-program must bound the witness before costly processing and reject oversized
-portfolios without weakening the user's condition. The native twelve-intent
-limit supplies no evidence of how many positions a proof can cover.
+**Not covered.** Collateral health needs a separate oracle check on each
+loan. Order boxes need not exist in the previous block, since entering late
+gains no better price.
 
 ### 6.9 Reusing Lithos block authentication
 
-Three existing mechanisms answer different questions. The source paths
-below are relative to `Lithos-Client/lithos-lib/src/main/resources/`.
+Mode 1 uses the genesis evidence that `LD2_RollupFeeBox.ergo` already
+trusts, plus the producer co-spend from `LD2_Settlement.ergo`. Paths are
+relative to `Lithos-Client/lithos-lib/src/main/resources/lithosdex/`.
 
-| Evidence | What it establishes | Limitation |
-|---|---|---|
-| `lithosdex/LD2_Settlement.ergo` successor | Under trusted settlement governance, a genuine current-height V2 settlement took place. | It need not occur in every Lithos block and does not list SigmaFi positions. |
-| `lithosdex/LD2_RollupFeeBox.ergo` authentication | A valid same-height genesis beacon and its matching Holding can identify a Lithos block even when DEX settlement is idle. | A data witness alone does not authorize the specific deposit or determine its fee recipient. |
-| `lithosdex/LD2_SettlementLogic.ergo` initialization | A pattern for checking previous-block UTXO membership and distinct entries. | Its state commitment is scoped to DEX venues. SigmaFi must define and check portfolio completeness separately. |
+1. The beacon holds one collateral token at the pinned gate script and was
+   created at this height.
+2. The emission config, identified by its NFT, names the Holding script.
+3. The Holding is output 0 of the beacon's own transaction and its R7 is
+   `(HEIGHT, HEIGHT, 0)`.
+4. An input is spent at the producer script named by Holding R8.
 
-**Reuse the settlement successor when available.** As a data input verify
-the expected network's settlement NFT with amount one, the trusted script
-and upgrade policy, and `R8[(Int, Coll[Byte])]._1 == HEIGHT` with the expected
-digest shape. The settlement guard checks the live lender and exclusion list,
-genesis beacon, configuration, Holding and producer co-spend. The successor
-records the height and digest in R8 and links its predecessor in R9. A vote
-preserves R8. Creation height alone is insufficient. Governance can change
-the script, so define the trust boundary and review upgrades. The client
-`LD2ArbSource.build` can skip initialization when no actionable DEX work
-exists. Requiring that witness alone would skip those blocks.
+This works in every Lithos block, including those without a DEX settlement.
+The test uses stand-in scripts and tokens for the beacon, config and Holding.
 
-**Prefer the genesis witness for a general Lithos route.** Reuse the checks
-in `LD2_RollupFeeBox` and `collateral/Collateral_Mainnet.ergo`. Verify the
-gate tree and genuine unit of the collateral token, exact beacon creation
-height, authenticated configuration NFT, configured Holding script and
-Holding output 0 from the same genesis transaction. Verify the initial
-Holding state `(HEIGHT, HEIGHT, 0)`. When producer authorization is promised,
-also bind an input spent at the producer script identified by Holding R8.
-Specify any lender exclusion policy separately. The beacon's lender identity
-alone cannot identify the fee beneficiary.
+**What Lithos adds.** The portfolio proof itself does not depend on Lithos.
+In mode 0 any batcher can build the same chain. Every transaction in it is
+valid only in the next block, though, so a public batcher must rebuild the
+chain whenever a block arrives first. A producer chooses the block's
+contents, can place sweeps, checks and fill in the right order, and knows
+the previous root. Mode 1 suits a lender who wants to pay only a Lithos
+miner. Offer both and let the fee decide. The fill needs that block's own
+previous root, so it cannot be prepared earlier.
 
 **What orders transactions.** A read-only witness establishes a fact about
 a block or a snapshot. Ergo's [block output lookup](https://github.com/ergoplatform/ergo/blob/master/src/main/scala/org/ergoplatform/nodeView/state/UtxoState.scala)
-can resolve outputs across the block. [State changes](https://github.com/ergoplatform/ergo/blob/master/src/main/scala/org/ergoplatform/nodeView/state/ErgoState.scala)
-handle data lookups separately from consumption of ordinary inputs. A
-same-height reference alone cannot prove that a deposit came after a
-particular sweep, that a bond is still unspent after all block transactions
-or that all pending repayments were included. Spending the actual sweep
-successor makes that sweep a required predecessor. A producer can choose
-the order of otherwise independent transactions in its candidate.
+can resolve a data input across the block, including one already spent in
+it. A same-height reference alone cannot prove that a deposit came after a
+particular sweep. Spending the sweep's actual successor does.
 
 ### 6.10 How far the guarantee extends
 
-- **Policy available with today's contracts.** Prefer repayments, liquidations, recovered cash,
-  deposits and then purchases. Existing pull and sweep fees reward completed
-  work. A producer can arrange this sequence within its candidate. Neither
-  current family binds every wallet to that sequence.
-- **Optional protected order.** The premium buys the user's specified
-  conditions on this entry. Existing holders may benefit from better timing
-  of that batch, but another ordinary deposit can still enter later at a
-  stale model price. A verified entry confers no seniority or insurance.
-- **Pool-wide alternative.** A new guard could require a verified portfolio
-  on every live-loan deposit, including direct deposits, while leaving
-  positive-cash entry cheap. An optional initial lending height could protect
-  fundraising. Binding checks only to an intent would leave the direct path
-  open. Consider carrying forward the proportional SigUSD reserve rule.
-- **Strict same-block alternative.** A new authenticated settlement sequence
-  could record a reconciliation step, one or more admitted deposit batches
-  and the subsequent lending phase. A phase flag alone cannot see independent
-  ZC settlements. Stronger coverage would require all relevant state changes
-  to participate in the same accounting chain or defer pricing until a later
-  verified snapshot. Coupling borrower repayment to one busy pool could
-  create contention near maturity. Keep repayments, recovery, refunds and
-  redemption available without a Lithos witness in the proposed order design.
+- **Ordinary path.** Prefer repayments, liquidations, sweeps, deposits and
+  then purchases. Pull and sweep fees reward the clearing work. The pool
+  does not force any wallet into that order.
+- **Protected order.** It covers this deposit only. Another deposit can still
+  enter at the accrual price while a loss waits to be swept. A verified
+  entry has no seniority or insurance.
+- **Informed parties.** A producer may see a pending repayment or default
+  and choose what to include. The order shows the state at the end of the
+  previous block and nothing about what the producer knows. Enough paid
+  sweeping, from fees and order volume, narrows the window in which that
+  knowledge has value.
+- **Contention.** An order can fill only from the previous block's pool box
+  or one it followed by joining each spend. Any pool spend it did not join
+  ends its chance for that block. Put all compatible orders in one fill,
+  since an order left out of a fill waits for the next block.
+- **Liveness.** An open auction prevents a complete check, since that loan is
+  neither live nor swept. Orders for that pool wait, expire or are cancelled.
 
-The first prototype should compare cash-only orders with the complete
-parent snapshot on the current continuous guard. Measure feasibility before
-selecting proof caps, fees or a new contract family.
+### 6.11 A 30-block entry cycle
+
+**Deferred research.** Neither launch plan requires periodic admission.
+Sections 6.11–6.13 retain the ordering options for future comparison.
+
+**Proposed guard policy, independent of Lithos.** Ordinary Ergo height can
+enforce when the pool may change. The important extra step is to define
+what "settle first" means and require evidence at admission. A timer alone
+cannot tell whether a borrower has created a repayment vault elsewhere.
+
+One example starts cycles at a fixed height `h0` committed at genesis.
+For `h >= h0` set `epoch = floor((h - h0) / 30)` and `phase = (h - h0) % 30`.
+The first admission height is `h0 + 29`. The last admission must be strictly
+before `K`. Require a usable first window when promising periodic entry.
+Use consensus `HEIGHT`. A participant cannot select the phase by choosing
+a creation stamp.
+
+| Phase | Pool transactions before `K` | Independent activity |
+|---|---|---|
+| 0–24 | Buy eligible bonds, sweep settled slots, refresh. No subscription. | Lenders post or cancel orders. Borrowers and keepers can settle. |
+| 25–28 | Pause both purchases. Allow sweeps and maintenance. | Keepers pull vaults, sell lots and clear ready slots. Lenders can still queue for the next snapshot. |
+| 29 | Allow at most one eligible subscription batch at the common input price. Freeze other guard transitions for this height. | Borrowers can still repay, liquidate or recollateralize under ZC rules. Independent slot actions can continue. |
+| Next phase 0 | Resume lending and sweeps, even if nobody filled the previous batch. | Unfilled eligible orders can wait for another window, expire or cancel. |
+
+The four dedicated clearing heights are illustrative. Sweeping throughout
+the earlier heights helps keep the backlog small. At and after `K` remove
+the periodic restrictions and keep subscriptions closed. Ordinary purchase
+limits through `M - Dmin`, recovery, refresh and mature redemption still
+apply. Never make a borrower wait for an admission window or a producer.
+
+**Enforce the boundary.** Write `a = h0 + 30 × epoch + 29`. A strict
+admission at `a` requires proof that every position unsettled in the pool
+accounts was still a live bond at the **end of `a - 1`**. Use §6.8 as the
+reference check, including reconciliation of the two ceiling totals if
+enabled. Thus a completed repayment or liquidation must already have made
+it through any pull, sale and sweep. A holding slot matched to a vault,
+an open auction or ready cash prevents this admission. Live loans may
+remain. Check any collateral-health requirement separately.
+
+Store `lastAdmittedEpoch` in authenticated pool state, initially below the
+first epoch. Require a strictly newer epoch and a nonempty, positive,
+funded batch. Advance it in the successor and preserve it elsewhere.
+Disable direct issuance and all alternative admission paths during a strict
+cycle. Enforce the freeze in **every** dispatch branch, including after
+the deposit in the same block. Bind genesis so it cannot introduce an
+extra admission or fresh inventory in a closed phase. Do not rely on a
+batcher to keep a phase flag up to date. No transaction is needed to roll
+over an empty or failed window.
+
+**Example with `h0 = 100`.** Stop purchases at 125. A bond repaid at 127
+can be pulled and swept at 128. At 129 the pool can issue against realized
+cash and the remaining live positions. If the repayment vault is still
+there at the end of 128 the strict window fails. Clear it from 130 and try
+again at 159 if still before `K`. A bond first repaid in 129 was live at
+the cutoff. It does not invalidate the snapshot, even if repayment appears
+earlier in that block than the deposit.
+
+A liquidation that is merely eligible, an unpublished transaction and a
+mempool repayment have no settled receipt at the cutoff. Eligibility tests
+could require a particular fresh oracle and rule. They cannot prove someone
+will execute the liquidation. An auction can span many cycles. A strict
+gate can therefore close to entrants indefinitely. Height can reject an
+out-of-order admission. It cannot make someone buy a lot, submit a sweep,
+include a batch or select orders fairly.
+
+#### Can the scheduled check be cheaper?
+
+A possible optimization proves just **live status** at the boundary. It
+depends on stronger guard restrictions than §6.8. It has only been tried
+as an isolated predicate (§8.4).
+
+1. Freeze the set of positions for the entire admission height. No route
+   may add, replace or retire a slot for this series, even after the batch.
+   Maintain the authentic marker invariant and one-way ZC transitions.
+2. From the genuine guard require exactly `n` holding slots with one `A`
+   each and exactly `n` matching live two-unit bonds as data inputs.
+   Check script hashes, `L`, the distinct **bond asset IDs**, unit amounts,
+   face, maturity and all position totals. Different box IDs can represent
+   successive versions of one position. Reject a repeated underlying ID.
+3. With no additions, every witnessed identity must belong to the boundary
+   inventory. A refresh or recollateralization can only continue a live
+   identity. A previously settled bond cannot return from its vault to a
+   live two-unit bond. Hence `n` different live identities account for all
+   `n` positions under those assumptions.
+
+This argument deliberately tolerates a version visible elsewhere in the
+same block (§6.9). It establishes neither exact parent bytes nor parent
+collateral balances. Without the full-height freeze a new live purchase
+could substitute for an omitted old position with matching totals.
+Use the parent-root check for exact snapshots, arbitrary-height execution
+or any case where the assumptions have not been established. Test actual
+block validation, rent handling, origin and every route that moves a marker
+before relying on the shortcut. Bound portfolio size at purchase if a
+pool promises a full scan. Oversized portfolios must never silently pass.
+
+### 6.12 What the queue promises
+
+**Simple queue.** An order escrows one owner's funds and identifies the
+series, earliest eligible cycle, expiry, required mode, minimum shares,
+reserve budget, maximum execution fee, recipient and cancellation rule.
+For a batch at `a`, prove each spent order existed under the parent root at
+`a - 1` if promising prior commitment. Bind the exact input IDs. A creation
+stamp alone cannot prove prior inclusion. A commitment before the clearing
+phase needs an earlier authenticated checkpoint or registration.
+
+Apply §4.6 once per owner using the same pre-batch state. One proposed
+limit is twelve orders, subject to measurements with the portfolio proof.
+Require distinct payments tagged by order ID, return unused funds and
+charge execution fees only on a successful fill. Unspent orders remain
+independently cancellable or refundable. Never force a weaker condition
+on rollover. Show the last eligible window before `K` and provide a refund
+path when no window remains.
+
+A batcher can choose among eligible independent boxes. The pool cannot
+infer that an unreferenced public order exists. A one-batch limit also
+makes a small early batch capable of using the whole window. A minimum
+batch size can make quiet rounds fail. Neither setting guarantees FIFO.
+
+**If queue priority is contractual**, register orders into an authenticated,
+bounded per-series queue before the cutoff. Commit to sequence numbers,
+order IDs, count and head, freeze that commitment and consume the required
+prefix with the guard. Require a deterministic rule for capacity, partial
+fills, expired, cancelled, unfunded and unfillable entries. Prove each skip
+and update the queue atomically. Provide bounded cleanup and refunds so a
+single unfillable head cannot hold everyone indefinitely. Registration
+adds contention and fees. Start with the simple queue unless inclusion
+priority justifies that cost.
+
+### 6.13 Combining the ceiling, cycle and Lithos
+
+These mechanisms address different interests. A creator must commit to the
+pool-wide admission rules before issuing `L`. The order can ask for more
+protection within those rules.
+
+| Choice | Protection for holders | What a depositor can require |
+|---|---|---|
+| Existing fundraising | No issuance while any position remains | Enter against cash in an eligible window |
+| Existing continuous with an optional order | Other issues still use the model | Require cash, a snapshot, a Lithos witness or a combination on this order |
+| Product 1 · Accrual Series | Every issue pays the accrual price | Enter now, or post a protected order at the same price |
+| Product 2 · Integrated market | Every issue satisfies §4.6 | Enter at the ceiling or buy existing shares at available prices |
+| Proposed strict cycle with capped receipts | Same bound on every issue and one common scheduled batch | Verify prior clearing on ordinary blocks, optionally require Lithos as well |
+
+**Current choice.** Begin with accrual pricing (§4.8), average-rate loans
+(§4.9), an opening window and borrower refunds (§1.1–1.3). Reserve the universal issuance rule
+for the later integrated market. Both proposals keep continuous access.
+A queue protects participating orders only. A strict cycle would trade
+that access for a common cutoff. A timing rule alone still leaves
+unrealized interest and future recoveries subject to model error.
+
+Lithos can coordinate the preceding sweeps, share evidence across orders
+and authenticate a producer under §6.9. On a strict cycle a Lithos-only
+order also needs a qualifying block at the admission height. It may wait
+several rounds or expire. An express route outside that height must be a
+separate policy explicitly allowed at mint. Require the full parent check,
+the same economic minimum and any queue priority promised to others. That
+policy gives up the single scheduled admission guarantee. A producer
+witness by itself can never waive the cap price, settle a still-live loan
+or prove that no other orders were waiting.
 
 ---
 
-## 7. Other possible extensions
+## 7. Series with integrated liquidity
+
+**Product 2, conditional on demand.** Pair one maturity's `L` with its own
+lending currency. Use ERG for an ERG series and SigUSD for a SigUSD series.
+Make it possible to sell a claim to someone else before redemption. Keep
+primary issuance open under §4.6. Only new subscriptions increase lendable
+capital. Transfers at a discount offer access to interest already embedded
+in the book without releasing new shares below the ceiling.
+
+[Dexy](https://docs.ergoplatform.com/eco/dexy/) and
+[USE](https://ergoplatform.org/en/blog/Ecosystem-Spotlight-USE-a-Universal-Stablecoin-for-Ergo/)
+provide precedents for linking issuance to a secondary market. A Series
+has no target peg. Its price reflects remaining time, expected recoveries,
+opportunity cost and inventory. A fungible claim on a finite loan book
+can rationally trade below its maximum recovery. Never use the attached
+market's spot quote as the issue price, solvency proof or collateral oracle.
+
+### 7.1 Who owns the market
+
+Bind one canonical position to the series, while allowing unrelated venues
+to trade the same asset. Keep the market's budget, rights and losses
+separate from the pool. A sponsor could be the creator, a treasury or a
+separate liquidity provider. Its commitment, fee rights and terminal
+recipient must be public before launch. A lock restricts withdrawal. It
+cannot create liquidity or guarantee the sponsor a return.
+
+**Why the separation matters.** Suppose the holders own both the loan
+book and the market. Let `A` be lending assets excluding market inventory,
+`Y` the market's cash, `S` all outstanding shares and `X` the shares held by
+the market. Cancelling the internal claim gives a value per external share
+of `(A + Y) / (S - X)`. With 100 in lending assets, 10 in market cash,
+110 shares and 10 internal shares, each external share represents 1.10.
+Selling those ten shares for 10 gives `120 / 110 = 1.0909`. Existing
+holders have lost about 0.909 in aggregate without any new issuance.
+
+For the proposed independent market, all its shares are genuine outstanding
+`L`, purchased or subscribed on ordinary terms. Count them in `S`. Its
+cash never enters `C`, `T` or the operating reserve. Its trading losses
+have no claim on pool funds. Selling its inventory transfers value between
+the sponsor and trader. Exclude the maker's residual assets from promised
+LP recoveries. No free shares, synthetic quote reserves counted as cash,
+hidden loan subsidy, guaranteed buyback or recurring claim on borrowers'
+surplus is allowed.
+
+### 7.2 Seed capital and exit depth
+
+[Open the interactive worksheet](SERIES_POOL_ECONOMICS.html). All numbers
+in §7.2–7.4 use a hypothetical market. No Series trading history is
+assumed. The model uses a shifted constant-product curve, as in the
+[concentrated liquidity construction](https://app.uniswap.org/whitepaper-v3.pdf).
+It separates the full swap fee from active reserves to isolate inventory
+effects. The calculation uses continuous units. Actual LithosDex V2 fees,
+integer quotes, pending balances and compounding differ (§7.5).
+
+**Opening assumptions.** There are 1,000 outstanding shares. One share
+opens at one ERG. A pre-existing loan book can eventually pay 1.06 ERG
+per share in the full recovery scenario. The sponsor has 50 ERG outside
+the pool and can optionally acquire 50 of the 1,000 shares at launch
+for another 50 ERG. The new loans and trading path are held fixed within
+each comparison. A 30 bps fee on gross input stays with the sponsor.
+The 6% payout increase is for the example term, without annualization.
+The 30 bps fee applies to each trade.
+
+| Starting inventory | Cost at launch | Initial service | When buyers arrive first |
+|---|---:|---|---|
+| Cash only | 50 ERG | Buys shares from exiting lenders. Can resell acquired inventory. | No shares to sell. Seek another seller or use primary entry. |
+| Two-sided | 50 ERG + 50 purchased L | Buys and sells at launch | Can sell up to 50 L, subject to limits. |
+
+**Same opening bids with half the capital.** In this example both start
+with identical shifted balances. The cash-only case begins at its upper
+endpoint. A buyer cannot withdraw virtual shares. Both designs can run
+out of real cash during a wave of sales.
+
+For `X` real shares, `Y` real cash and fixed offsets `Vx, Vy`, let
+`x = X + Vx`, `y = Y + Vy`, `k = x × y` and `p = y / x` in ERG per L.
+Use `J` starting cash, `w` the width parameter and `g` the fraction of input
+left after the fee. At the opening price of one, set
+
+```text
+D = J / (1 - 1 / sqrt(1 + w))
+x = y = D                     k = D²
+Vx = D - X                    Vy = D - J
+lower spot = 1 / (1 + w)      upper spot = 1 + w for two-sided, 1 for cash only
+
+Sell q gross L      cash received = D × g × q / (D + g × q)
+Buy q net L         cash required = D × q / (g × (D - q))     if q <= X
+Maximum gross sale  qMax = D × J / (g × (D - J))
+Gross sale at average >= 0.99 ERG
+                    q99 = min(qMax, max(0, D × (g / 0.99 - 1) / g))
+```
+
+Reject a full order beyond available inventory or fill only its authorized
+part at the minimum input for the amount paid. These opening formulas
+assume a single fill. Recompute from the successor for subsequent trades.
+
+| Width `w` | Lower spot | L sold at average ≥ 0.99 | L sold before cash runs out | Cash for selling 20 L | Cash seed for selling 50 L at average ≥ 0.99 |
+|---:|---:|---:|---:|---:|---:|
+| 2% | 0.9804 | 35.99 | 50.65 | 19.862 | 69.46 |
+| 6% | 0.9434 | 12.35 | 51.63 | 19.714 | 202.44 |
+| 12% | 0.8929 | 6.44 | 53.07 | 19.511 | 388.39 |
+
+At `w = 6%` and `g = 0.997`, `D = 1,741.3025`. Only about **1.23% of
+the series** can exit in one trade within 1% of par. A 50 L sale receives
+48.463 ERG. If 5% of the series must exit within 1%, the required 202.44
+ERG seed is about 20.24% of launch capital, before purchasing any shares.
+For a different target, scale `J` by the desired size divided by `q99`.
+A fee of 1% or more consumes that entire discount budget for any positive
+sale. At 3% this model pays 19.186 ERG for 20 L. High quoted fee revenue
+has little meaning if traders choose a cheaper route or decline to trade.
+
+### 7.3 Who earns the spread and who bears the loss
+
+**Inventory stress.** Hold `w = 6%`. Give a trader perfect information
+about the eventual payout `R` while the venue is still open. They maximize
+the proceeds of one trade against the opening reserves. They buy while
+`p / g < R` and sell while `g × p > R`, stopping at equality or an empty
+reserve. Equivalently, on a buy set `x' = max(Vx, sqrt(k / (R × g)))`,
+and on a sale set `y' = max(Vy, sqrt(k × R / g))`. Derive the other shifted
+balance from `k`. No trade occurs inside the fee spread. Mark acquired
+shares and fees in L at `R`. Each row starts from the original position.
+
+| Final ERG per L | Cash-only sponsor gain | Two-sided sponsor gain | Two-sided gain vs keeping original cash and L |
+|---:|---:|---:|---:|
+| 1.06 | 0.000 | +1.629 | −1.371 |
+| 1.00 | 0.000 | 0.000 | 0.000 |
+| 0.96 | −0.611 | −2.611 | −0.611 |
+| 0.85 | −6.112 | −13.612 | −6.112 |
+
+All gains are in ERG, including the swap fee. The first two columns deduct
+the respective upfront cost. The last deducts `50 + 50 × R` from terminal
+wealth. A healthy book can make the two-sided sponsor money while leaving
+it worse off than holding. At 1.06 traders buy about 47.46 L before the
+marginal price reaches their limit. The sponsor gives up much of the
+interest on its starting shares. At 0.85 both designs spend all 50 cash
+on about 51.63 L including fees. The two-sided sponsor also loses 7.50
+on the original 50 shares. At zero recovery the cash commitment can be
+lost in full, in addition to the starting shares.
+
+**What a route can save.** Before `K`, suppose a buyer wants exactly 100 L,
+the primary price is 1.06, the buyer accepts that limit and the two-sided
+market is still at its opening state. Ignore other bids and fixed costs.
+Buy 47.457 L through the curve for 48.934 ERG until the next unit costs
+1.06. Subscribe for the remaining 52.543 L for 55.695 ERG. Total cost is
+104.629 versus 106 for primary issuance alone. That 1.371 ERG saving
+equals the sponsor's foregone value in the full-recovery case. Only 55.695
+reaches the loan book. With cash-only initial inventory this order would
+all be primary unless another seller appeared. After `K` there is no
+primary fallback. A trader can decline both routes if neither offers
+adequate expected yield.
+
+Concentrating deeper bids near par increases this exposure. At 0.85 the
+incremental trading loss is 6.948, 6.112 or 4.887 ERG for widths of 2%,
+6% or 12%, respectively. The experiment deliberately exposes the cost of
+trading on stale information. It does not forecast impairments or estimate
+the [loss-versus-rebalancing metric](https://arxiv.org/abs/2208.06046).
+Use actual flow and quote timing to estimate sponsor returns.
+
+**Two-way demand.** At the same settings a sale of 20 L adds 19.94 L to
+active inventory and 0.06 L to fees. A later buyer restoring the opening
+reserves pays `19.714248 / 0.997 = 19.773569` ERG for 19.94 L. At `R = 1.06`
+the sponsor earns about 0.12292 ERG across both fills. The ordinary cash
+seed would have earned 3 ERG if it could instead have been lent for 6%
+over the same term with full repayment. It takes **25** such cycles to
+cover that opportunity cost. At `R = 0.85` each completed cycle is worth
+0.11032, so **56** would cover a subsequent 6.112 trading loss alone.
+Both figures exclude operating costs. They assume repeated willing
+counterparties, fees kept aside and an identical restored curve. Neither
+is an estimate of attainable volume.
+
+**Match buyers and sellers first.** An independent 20 L buy costs 20.293
+ERG at the opening two-sided quote. A simultaneous 20 L sale would fetch
+19.714 on its own. If executable limits overlap at par, a direct match at
+1 ERG with 30 bps of quote value charged on each side costs the buyer
+20.060 and pays the seller 19.940. This hypothetical match needs no maker
+capital. Enforce both limits, agree the fee destination and route only
+unmatched amounts through the curve or primary issuance. Compare a match
+with the best executable split, including minimum fees. The maker earns
+no swap fee on bypassed volume unless explicitly allocated a share.
+
+### 7.4 Funding the position
+
+**Seed first, replenish from fees.** Start with sponsor funds whose loss
+is explicitly accepted. Trial a cash-only bid if the unmet need is early
+exit. A two-sided start makes sense when lenders also want to buy before
+anyone exits and someone will commit genuine shares. A sponsor can acquire
+them during fundraising at the same terms as other lenders. Deduct neither
+seed asset from existing holders. A fee pot with no initial capital cannot
+promise a market on day one.
+
+For a primary fee `a` charged **on top of** net subscriptions `Dnet`, the
+market receives `a × Dnet`. If collected from a fixed wallet budget, take
+the fee out before computing shares. A 25 bps fee on 1,000 ERG raises
+2.50 ERG. The required net primary flow at that rate is
+
+| Funding goal | ERG required | Equivalent net deposits |
+|---|---:|---:|
+| Initial 50 ERG cash alone | 50.000 | 20,000 ERG |
+| Two-sided seed valued at par | 100.000 | 40,000 ERG |
+| Offset foregone interest in the 1.06 example vs holding | 1.371 | 548.40 ERG |
+| Offset the incremental trading loss at 0.85 | 6.112 | 2,444.76 ERG |
+
+These are separate fixed-book equivalents using unrounded losses. Future
+deposits change the loan book and may go elsewhere. Even a successful
+launch need not produce that flow. If shares trade below the primary
+price, buyers may prefer the market precisely when fee income is needed.
+A deposit surcharge raises the price of that route further.
+
+- Keep ordinary execution, Lithos service fees, LP compensation in §4.7
+  and a market contribution distinct. A unit paid to the market is no
+  longer in pool backing. No lender surcharge is selected for Product 1.
+- A market contribution on primary issues would require every issuance
+  path to enforce the same accounting, including direct spends. Secondary
+  trades through the position pay its fee. Unrestricted token transfers
+  and sales elsewhere cannot be forced to pay it.
+- Prefer no dedicated market charge on maturity redemption. Its proceeds
+  arrive too late to deepen that series before maturity. Any late fee or
+  unused pot needs an agreed beneficiary, never an implicit rollover.
+- Report collected fees by asset, active inventory, pending income, funding
+  and trading losses separately. A fee paid in shares can lose value in the
+  same event that consumes the bid. Supply no guarantee of self-financing.
+
+### 7.5 LithosDex V2 or a dedicated contract
+
+The comparison uses `Lithos-Client` at `dc3961771`. Paths beginning with
+`LD2_` are in `lithos-lib/src/main/resources/lithosdex/`. The Scala sources
+below are in `lithos-lib/src/main/scala/lithosdex/v2/`.
+
+| Decision | Existing V2 behavior | What SigmaFi would need |
+|---|---|---|
+| Creation | `LD2_PositionMint.ergo` accepts one-sided or two-sided starting reserves. It mints three position units, sends one to the owner script and locks two. | Verify actual pair, position origin, terms, inventory, owner custody, rent and refund paths for both currencies. |
+| Custody | `LD2_CLAdmin.ergo` controls resize, pending fee sweep, reconfiguration and extinguishment through the owner unit. | A separate owner contract must constrain every admin spend, successor, fee recipient and final release. Locking only the owner key has no such guarantees. |
+| Swap fees | `LD2Genesis.scala` sets the Balanced preset at 300 bps public and 30 bps protected with 15 bps paid out and zero explicit compounding. | Measure Series-specific fees and actual inclusion. Protected pricing may require waiting. Presets are configuration, not production quotes. |
+| Reinvestment | `LD2Swaps.scala` and `LD2SettlementBuilder.scala` compound eligible paired extras at the shifted price. `LD2_PoolSwap.ergo` checks proportionality. | One-sided entry fees need a funded counterpart or a separate resize plan. Do not promise automatic reinvestment. |
+| Routing | `LD2_SettlementLogic.ergo` checks income. The builder chooses how much compounds. It recognizes specific venue types. | Test discovery, empty-side handling, protected and public quotes, income attribution and ordering. A custom script gets no automatic settlement recognition. |
+
+**Depth and range are different.** With fixed offsets the price endpoints
+are `Vy² / k` and `k / Vx²`. Proportional additions to shifted balances
+increase `k` and widen the range. A resize that scales real reserves and
+both offsets together deepens the market at approximately unchanged
+endpoints, subject to rounding. A cash-only position at its endpoint can
+in principle resize with just cash. Once it owns both assets, the required
+mix changes. Never force a market buy of L at an unconstrained price to
+compound. Accumulate small fees and reinvest only when a bounded, valuable
+trade or resize exists. A wider range is not a rule for moving the quote
+toward the actual maturity payout.
+
+For example, start from 50 L and 50 ERG at the 6% settings. Assume
+**both** 2.5 L and 2.5 ERG of reinvestable income. Adding them with
+unchanged offsets raises each shifted balance from 1,741.303 to 1,743.803.
+The upper spot moves from 1.0600 to 1.0630 and the lower from 0.9434 to
+0.9407. Yet the size sellable within 1% rises only from 12.35 to 12.37 L.
+Resizing the whole position by 5% with the same two assets leaves the
+range unchanged and lifts that size to 12.97 L before rounding. If the
+objective is better execution near the quote, compare measured depth
+after each action. A 5% increase in real balances need not buy 5% more
+depth near that quote.
+
+**Alternative worth prototyping.** A purpose-built contract could accept
+cash contributions into a separate buffer, quote limited bids for `L`,
+resell acquired inventory, match compatible orders and stop accepting
+trades at a committed height. Require exact reserve deltas, bounded fees,
+real inventory limits, distinct payouts and a funded independent close.
+It could pause bids on verified unresolved settlements or impose a maximum
+spend per period. Neither mechanism detects unannounced losses. Publishing
+a predictable future increase in a bid can transfer sponsor value to
+earlier buyers. Avoid automatic repricing from the venue's own spot.
+
+First compare an existing V2 position with constrained owner custody
+against that simpler custom bid at identical cash, inventory, fee, credit
+events and user limits. V2 is attractive for distribution and execution.
+Choose a custom venue if guaranteed stop, direct fee funding, matching or
+inventory controls justify the additional contract, quote, indexing,
+settlement integration and testing. No venue design has been selected.
+
+### 7.6 Creation, operation and close
+
+1. **Commit before launch.** Fix the sponsor, pair, verified scripts,
+   seed, fees, activation, expiry, withdrawal conditions and terminal
+   beneficiary. Bind a unique authenticated position to this `L`.
+   The Series request and V2 position request each require input zero
+   for issuance. Use separate dependent transactions or a different
+   design. Do not promise both mints in one transaction. Preserve the
+   Series `2N + 1` supply and independent `A`. A position unit is a
+   third identity, wholly separate from either and from any bond asset.
+2. **Activate once.** A staged design could commit to immutable market
+   terms and a unique activation right at genesis, then record the exact
+   position after a verified mint. Reject a second binding or substitution.
+   Before acceptance of public funds either complete activation or disclose
+   the pending state and enforce a timeout and funded refund before any
+   loan purchase. No undisclosed downgrade to modeled entry. Test this
+   state machine before relying on it.
+3. **Trade independently.** Avoid spending the lending guard on ordinary
+   market swaps. Collect and batch fees without making borrower repayment,
+   liquidation, slot recovery or redemption depend on market activity.
+   Liquidity orders should not reserve the entire lending pool. Recheck
+   trade eligibility and order expiry after reorganizations.
+4. **Wind down.** End support for new market funding before maturity.
+   Choose a last trading height, orderly withdrawal and a permissionless
+   fallback with explicit execution funding. A V2 owner script can
+   authorize extinguishment. It cannot force a transaction to occur or
+   forbid independent public swaps on a still-live position by itself.
+   An exact trading deadline requires a venue rule that checks it.
+5. **Return inventory.** Burn all three V2 position units on extinguishment,
+   collect pending balances and isolate rent and fees. Route the recovered
+   `L` to an authorized redemption path once `h >= M` and all slots have
+   cleared. Pay the sponsor only according to its committed rights. Support
+   partial redemption by other holders while waiting. Locking any `L`
+   indefinitely can prevent the all-unit terminal burn in §3.3. Avoid a
+   circular requirement that the Series close before the position can exit.
+
+### 7.7 What would justify the second product
+
+Use Product 1 to learn which maturities attract capital, whether loans
+use it, and how often ordinary matching leaves lenders unable to exit.
+Measure per asset and maturity over the full life of a cohort.
+
+| Evidence | Decision it informs |
+|---|---|
+| Fundraising take-up, idle cash, utilization, realized net yield and returns by entry height | Whether continuous Series is useful and how much late entrants earn |
+| Protected order volume, waits and expiries, quotes before and after sweeps, conflicts, fees and sweep delays | Whether lenders pay for protection, how much value moves around unswept settlements and how often a competing spend breaks a chain |
+| Actual requested exits, executable bids, unfilled size and overlap with buyers at compatible limits | How much residual liquidity is needed after matching |
+| Price impact at observed trade sizes, depth near the quote and sponsor losses in impairment scenarios | Whether available cash can fund a useful range within the agreed loss budget |
+| Primary fee base after routing, genuine swap income, execution cost, rent and unwind proceeds | Whether fee replenishment or committed subsidy can support the market |
+
+Separate observed fills from quotes, cancelled orders and repeated retries.
+Use opt-in or aggregate client telemetry for abandoned requests. Chain data
+alone does not reveal unmet demand. Replay chronological orders against
+ordinary trading, direct matching, a cash-only bid and a two-sided
+position. Let users decline uneconomic routes. Account for changes in
+volume when pricing changes. Count maker gains, lender proceeds and
+producer fees independently. Include actual protected block availability.
+
+Proceed only if a specific market shows recurring unmatched demand, a
+sponsor accepts a quantified downside and the chosen design can unwind
+without trapping claims. Set size, spread and budget targets from that
+evidence. If existing bids and matching suffice, keep Product 1 as the
+sole offering. No universal threshold or launch date is assumed.
+
+### 7.8 Other possible extensions
 
 These are future designs. They inherit the liquidity and timing constraints
 of the underlying series.
@@ -1178,9 +2217,10 @@ sbt "testOnly *ContinuousSeriesPool*"
 sbt test
 ```
 
-Both registry checks passed. The full run passed **663 tests across 42 suites**.
-That includes **120 pool tests across 12 suites**. The following counts come
-from this revision’s offline reports, including signing and compilation checks.
+Both registry checks passed. At revision 5 the full run passed **663 tests
+across 42 suites**, including **120 pool tests across 12 suites** for the
+committed families. §8.6 gives the current total. The following counts come
+from the revision 5 offline reports, including signing and compilation checks.
 
 | Suite area | Fundraising | Continuous | Examples |
 |---|---:|---:|---|
@@ -1204,8 +2244,8 @@ each direction. The pool rejects a redemption one block early.
 ### 8.2 Measured offline costs and sizes
 
 Selected Appkit signing costs, with a harness signing limit of 1,000,000.
-These describe the listed fixtures. They do not cover the proposed order
-or portfolio proof. Twelve-deposit batches start from an all-cash pool.
+These describe the committed families. §8.6 covers the accrual pool and §6.8
+the order. Twelve-deposit batches start from an all-cash pool.
 
 | Transaction | Fundraising ERG | Fundraising SigUSD | Continuous ERG | Continuous SigUSD |
 |---|---:|---:|---:|---:|
@@ -1234,18 +2274,51 @@ asset lists, metadata, scripts and transaction combinations.
 
 ### 8.3 Remaining work and acceptance criteria
 
-1. **Protected order prototype.** Compile the independent order, measure
-   one shared proof for 1, 4, 12 and larger portfolios, vary the deposit
-   batch size independently, and measure bytes, cost, proof generation time,
-   stale-parent retries and fees. Compare ordinary, cash-only and verified
-   entries on the same pool and show that all receive the same `L`.
-2. **Signed rejection cases.** Cover omitted or duplicated slots, substituted
-   bonds, mismatched markers, unpulled repayments, open auctions, ready cash,
-   stale roots, same-block changes, foreign pools, wrong op or successor,
-   coordinator cancellation, charge without proof, duplicate owner payments,
-   rounding, downgrade and expiry. Exercise idle DEX blocks, stale or
-   vote-only settlement witnesses and unavailable producers. Verify that
-   ordinary repayment, sweep, cancellation and redemption retain liveness.
+**Product 1 · implement the accrual pool first.** Treat the following as
+acceptance criteria. No integrated market, hard recovery cap or periodic
+cycle is needed for this release.
+
+1. **Contracts.** Move the prototype into a full family with mint, secondary
+   purchases and native intents. Extend pool R4 and slot R8 (§4.8), add the
+   fixed-charge term (§4.9) and `H`. Cover `H - 1`, `H`, `K`, `M`, zero
+   positions, one-unit rounding, reserve funding and secondary reserves that
+   differ. Verify borrower refunds and conservation under §1.2.
+2. **Accounting.** Check `G` and `Rsum` after every transition. A mixed
+   sweep must remove each contribution once. Prove all ranges in the contract
+   sources, including the §4.9 integral at its term limits. A secondary
+   purchase accrues from its own price and height.
+3. **Decide the open terms.** Settle the proposed rows in §1.1 before
+   freezing the register layout, especially redemption while slots remain,
+   which changes what a share can claim. Recalibrate the curve for average
+   pricing.
+4. **Recovery under load.** Exercise a stale mempool snapshot, a held
+   broadcast, an omitted ancestor, refusal, dropped candidate, timeout and
+   reorg. Confirm that borrower settlements, maturity redemptions and refunds
+   still progress. Record §7.7 evidence before selecting Product 2 terms.
+
+**Protected order.** This can follow the pool, since it needs no pool change.
+
+1. **On a node.** Build a chain of checks, sweep and fill for a real block.
+   Measure proof size and time against the full UTXO set. Validate the
+   beacon, config and Holding from a real Lithos block, including one with
+   no DEX settlement.
+2. **Capacity.** Measure several orders and large portfolios together, and
+   the share of a block they use. Set the fee from that measurement.
+3. **Contention.** Race a chain against an ordinary deposit, purchase and
+   refresh on the same pool. Confirm that a broken chain costs only a rebuild
+   and that the orders fill at a later height.
+4. **Review.** Check the §6.8 argument independently, especially linking to
+   a joined sweep. Every rule that creates or moves a marker is part of it.
+
+**Shared implementation and release checks**
+
+1. **One price everywhere.** Compare direct, native and protected entry on
+   the same pool state. All must give the same shares, apart from individual
+   rounding, and the same `L`.
+2. **Signed rejection cases.** Cover mismatched markers, foreign pools, wrong
+   op or successor, duplicate owner payments, rounding and expiry on the
+   final contracts. Verify that ordinary repayment, sweep, cancellation and
+   redemption never need a Lithos witness.
 3. **Client.** Implement the readers, planner, API, wallet and auction routing
    in §6. Test reorgs, missing ancestors, candidate dependencies and public
    broadcast separately. Stress the tracker and planner with 10,000 boxes,
@@ -1257,5 +2330,167 @@ asset lists, metadata, scripts and transaction combinations.
    trusted script pins and governance assumptions before any promotion to
    the ZC Standard.
 
-All work in §8.3 remains open. The off-chain client plan and protected
-order design do not alter either committed contract family.
+**Product 2 only**
+
+1. **Ceiling integration.** Decide the entitlement, overpayment handling
+   and refund funding before mint. Exercise different secondary reserves,
+   exact and excessive settlements, changes to collateral, mixed sweeps,
+   box floors, unused fees, one-unit excess in either asset, overflow,
+   multiple admissions and close. Verify that splitting or regrouping
+   sweeps gives identical credits at fixed net receipts. Check every
+   direct, batched, refreshed and producer-authorized transition.
+2. **Market integration.** Test both seed shapes, binding, failed activation,
+   distinct inventory and fee ownership, integer quotes in both currencies,
+   crossing, conflicting orders, venue exhaustion, reserve top-ups and
+   public versus protected execution. Prove the sponsor cannot spend pool
+   assets through administration. Sign complete exits with pending fees,
+   no active sponsor, an exhausted side and a final unswept bond. Verify
+   that external shares and all three position units can be retired.
+
+**Deferred investigation**
+
+If cycle integration is revisited, test the last purchase height, the first and
+last possible admission, a second batch at the same height, missed
+rounds, long auctions, earlier order membership, cancellations and
+queue capacity. Validate real parent proofs and same-block changes
+on a node. Measure a complete admission before setting an inventory
+limit. Confirm that a failed window cannot block recovery or maturity.
+
+These criteria remain open. The experiments in §8.4 predate the accrual
+pool. §8.6 describes what the current prototypes establish.
+
+### 8.4 Recovery and cycle experiments
+
+**Offline investigation for revision 3.** Temporary Appkit fixtures reused
+[the shared pool harness](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolSpecBase.scala)
+and [settlement helpers](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolSlotSpec.scala).
+The temporary run passed 20 tests across three suites, including 14
+inherited slot tests. This is separate from the 663 repository tests. Only the
+first experiment ran the committed scripts through complete pool actions.
+Signing establishes the tested predicates in the supplied context. It
+does not demonstrate inclusion, prove an actual parent UTXO root or predict
+an economically rational bid.
+
+**Existing continuous pool.** Repeat the §4.3 flat-rate fixture at height
+123676 with a normal repayment, repayment plus one displayed currency unit,
+two auction sales at elapsed time zero (120% and 150% of face) and a 45%
+sale at elapsed time 250. Use separate histories, an early liquidation
+oracle and a funded buyer. Sign entry both before and after each sweep.
+For all ten market/outcome combinations the ending cash agreed between
+the two sequences. A sweep short by one raw lending unit failed to sign
+in both sequences. §4.5 gives the ERG results. With 14 SigUSD starting
+cash and a 2 SigUSD entry the token results were
+
+| Outcome | Net SigUSD | Net ERG | Shares before sweep | Shares after sweep |
+|---|---:|---:|---:|---:|
+| Normal repayment | 7.00 | 0.008 | 1.91136555 | 1.90476190 |
+| Repayment plus 1 SigUSD | 8.00 | 0.008 | 1.91136555 | 1.81818181 |
+| 120% sale | 8.40 | 0.001 | 1.91136555 | 1.78571428 |
+| 150% sale | 10.50 | 0.001 | 1.91136555 | 1.63265306 |
+| 45% sale | 3.15 | 0.001 | 1.91136555 | 2.33236151 |
+
+**Isolated ceiling predicates.** Compile a test guard with two recorded
+limits from §4.5 and supply 20. Use 7.984 ERG cash or 8 SigUSD with 0.500
+ERG box value. A deposit of 2 signed for 1.818347122 ERG-series shares
+or 1.81818181 SigUSD-series shares. The latter required 46,818,182 nanoERG
+of reserve funding. An extra share unit or one nanoERG short failed.
+Pair a 45% recovery with each of the cap, cap plus one raw unit and 150%
+of face. Use a separate 0.002 ERG per output and fixed beneficiary scripts.
+The split signed in both markets. Swapped tags, underpaid outputs and
+excess credit to the pool failed. These synthetic ready inputs used test
+signers. The check omitted authenticated slot evolution and the proposed
+claim contract. A separate integer model checked 15,375 positive, in-range
+two-position deposit cases for both inequalities and exact rounding.
+
+**Isolated live-position predicate.** Compile a height check for phase 29
+with `h0 = 0`. Supply a synthetic guard and `n` holding slots followed by
+`n` matching live bonds. Check the current pinned scripts, marker counts,
+distinct bond asset IDs, asset amounts, `L`, face, maturity and sums of
+face and price. At four positions the wrong height, an omitted input, a
+repeated asset under different box IDs, an auction state, a vault script
+and a mismatched bond each failed to sign in each market.
+
+| Live positions | ERG cost | ERG tx bytes | SigUSD cost | SigUSD tx bytes |
+|---:|---:|---:|---:|---:|
+| 0 | 15,579 | 1,067 | 15,979 | 1,102 |
+| 1 | 15,992 | 1,139 | 16,393 | 1,169 |
+| 4 | 17,335 | 1,334 | 17,741 | 1,361 |
+| 12 | 21,681 | 1,846 | 22,097 | 1,874 |
+| 24 | 30,281 | 2,614 | 30,715 | 2,643 |
+| 48 | 54,967 | 4,150 | 55,434 | 4,179 |
+
+Each row includes one synthetic continuation and funding. Transaction bytes
+include data input references. The fixtures did not include a deposit
+batch, full phase guard, extra ceiling fields, order queue, AVL proof or
+Lithos evidence. The pairwise uniqueness check grows quadratically.
+Production limits require a complete transaction measurement.
+
+### 8.5 Reproducing the economic scenarios
+
+Open [the local worksheet](SERIES_POOL_ECONOMICS.html) in a browser.
+Reset to 50 ERG cash, 6% width and 0.30% per trade. Move the width to
+2% and 12% to reproduce the other depth rows. Set the fee to 3% to
+compare higher execution costs. No node or market data is required.
+The file contains the functions `book`, `sellQuote`, `path` and `roundTrip`.
+The equations and assumptions in §7 stand alone if the file is unavailable.
+
+For revision 4, a local arithmetic check ran every combination of the
+49 cash settings, 20 widths and 61 fee settings, **59,780 combinations**.
+It checked cash exhaustion, rejection beyond capacity, the average-price
+boundary including full depletion, identical initial bids, shifted-product
+conservation and nonnegative inventory. It also compared the informed
+trader's solution against sample sizes in both directions and reconciled
+the two profit benchmarks. These checks validate the numerical worksheet.
+They do not measure trade demand, live fee income, block inclusion or
+contract feasibility. Prior Appkit results in §8.1–8.4 concern different
+code and tests.
+
+### 8.6 Accrual and order prototypes
+
+**Test code only.** The scripts are under
+[test resources](../src/test/resources/series-pools/accrual/). They derive
+the guard, slot, sweep and purchase from the committed continuous sources by
+exact replacement, so a change there fails loudly.
+
+| Part | Source | Signed tests |
+|---|---|---|
+| Accrual and face deposits | [DepositRedeem](../src/test/resources/series-pools/accrual/DepositRedeem.ergo) | [SeriesPoolAccrualSpec](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolAccrualSpec.scala), 12 |
+| Average-rate purchases | [average-yield](../src/test/resources/series-pools/accrual/average-yield.txt) | Same suite |
+| Pricing simulation | None, arithmetic only | [SeriesPoolPricingSimulationSpec](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolPricingSimulationSpec.scala), 4 |
+| Protected order | [LithosOrder](../src/test/resources/series-pools/accrual/LithosOrder.ergo) | [SeriesPoolLithosOrderSpec](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolLithosOrderSpec.scala), 17 |
+
+@@RESULT@@
+
+| Highest signing cost in the accrual suite | ERG | SigUSD |
+|---|---:|---:|
+| Loan purchase at the average rate | 25,165 | 25,930 |
+| Direct repayment sweep | 21,710 | 22,407 |
+| Direct deposit at the accrual price | 19,207 | 19,896 |
+
+The accrual price added about 20 cost units to a deposit over face.
+
+**Order cases signed in both markets.** One fill with its own check. Three
+chained checks over nine loans for two owners, then one fill. A check, a
+sweep and a fill in one block. A check, an ordinary deposit and a fill. Recovery at the next height. An empty pool.
+Producer mode, cancellation and expiry refund.
+
+**Order cases rejected in both markets.** One share more or less, a wrong
+tag, an underpaid owner, an extra unprotected deposit, a missed minimum and
+an expired order. A missing, repeated or unsorted loan. Progress from the
+previous height, or borrowed from a forged leader. A repaid loan, mismatched
+bond, open auction or foreign marker. A check that alters its count, terms,
+owner or value. A pool box absent from the previous block, or not linked to
+the joined sweep. A sweep of a loan that settled in the same block. A stale
+Holding, one from another transaction, and a producer who did not co-spend.
+
+**What these tests do not show.** Proofs come from a real AVL+ prover over
+about 200 boxes, and its digest replaces the root in a mocked header. The
+size of a proof over the real UTXO set was not measured. Loans in the larger
+portfolios are copies of one signed purchase under different asset IDs. The
+chains were signed but never placed in a block. Mint, secondary purchases,
+native intents, `H`, borrower refunds and the proposed terms in §1.1 are not
+in the prototype.
+
+```text
+sbt "testOnly *SeriesPoolAccrualSpec *SeriesPoolPricingSimulationSpec *SeriesPoolLithosOrderSpec"
+```
