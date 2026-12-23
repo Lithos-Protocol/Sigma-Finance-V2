@@ -395,4 +395,72 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         include("could never lend")
     }
   }
+
+  property("a series on rules this client does not know: it mints and is shown, but takes no money and lends none") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.Erg)
+      val (b, l, e, o) = (borrower(ctx), lender(ctx), executor(ctx), other(ctx))
+      val standard = w.pool(open(w, s))
+      w.prints(o, s"series ${standard.lpId}") should (include("pricing rule: average of the rate curve") and
+        include("settlement rule: falling auction") and not include "does not know")
+      val odd = Array.fill[Byte](32)(7)
+      val r = standard.rules
+      for ((rules, role) <- Seq(r.copy(policy = odd) -> "collateral policy", r.copy(pricing = odd) -> "pricing rule",
+        r.copy(settlement = odd) -> "settlement rule")) withClue(s"$role: ") {
+        val posted = w.cli(l, s.create).head
+        w.chain.unspent.remove(posted.id.toString)
+        val id = w.cli(l, s"mint-series ${w.seed(posted.toUTXO.withRegNum(6, bytesValue(rules.bytes))).id}")(1).tokens.head.id
+        w.pool(id).rules.same(rules) shouldBe true
+        w.prints(o, s"series $id") should include(s"runs a $role this client does not know")
+        w.prints(o, "series") should include(s"runs a $role this client does not know")
+        w.no(o, s"deposit-series $id --amount 1") should include(role)
+        w.no(o, s"deposit-series $id --amount 1 --queue") should include(role)
+        val order = w.cli(b, s.order(5, "5.2", 9, w.pool(id).terms.maturity)).head.id
+        w.no(e, s"lend-series $id --order $order") should include(role)
+        w.works.exists(_.startsWith(s"lend-series $id")) shouldBe false
+      }
+    }
+  }
+
+  for (m <- Market.all) property(s"$m a lot under an unknown settlement rule: not for sale here until the contract's last resort, then swept") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(m)
+      val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
+      val id = open(w, s, "--auction-length 100 --auction-expiry 200 --auction-fallback 100")
+      val back = Units.amount(s.raw(5) * 105 / 100, m).split(" ").head
+      val order = w.cli(b, s.order(5, back, if (s.erg) 9 else 600, w.pool(id).terms.maturity)).head
+      w.cli(e, s"lend-series $id --order ${order.id}")
+      w.at(w.pool(id).terms.maturity.toInt)
+      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      // The same position as a series on another settlement rule would hold it.
+      val slot = w.loans(id).head.slot
+      w.chain.unspent.remove(slot.box.id.toString)
+      w.seed(slot.box.toUTXO.withRegNum(7, bytesValue(slot.ids.take(64) ++ Array.fill[Byte](32)(7))))
+      def held = w.loans(id).head.slot
+      if (s.erg) {
+        // All ERG: only the rule may divide it, or time move it on.
+        w.no(e, s"pull-slot ${held.box.id}") should include("has not waited long enough")
+        w.works.exists(_.startsWith("pull-slot")) shouldBe false
+        w.at(w.now + 21700)
+      }
+      w.works should contain(s"pull-slot ${held.box.id}")
+      w.cli(e, s"pull-slot ${held.box.id}")
+      w.loans(id).head.state shouldBe AuctionPosition
+      w.prints(o, s"series $id") should include("by a rule this client does not know until")
+      w.no(o, s"buy-slot ${held.box.id}") should include("without it after height")
+      w.at(held.auctionEnd.toInt)
+      w.no(o, s"buy-slot ${held.box.id}") should include("without it after height")
+      w.at(w.now + 10800)
+      // Halfway down from 250% of the repayment, on top of what the lot already holds.
+      val price = held.held + held.face * 125 / 100
+      held.lastResort(w.now) shouldBe Some(price)
+      w.cli(o, s"buy-slot ${held.box.id}")
+      w.loans(id).head.state shouldBe CashPosition
+      held.held shouldBe price
+      w.cli(e, s"sweep-series $id")
+      w.pool(id).empty shouldBe true
+    }
+  }
 }

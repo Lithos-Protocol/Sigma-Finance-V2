@@ -6,13 +6,16 @@
     //   Slope is the sum of floor((face - price) * 10^6 / blocks left at purchase), reserves the sum
     //   of the liquidation reserves a repayment returns. Together they price a deposit in constant time.
     // R5 Coll[Long] = mint terms, listed in ZC_Series_PoolMint.
-    // R6 Coll[Byte] = policy hash ++ slot tree hash ++ intent tree hash. No R7.
-    // PoolMint binds the latter two after compiling this guard, avoiding cyclic pins.
+    // R6 Coll[Byte] = policy hash ++ slot tree hash ++ intent tree hash ++ pricing rule hash ++
+    //   settlement rule hash. No R7. PoolMint binds the two trees after compiling this guard, avoiding
+    //   cyclic pins. The creator chose the three expressions, and nothing changes them after the mint.
     //
     // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
     // CONST_OP_HASHES: expression hashes in order primary, secondary, LP, sweep, refresh, ERG refill.
-    // Var 0 is the operation. Var 1 is the collateral policy for purchases only.
-    // Both are serialized expressions executed here with the pool as SELF.
+    // Var 0 is the operation. Purchases also run var 1, the collateral policy, and var 8, the pricing rule.
+    // All are serialized expressions executed here with the pool as SELF. The policy and the pricing rule
+    // can only refuse a purchase: every check of the operation holds beside them. The settlement rule
+    // runs in the slot, which a purchase gives its hash.
     // Var 4 selects the successor (6 on secondary, absent only for the terminal redemption).
     //
     // ASSUMPTIONS
@@ -56,7 +59,8 @@
     sigmaProp(op >= 0 && isolated && carried) && executeFromVar[SigmaProp](0) &&
         (if (op == 0 || op == 1) {
             sigmaProp(HEIGHT.toLong >= SELF.R5[Coll[Long]].get(22) &&
-                blake2b256(getVar[Coll[Byte]](1).get) == pins.slice(0, 32)) &&
-                executeFromVar[SigmaProp](1)
+                blake2b256(getVar[Coll[Byte]](1).get) == pins.slice(0, 32) &&
+                blake2b256(getVar[Coll[Byte]](8).get) == pins.slice(96, 128)) &&
+                executeFromVar[SigmaProp](1) && executeFromVar[SigmaProp](8)
         } else sigmaProp(true))
 }

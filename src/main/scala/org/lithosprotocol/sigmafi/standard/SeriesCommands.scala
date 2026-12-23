@@ -205,7 +205,7 @@ object SeriesCommands {
       summary(app, p).foreach(l => println("  " + l))
       held.get(p.lpId).foreach(n => println(s"      yours: ${SeriesProtocol.formatUnits(n, p.market)} units, worth " +
         Units.amount(p.worth(n, math.min(app.height.toLong, p.terms.maturity)), p.market)))
-      if (!app.knownPolicy(p)) println("      WARNING: lends under a collateral policy this client does not know")
+      app.unknownRules(p.market, p.rules).foreach(r => println(s"      WARNING: runs a $r this client does not know"))
     }
     val fakes = all.count(p => !app.seriesVerified(p))
     if (fakes > 0) println(s"$fakes box(es) under the pool script were not minted by the series mint and are left out")
@@ -221,7 +221,8 @@ object SeriesCommands {
     val m = p.market
     summary(app, p).foreach(println)
     app.describeTerms(m, p.terms).foreach(t => println(s"  $t"))
-    if (!app.knownPolicy(p)) println("  WARNING: lends under a collateral policy this client does not know")
+    app.ruleNames(m, p.rules).foreach { case (role, name) =>
+      println(name.fold(s"  WARNING: runs a $role this client does not know")(n => s"  $role: $n")) }
     val price = Try(app.oracle()).toOption.flatten
     val held = app.positions(p)
     println(s"${p.count} loan(s) not swept")
@@ -232,8 +233,8 @@ object SeriesCommands {
         case LivePosition(b) => s"live, cover ${price.flatMap(o => app.protocol.ratioBps(b, o.price)).fold("?")(Units.percent)}, bond ${b.box.id}"
         case SettledPosition(v) if v.liquidated => "liquidated: pull-slot"
         case SettledPosition(_) => "repaid: sweep-series"
-        case AuctionPosition => s"auction: ${Units.amount(math.max(0L, s.target(app.height.toLong) - s.held), m)} buys ${Fmt.contents(0L, s.lot)} " +
-          s"and any spare ERG until ${s.auctionEnd} (buy-slot)"
+        case AuctionPosition => app.salePrice(s).fold(s"for sale by a rule this client does not know until ${s.auctionEnd}, then to anyone (buy-slot)")(t =>
+          s"auction: ${Units.amount(math.max(0L, t - s.held), m)} buys ${Fmt.contents(0L, s.lot)} and any spare ERG until ${s.auctionEnd} (buy-slot)")
         case CashPosition => s"${Units.amount(s.held, m)} recovered: sweep-series"
         case UnknownPosition => "its bond cannot be read right now"
       }))

@@ -108,7 +108,8 @@ class SeriesRefillSpec extends SeriesSuite {
         val f = w.order(price = 1000L, face = face, collateral = Seq(Token(SigUSD, 9000L)))
         // The debt the slot records prices the liquidation reserve the same way.
         w.fill(f, in, data = Seq(oracleBox(f, rate)), editSlot = s => s.withRegNum(8, longsValue(
-          s.parseCollReg[Long](4).toArray.toSeq.updated(12, face + face / 20 + cents(w.terms(4)) + owedMore): _*)))
+          s.parseCollReg[Long](4).toArray.toSeq.updated(12, face + face / 20 + cents(w.terms(4)) + owedMore)
+            .updated(13, w.terms(23) + cents(1005000000L)): _*)))
       }
       Seq(500000000L, 200000000L, 5000000000L).foreach { rate =>
         withClue(s"rate $rate: ") {
@@ -154,7 +155,7 @@ class SeriesRefillSpec extends SeriesSuite {
           surplus should be >= 0L
           val refund = surplus >= minBox
           val pulled = output(accepts(w.runner, w.pull(slot, vault, w.pulled(slot, vault, auction = false, w.h, if (refund) surplus else 0L), w.h,
-            if (refund) Seq(tagged(borrowerTree(ctx), surplus, slot.id)) else Nil, if (refund) Some(1) else None)), 0)
+            if (refund) Seq(tagged(borrowerTree(ctx), surplus, slot.id)) else Nil, if (refund) Some(1) else None, rule = Some(w.settlement))), 0)
           val end = output(accepts(w.runner, w.sweep(pool, Seq(pulled), Nil, pulled.value - w.terms(15), 0L, w.h)), 0)
           info(s"series cash ${w.cash(in)} -> ${w.cash(end)}")
           w.cash(end) should be >= w.cash(in)

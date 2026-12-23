@@ -33,8 +33,9 @@ object SeriesReference extends ContractSpecBase {
         |the sources in `contracts/bonds/series`. [The guide](ZC_SERIES_POOLS.md) covers boxes, transactions and commands.
         |
         |A script's hash is blake2b256 of its ErgoTree. `FillPrimary`, `BuySecondary`, `DepositRedeem`, `SweepSlots`,
-        |`Refresh` and `RefillErg` are expressions run from a context variable: their hash is of the serialized value, and they have no
-        |address or template. Find pools, requests and resting orders through the indexed node by template hash, which both
+        |`Refresh` and `RefillErg` are the operations of a pool, and `CurvePricing` and `AuctionSettlement` its default rules. These
+        |eight are expressions run from a context variable: their hash is of the serialized value, and they have no address or
+        |template. Find pools, requests and resting orders through the indexed node by template hash, which both
         |markets share.
         |
         || Script | Market | Bytes | blake2b256 | Template hash |

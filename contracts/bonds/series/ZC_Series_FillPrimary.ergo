@@ -4,7 +4,7 @@
     // CONST_BOND_HASH and CONST_REPAYMENT_TOKEN match those issuers.
     // ASSUMPTIONS: the three-unit mint forces input 0 down its fill path, including
     // pricing, guard, metadata, maturity window and actual principal. The pool guard
-    // checks the continuation shape, runs policy var 1 and isolates this pool.
+    // checks the continuation shape, runs policy var 1 and pricing var 8, and isolates this pool.
     // The pool pays the recorded price plus the fixed fee, slot funding and reserve.
     val order = INPUTS(0)
     val slot = OUTPUTS(0)
@@ -62,11 +62,19 @@
     val owed = (face.toBigInt + face.toBigInt * terms(24).toBigInt / 10000L.toBigInt + costOf(counted)).toLong
     val covered = owed.toBigInt * 10000L.toBigInt <= face.toBigInt * terms(5).toBigInt
     val funding = 2000000L + terms(14) + terms(15)
-    val slotValid = blake2b256(slot.propositionBytes) == SELF.R6[Coll[Byte]].get.slice(32, 64) &&
+    // terms(23) is a fixed charge per loan in the lending currency. The ERG the pool pays and never
+    // gets back is added at its cost: three execution fees and, beside a token payment, its box's ERG.
+    val costs = (terms(23).toBigInt +
+        costOf(terms(3) + terms(14) + terms(15) + (if (erg) 0L else 1000000L))).toLong
+    // The slot carries what the series' rules need: the settlement rule's hash, the costs worked out here,
+    // and any parameters after term 26, which only those rules read.
+    val pins = SELF.R6[Coll[Byte]].get
+    val slotValid = blake2b256(slot.propositionBytes) == pins.slice(32, 64) &&
         slot.value >= funding && slot.tokens == Coll((asset, 1L), (SELF.tokens(1)._1, 1L)) &&
-        slot.R7[Coll[Byte]].get == id.append(bond.R5[Coll[Byte]].get) && slot.R9[Byte].get == 0.toByte &&
+        slot.R7[Coll[Byte]].get == id.append(bond.R5[Coll[Byte]].get).append(pins.slice(128, 160)) &&
+        slot.R9[Byte].get == 0.toByte &&
         slot.R8[Coll[Long]].get == Coll(face, price, terms(14), terms(15), terms(16), terms(17),
-            terms(18), terms(19), terms(20), 0L, slope, counted, owed)
+            terms(18), terms(19), terms(20), 0L, slope, counted, owed, costs).append(terms.slice(27, terms.size))
 
     val principal = state(2) + price
     val updated = next.tokens(0) == SELF.tokens(0) &&
@@ -76,32 +84,10 @@
     val conserved = SELF.value - next.value <= ergPrice + funding + terms(3) &&
         (erg || (SELF.tokens.size == 3 && SELF.tokens(2)._2 - cash == price))
 
-    // Average rate over the utilization this purchase uses. The area is the integral of the kinked
-    // curve scaled by 2 * T * K * (10000 - K) * 10^4 with T = cash + principal after the trade and
-    // K the kink. Loans that split a range at one height pay the same interest or more.
-    // With T below 2^64, rates at most 10^6 bps and under 2^31 blocks both sides stay below 2^226.
-    val total = cash.toBigInt + principal.toBigInt
-    val k = terms(9).toBigInt
-    val rest = (10000L - terms(9)).toBigInt
-    val kink = total * k
-    val rBase = terms(0).toBigInt
-    val rOpt = terms(10).toBigInt
-    val rMax = terms(11).toBigInt
-    val two = 2L.toBigInt
-    val area = { (x: BigInt) =>
-        if (x <= kink) rest * (two * rBase * kink * x + (rOpt - rBase) * x * x)
-        else {
-            val z = x - kink
-            rest * (rBase + rOpt) * kink * kink + two * rOpt * z * kink * rest + (rMax - rOpt) * z * z * k
-        }
-    }
-    val used = principal.toBigInt * 10000L.toBigInt
-    val yielded = area(used) - area(state(2).toBigInt * 10000L.toBigInt)
-    val unit = two * kink * rest * 10000L.toBigInt * 2628000000L.toBigInt
-    // terms(23) is a fixed charge per loan in the lending currency. The ERG the pool pays and never
-    // gets back is added at its cost: three execution fees and, beside a token payment, its box's ERG.
-    val fixed = terms(23).toBigInt + costOf(terms(3) + terms(14) + terms(15) + (if (erg) 0L else 1000000L))
-    val clears = used <= total * terms(12).toBigInt &&
-        (face.toBigInt - price.toBigInt - fixed) * unit >= yielded * blocks.toBigInt
+    // PRICING: the guard runs the series' own rule beside this operation. These two limits hold whatever
+    // that rule says: a purchase stays under the lending cap, and repays its price and its costs.
+    val clears = principal.toBigInt * 10000L.toBigInt <=
+            (cash.toBigInt + principal.toBigInt) * terms(12).toBigInt &&
+        face - price >= costs
     sigmaProp(source && eligible && slotValid && updated && conserved && quoted && covered && clears)
 }

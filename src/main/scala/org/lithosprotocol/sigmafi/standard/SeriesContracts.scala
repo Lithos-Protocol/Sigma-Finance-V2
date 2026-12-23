@@ -10,17 +10,34 @@ import sigma.Colls
 
 import java.nio.charset.StandardCharsets.UTF_8
 
-/** One market's accrual series pool. The last six are expressions a box commits to by `hashedValueBytes`. */
+/**
+ * One market's accrual series pool. From `fillPrimary` on they are expressions a box commits to by `hashedValueBytes`: the
+ * six operations every pool runs, then the default pricing and settlement rules, which a series chooses at its mint.
+ */
 case class SeriesMarket(mint: Contract, guard: Contract, slot: Contract, intent: Contract, lithosOrder: Contract,
                         fillPrimary: Contract, buySecondary: Contract, depositRedeem: Contract,
-                        sweepSlots: Contract, refresh: Contract, refillErg: Contract) {
+                        sweepSlots: Contract, refresh: Contract, refillErg: Contract,
+                        curvePricing: Contract, auctionSettlement: Contract) {
 
-  /** The pool's R6 for a collateral policy expression: the policy, slot and intent it trusts. */
-  def pins(policy: Contract): Array[Byte] = policy.hashedValueBytes ++ slot.hashedPropBytes ++ intent.hashedPropBytes
+  /** The pool's R6: the collateral policy, the slot and intent it trusts, then its pricing and settlement rules. */
+  def pins(rules: SeriesRules): Array[Byte] =
+    rules.policy ++ slot.hashedPropBytes ++ intent.hashedPropBytes ++ rules.pricing ++ rules.settlement
 
   def entries: Seq[(String, Contract)] = Seq("PoolMint" -> mint, "PoolGuard" -> guard, "BondSlot" -> slot,
     "PoolIntent" -> intent, "LithosOrder" -> lithosOrder, "FillPrimary" -> fillPrimary,
-    "BuySecondary" -> buySecondary, "DepositRedeem" -> depositRedeem, "SweepSlots" -> sweepSlots, "Refresh" -> refresh, "RefillErg" -> refillErg)
+    "BuySecondary" -> buySecondary, "DepositRedeem" -> depositRedeem, "SweepSlots" -> sweepSlots, "Refresh" -> refresh, "RefillErg" -> refillErg,
+    "CurvePricing" -> curvePricing, "AuctionSettlement" -> auctionSettlement)
+}
+
+/** The hashes of the three expressions a series chooses at its mint, in the order a mint request's R6 holds them. */
+case class SeriesRules(policy: Array[Byte], pricing: Array[Byte], settlement: Array[Byte]) {
+  def bytes: Array[Byte] = policy ++ pricing ++ settlement
+  def same(o: SeriesRules): Boolean = bytes.sameElements(o.bytes)
+}
+
+object SeriesRules {
+  def of(policy: Contract, pricing: Contract, settlement: Contract): SeriesRules =
+    SeriesRules(policy.hashedValueBytes, pricing.hashedValueBytes, settlement.hashedValueBytes)
 }
 
 /**
@@ -40,7 +57,8 @@ object SeriesContracts {
     def label: String = s"Series $name $market"
   }
 
-  val Expressions: Set[String] = Set("FillPrimary", "BuySecondary", "DepositRedeem", "SweepSlots", "Refresh", "RefillErg")
+  val Expressions: Set[String] = Set("FillPrimary", "BuySecondary", "DepositRedeem", "SweepSlots", "Refresh", "RefillErg",
+    "CurvePricing", "AuctionSettlement")
 
   /**
    * What a Lithos block is recognized by on mainnet, used only by a protected order in producer mode: the
@@ -59,9 +77,11 @@ object SeriesContracts {
   lazy val mainnetLithos: LithosIds = LithosIds(Base16.decode(Lithos.CollateralToken).get,
     Base16.decode(Lithos.ConfigNft).get, Lithos.gate.hashedPropBytes)
 
-  private def build(ctx: BlockchainContext, name: String, bindings: (String, Any)*): Contract = {
+  private def build(ctx: BlockchainContext, name: String, bindings: (String, Any)*): Contract =
+    source(ctx, "ZC_Series_" + name, bindings: _*)
+  private def source(ctx: BlockchainContext, name: String, bindings: (String, Any)*): Contract = {
     val constants = bindings.foldLeft(ConstantsBuilder.create()) { case (b, (k, v)) => b.item(k, v) }.build()
-    Contract.fromErgoContract(ctx.compileContract(constants, ScriptGenerator.mkScript("bonds/series/ZC_Series_" + name)))
+    Contract.fromErgoContract(ctx.compileContract(constants, ScriptGenerator.mkScript("bonds/series/" + name)))
   }
   private def hash(tree: Contract) = Colls.fromArray(tree.hashedPropBytes)
 
@@ -72,6 +92,10 @@ object SeriesContracts {
       "CONST_VAULT_HASH" -> hash(zc.vault), "CONST_CONFIG_NFT" -> Colls.fromArray(ids.configNft),
       "CONST_COLLAT_TOKEN" -> Colls.fromArray(ids.collateralToken), "CONST_GATE_HASH" -> Colls.fromArray(ids.gateHash))
   }
+
+  /** A pricing or settlement rule from `contracts/bonds/series`, compiled for one market. */
+  def compileRule(ctx: BlockchainContext, name: String, m: Market): Contract =
+    source(ctx, name, "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(m.tokenBytes))
 
   private var cache: Option[SeriesContracts] = None
 
@@ -99,7 +123,8 @@ object SeriesContracts {
         val intent = build(ctx, "PoolIntent", asset, guardPin)
         val mint = build(ctx, "PoolMint", asset, guardPin, "CONST_SLOT_HASH" -> hash(slot), "CONST_INTENT_HASH" -> hash(intent))
         m -> SeriesMarket(mint, guard, slot, intent, compileLithosOrder(ctx, m, guard, mainnetLithos),
-          primary, secondary, lp, sweep, refresh, refill)
+          primary, secondary, lp, sweep, refresh, refill,
+          compileRule(ctx, "ZC_Series_CurvePricing", m), compileRule(ctx, "ZC_Series_AuctionSettlement", m))
       }.toMap)
       cache = Some(result)
       result
@@ -110,7 +135,8 @@ object SeriesContracts {
     def of(name: String): Contract = entries.find(e => e.name == name && e.market == m).map(_.contract)
       .getOrElse(throw new IllegalStateException(s"the pinned series set has no $name $m"))
     m -> SeriesMarket(of("PoolMint"), of("PoolGuard"), of("BondSlot"), of("PoolIntent"), of("LithosOrder"),
-      of("FillPrimary"), of("BuySecondary"), of("DepositRedeem"), of("SweepSlots"), of("Refresh"), of("RefillErg"))
+      of("FillPrimary"), of("BuySecondary"), of("DepositRedeem"), of("SweepSlots"), of("Refresh"), of("RefillErg"),
+      of("CurvePricing"), of("AuctionSettlement"))
   }.toMap)
 }
 

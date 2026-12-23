@@ -41,18 +41,13 @@ class SeriesRefreshSpec extends SeriesSuite {
         def renew(in: UTXO, out: UTXO, h: Int = now) = buildAt(ctx, h, Seq(at(inputAt(in, ctx, 0), 9, 0),
           funding(ctx, w.runner, 4)), Seq(out), w.runner.getAddress)
         Seq(holding, cash, lot).foreach { in =>
-          val out = in.subValue(bounty).setCreationHeight(now)
+          // The ERG of an ERG auction is what the lot is priced by, so it pays no bounty.
+          val out = in.subValue(if (w.erg && in == lot) 0L else bounty).setCreationHeight(now)
           accepts(w.runner, renew(in, out))
           rejectsAtSigning(w.runner, renew(in, out.setCreationHeight(now - 1), now - 1))
           Seq(out.subValue(1), out.withRegNum(7, bytesValue(lpId.getBytes)), out.withRegNum(8, longsValue(0)),
             out.setCreationHeight(now - 1000), out.setContract(otherTree(ctx)), out.withRegNum(9, byteValue(3)))
             .foreach(bad => rejectsAtSigning(w.runner, renew(in, bad)))
-        }
-        if (w.erg) {
-          // Taking the bounty must not drop a lot across the floor into the cheaper pricing rule.
-          val edge = w.settled(Auction, face, face * 9 / 10, w.h, defaultCollateral)
-          rejectsAtSigning(w.runner, renew(edge, edge.subValue(1).setCreationHeight(now)))
-          accepts(w.runner, renew(edge, edge.setCreationHeight(now)))
         }
         def two(i: Int) = {
           val out = cash.subValue(bounty).setCreationHeight(now)

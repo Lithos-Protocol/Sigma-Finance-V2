@@ -26,6 +26,8 @@ schema for its box.
 | `ZC_Series_BondSlot` | One loan in custody. Settles it, auctions collateral, returns the borrower's surplus |
 | `ZC_Series_PoolIntent` | A resting deposit or redemption a batcher fills |
 | `ZC_Series_LithosOrder` | A protected deposit, filled only beside a proof that every loan was live a block before |
+| `ZC_Series_CurvePricing` | The default pricing rule: the least a loan repays |
+| `ZC_Series_AuctionSettlement` | The default settlement rule: how a liquidated lot sells, and the borrower's part |
 
 Each market (ERG, SigUSD) has its own trees and shares one template per contract. Nothing in the bond, order, ask
 or vault contracts changed.
@@ -38,8 +40,8 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | Register | Content |
 |---|---|
 | R4 `Coll[Long]` | Loans not swept: count, repayments, prices paid, slopes, counted reserves |
-| R5 `Coll[Long]` | The 27 terms below. They never change |
-| R6 `Coll[Byte]` | Collateral policy hash, slot tree hash, intent tree hash |
+| R5 `Coll[Long]` | The 27 terms below, then up to 8 parameters for the series' own rules. They never change |
+| R6 `Coll[Byte]` | Hashes: collateral policy, slot tree, intent tree, pricing rule, settlement rule |
 
 **Terms.** Rates are simple yields in basis points per 262,800 blocks.
 
@@ -63,8 +65,9 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | 25 | ERG up to which the pool buys ERG with its SigUSD | 0 to 100 ERG; 0 in an ERG series |
 | 26 | Premium over the oracle price it pays for that ERG | 0 to 1,000 bps; 0 in an ERG series |
 
-**Slot.** R7 is the series id and the borrower's script hash. R8 holds 13 longs: the repayment, price paid, fees,
-auction terms, slope, counted reserve and what the series is owed after a default. R9 is 0 while it holds the bond
+**Slot.** R7 is the series id, the borrower's script hash and the settlement rule's hash. R8 holds the repayment, price
+paid, fees, auction terms, slope, counted reserve, what the series is owed after a default and what the loan cost, then
+the series' own parameters. R9 is 0 while it holds the bond
 unit, 1 while its collateral is at auction, and 2 when it holds only cash.
 
 ## Prices
@@ -142,7 +145,8 @@ The client also refuses some things the contracts allow:
 - A deposit while a liquidated loan is unswept, unless `--allow-unswept` is given. That loan still counts in full, so
   the depositor could pay for a loss.
 - Redeeming before every loan is swept, unless `--early` is given. That gives up a share of what is still out.
-- Any series whose units did not come from the pinned mint, or whose collateral policy it does not know.
+- Any series whose units did not come from the pinned mint, or that runs a collateral policy, pricing rule or settlement rule it does not know. It still
+  buys such a series' liquidated lots by the last resort below.
 
 ## Limits to know before using one
 
@@ -169,6 +173,27 @@ The client also refuses some things the contracts allow:
 - **No loan size cap.** One loan can use the whole pool up to the lending cap, and its default falls on every holder.
 - **Extra ERG in a bought bond is not counted.** A seller chooses the liquidation reserve in the bond they sell, so
   entry prices count at most the series' own reserve term.
+
+## Rules a series chooses
+
+A series fixes three expressions when it is created, and nothing changes them later.
+
+- **Collateral policy:** which loans it accepts as covered.
+- **Pricing rule:** the least a loan must repay. The default is the rate curve above. Under any rule, a loan repays at
+  least its price and its costs, and lending stops at the cap.
+- **Settlement rule:** what a liquidated lot sells for and what the borrower gets back. The default is the auction above.
+  The contract does not check another rule's prices, so a bad one can lose the lot.
+
+`create-series` always uses the defaults, and `series <id>` names the ones a series runs. Deposits, redemptions and sweeps
+are the same in every series.
+
+**Last resort.** If the settlement rule never sells a lot, anyone can buy it without the rule once the auction's expiry and
+fallback have passed. They pay the currency in it plus an extra that falls from the opening price to nothing over 21,600
+blocks. The borrower gets nothing on this path. `buy-slot` uses it only when it does not know the series' rule.
+
+`EXP_Series_FlatRatePricing` and `EXP_Series_OracleSettlement` are experiments that show other rules work. The client does not
+offer them. [Section 8.8 of the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD#88-pricing-and-settlement-rules) has the
+layout and limits.
 
 ## Live test
 

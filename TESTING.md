@@ -29,7 +29,7 @@ shared with c-bonds; anything in this file or the repository takes precedence ov
 
 ## Series pools
 
-The `ZC_Series_*` contracts and their client have nine suites, signed offline in both markets:
+The `ZC_Series_*` contracts and their client have ten suites, signed offline in both markets:
 
 ```text
 sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
@@ -42,6 +42,7 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
 | `SeriesLiquiditySpec` | Direct and resting deposits and redemptions, quote heights, rounding, early redemption, close |
 | `SeriesSlotSpec` | Sweeps, pulls, auctions, the borrower's surplus, 30-token lots |
 | `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own new loan |
+| `SeriesRulesSpec` | A second pricing and settlement rule from loan to sweep, rules that allow or refuse everything, and the slot's last resort |
 | `SeriesRefreshSpec` | Pool and slot refresh |
 | `SeriesLithosOrderSpec` | The protected order: chained checks, sweeps and fills, forged proofs and progress |
 | `SeriesAppSpec` | The CLI end to end, also with every transaction landing 3 blocks late |

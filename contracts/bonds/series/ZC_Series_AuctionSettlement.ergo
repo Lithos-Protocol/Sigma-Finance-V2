@@ -1,0 +1,83 @@
+{
+    // The default SETTLEMENT rule of a series: a falling auction, with the borrower's surplus returned.
+    // The slot runs it with itself as SELF, from var 8, whenever a liquidated lot becomes cash: on the pull
+    // of an all-ERG lot in an ERG series, and on the sale of any other lot. Slot R7 names its hash.
+    // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
+    //
+    // WHAT A SETTLEMENT RULE DECIDES
+    // The least the lot sells for, and how the proceeds split between the series and the borrower.
+    // The slot itself checks that its successor keeps the slot token, terms and ids, holds nothing but the
+    // lending currency, and goes only to a sweep. It checks no price and no refund: a bad rule can lose the
+    // lot. A rule that never passes delays the lot until the slot's own last resort.
+    //
+    // WHAT IT MAY RELY ON
+    // Var 0 Int successor, var 2 Int borrower refund output, absent when there is none.
+    // On a pull (R9 = 0) one genuine liquidated vault with this bond's two units is an input.
+    // R8 = 0 face, 1 principal, 2 pull fee, 3 sweep fee, 4 opening bps, 5 floor bps, 6 fall length,
+    //   7 expiry, 8 fallback length, 9 start, 12 owed: face, the liquidation charge and the spent reserve.
+    // R7 = LP id ++ borrower script hash ++ this rule's hash. A rule's own parameters end R8.
+    //
+    // BORROWER SURPLUS
+    // The series keeps at most what is owed. Once it holds that, the rest goes to the borrower's script in
+    // one output tagged R4 = this box id, in the lending currency. Less than one box minimum of ERG is not
+    // worth an output and stays. In a token market the buyer funds the refund's box minimum out of the lot.
+    // The price a buyer must meet counts the series' part and the refund together, so a borrower buying
+    // their own lot pays what is owed and no less.
+    //
+    // ASSUMPTIONS: the bond's own fill paid the borrower's script, so its bytes are on chain. After both
+    // phases anyone may take even worthless dust without payment, but never the held currency.
+    val terms = SELF.R8[Coll[Long]].get
+    val holding = SELF.R9[Byte].get == 0.toByte
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val next = OUTPUTS(getVar[Int](0).get)
+    val base = 2000000L + terms(3)
+
+    val returning = getVar[Int](2)
+    val refund = if (returning.isDefined) OUTPUTS(returning.get) else SELF
+    val refunded = if (!returning.isDefined) 0L
+        else if (erg) refund.value
+        else if (refund.tokens.size == 1 && refund.tokens(0)._1 == CONST_REPAYMENT_TOKEN) refund.tokens(0)._2
+        else 0L
+    val kept = if (erg) next.value - (if (holding) SELF.value - terms(2) else base)
+        else if (next.tokens.size == 2) next.tokens(1)._2 else 0L
+    val after = kept + refunded
+    val divided = kept - terms(12) < (if (erg) 1000000L else 1L) &&
+        (!returning.isDefined || (kept >= terms(12) && refunded > 0L &&
+            blake2b256(refund.propositionBytes) == SELF.R7[Coll[Byte]].get.slice(32, 64) &&
+            refund.R4[Coll[Byte]].get == SELF.id))
+
+    val sold = if (holding) {
+        // Nothing to sell: an all-ERG lot in an ERG series only divides. Any other lot goes to auction first.
+        val asset = SELF.tokens(0)._1
+        val source = INPUTS.filter { (b: Box) => b.tokens.size > 0 && b.tokens(0) == (asset, 2L) }(0)
+        erg && source.tokens.size == 1 && after >= source.value
+    } else {
+        val held = if (erg) SELF.value - base else SELF.tokens.fold(0L, {
+            (a: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_REPAYMENT_TOKEN) a + t._2 else a
+        })
+        // An all-ERG lot left so long that it was pulled into an auction still only divides.
+        val cashOnly = erg && SELF.tokens.size == 1
+        val elapsed = HEIGHT.toLong - terms(9)
+        val face = terms(0).toBigInt
+        val opening = terms(4)
+        val target = terms(5)
+        val expiry = terms(7)
+        val fallback = terms(8)
+        val priced = if (elapsed <= expiry) {
+            val length = terms(6)
+            val since = if (elapsed < length) elapsed else length
+            val excess = held.toBigInt * 10000L.toBigInt >= face * target.toBigInt
+            val counted = if (excess) after - held else after
+            val end = if (excess) 0L else target
+            counted.toBigInt * 10000L.toBigInt * length.toBigInt >=
+                face * (opening.toBigInt * length.toBigInt - (opening - end).toBigInt * since.toBigInt)
+        } else {
+            val left = expiry + fallback - elapsed
+            left <= 0L || after.toBigInt * 10000L.toBigInt * fallback.toBigInt >=
+                face * target.toBigInt * left.toBigInt
+        }
+        elapsed >= 0L && after >= held &&
+            (cashOnly || (priced && (after > held || elapsed > expiry + fallback)))
+    }
+    sigmaProp(divided && sold)
+}

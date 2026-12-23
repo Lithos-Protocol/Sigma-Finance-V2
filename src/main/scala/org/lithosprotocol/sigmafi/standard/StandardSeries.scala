@@ -59,15 +59,33 @@ trait StandardSeries extends AppBase { self: StandardApp =>
    * in the pool. Anyone can put a box under the pool script; nobody can give it a genuine majority.
    */
   def seriesVerified(p: SeriesPool): Boolean = seriesOrigin(p.lpId).exists { r =>
-    r.market == p.market && r.slotToken.id == p.slotToken && r.terms == p.terms && r.policyHash.sameElements(p.policyHash)
+    r.market == p.market && r.slotToken.id == p.slotToken && r.terms == p.terms && r.rules.same(p.rules)
   }
   private val origins = scala.collection.mutable.Map.empty[ErgoId, Option[SeriesRequest]]
   private def seriesOrigin(id: ErgoId): Option[SeriesRequest] = origins.getOrElseUpdate(id,
     nodeApi.boxById(id.toString).filter(NodeJson.spentBy(_).isDefined)
       .flatMap(j => Try(NodeJson.box(j)).toOption).flatMap(series.asRequest))
 
-  /** Whether purchases run the collateral policy this client knows. */
-  def knownPolicy(p: SeriesPool): Boolean = p.policyHash.sameElements(protocol.market(p.market).policy.hashedValueBytes)
+  /** The rules this client builds a series with, and the only ones whose behaviour it can state. */
+  private def standardRules(m: Market): SeriesRules =
+    SeriesRules.of(protocol.market(m).policy, series.market(m).curvePricing, series.market(m).auctionSettlement)
+
+  /** Each expression a series chose, by role: its name, or None when this client does not know it. */
+  def ruleNames(m: Market, r: SeriesRules): Seq[(String, Option[String])] = {
+    val known = standardRules(m)
+    Seq(("collateral policy", "ERG/SigUSD oracle ratio", r.policy, known.policy),
+      ("pricing rule", "average of the rate curve", r.pricing, known.pricing),
+      ("settlement rule", "falling auction, surplus to the borrower", r.settlement, known.settlement))
+      .map { case (role, name, has, of) => role -> (if (has.sameElements(of)) Some(name) else None) }
+  }
+  /** The roles whose expression this client does not know. It lends, deposits and settles nothing by a rule it cannot read. */
+  def unknownRules(m: Market, r: SeriesRules): Seq[String] = ruleNames(m, r).collect { case (role, None) => role }
+  private def knownSettlement(s: SeriesSlot): Boolean = s.settlementHash.sameElements(standardRules(s.market).settlement)
+  /** What the slot and borrower must hold together to buy a lot now: by the rule, or by the contract's last resort if unknown here. */
+  def salePrice(s: SeriesSlot): Option[Long] =
+    if (knownSettlement(s)) Some(s.target(height.toLong)) else s.lastResort(height.toLong)
+  private def underRule(s: SeriesSlot): InputUTXO =
+    s.box.withCtxVar(0.toByte, intValue(0)).withCtxVar(8.toByte, bytesValue(series.market(s.market).auctionSettlement.valueBytes))
 
   /** The pool of a series by its unit token id, refused unless the series mint made it. */
   def seriesPool(id: String): SeriesPool = {
@@ -137,7 +155,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val value = addAmount(mintFee, if (m.token.isEmpty) addAmount(seed, 2L * MinBox) else addAmount(ergReserve, MinBox))
     val request = UTXO(series.market(m).mint, value,
       Token(wallet.id, Long.MaxValue) +: m.token.map(Token(_, seed)).toSeq,
-      Seq(bytesValue(hashOf(myTree)), longsValue(terms.values: _*), bytesValue(protocol.market(m).policy.hashedValueBytes),
+      Seq(bytesValue(hashOf(myTree)), longsValue(terms.values: _*), bytesValue(standardRules(m).bytes),
         longsValue(mintFee, if (m.token.isEmpty) 0L else ergReserve), textsValue(StandardMetadata.series(m, terms): _*)))
     prepare(s"Create $m series", plan(Seq(wallet), Seq(request), minted = Some(wallet.id)),
       Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet") ++
@@ -179,7 +197,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val pool = UTXO(series.market(m).guard, if (m.token.isEmpty) addAmount(r.seed, MinBox) else r.ergReserve,
       Seq(Token(id, Issued - r.units), r.slotToken) ++ r.box.tokens.drop(1),
       Seq(longsValue(0L, 0L, 0L, 0L, 0L), longsValue(r.terms.values: _*),
-        bytesValue(r.policyHash ++ series.market(m).slot.hashedPropBytes ++ series.market(m).intent.hashedPropBytes)))
+        bytesValue(series.market(m).pins(r.rules))))
     prepare(s"Mint series $requestId", plan(Seq(r.box), Seq(issue, pool), minted = Some(id)),
       Seq(s"mints series $id: ${formatUnits(r.units, m)} units to its creator for ${Units.amount(r.seed, m)}",
         s"you keep the ${Fmt.erg(r.mintFee)} mint fee, less the miner fee"))
@@ -196,6 +214,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
 
   private def poolInput(p: SeriesPool, operation: SeriesMarket => Contract): InputUTXO =
     p.box.withCtxVar(0.toByte, bytesValue(operation(series.market(p.market)).valueBytes))
+
+  /** A purchase also runs the series' collateral policy and pricing rule. */
+  private def purchaseInput(p: SeriesPool, operation: SeriesMarket => Contract): InputUTXO =
+    poolInput(p, operation).withCtxVar(1.toByte, bytesValue(protocol.market(p.market).policy.valueBytes))
+      .withCtxVar(8.toByte, bytesValue(series.market(p.market).curvePricing.valueBytes))
 
   /** The pool with new contents: `nano` ERG, `cash` of its currency, and what is left of its two token reserves. */
   private def nextPool(p: SeriesPool, nano: Long, cash: Long, units: Long, state: Seq[Long]): UTXO =
@@ -217,7 +240,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     lazy val least = p.minimumFace(price, now, primary, rate)
     lazy val debt = BigInt(p.owed(face, math.min(bond.feeReserve, t.reserve), rate))
     if (bond.market != m) Some(s"the series lends $m, the bond repays ${bond.market}")
-    else if (!knownPolicy(p)) Some("the series runs a collateral policy this client does not know")
+    else if (unknownRules(m, p.rules).nonEmpty) Some(s"the series runs a ${unknownRules(m, p.rules).mkString(" and a ")} this client does not know")
     else if (bond.maturity != t.maturity) Some(s"the bond matures at ${bond.maturity}, not the series' ${t.maturity}")
     else if (!p.erg && rate <= 0L) Some("the node's index has no single USD oracle pool box, which prices the series' ERG costs")
     else if (now < t.lendFrom) Some(s"the series lends from height ${t.lendFrom}")
@@ -257,8 +280,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val slope = (BigInt(face - price) * Scale / (t.maturity - height)).toLong
     val counted = math.min(bond.feeReserve, t.reserve)
     val slot = UTXO(series.market(p.market).slot, t.slotFunding, Seq(Token(bond.asset, 1L), Token(p.slotToken, 1L)),
-      metadata ++ Seq(bytesValue(p.lpId.getBytes ++ bond.borrowerHash),
-        longsValue((Seq(face, price) ++ t.values.slice(14, 21) ++ Seq(0L, slope, counted, p.owed(face, counted, rate))): _*),
+      metadata ++ Seq(bytesValue(p.lpId.getBytes ++ bond.borrowerHash ++ p.rules.settlement),
+        longsValue((Seq(face, price) ++ t.values.slice(14, 21) ++ Seq(0L, slope, counted, p.owed(face, counted, rate), p.fixedCharge(rate).toLong) ++
+          t.extra): _*),
         ErgoValue.of(Holding)), Some(height))
     val cost = p.purchaseErg(primary, seller) + (if (p.erg) price else 0L)
     (slot, nextPool(p, p.box.value - cost, p.cash - price, p.reserveUnits,
@@ -288,8 +312,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         tokensValue(order.principalTokens), bytesValue(order.liqHash), longsValue(p.terms.reserve, start, bond.maturity)), Some(height))
     val principal = UTXO(Contract(borrowerTree(order.borrowerHash, order.box)), addAmount(order.expiryFee, order.principalErg),
       order.principalTokens, Seq(bytesValue(asset.getBytes)))
-    val spend = poolInput(p, _.fillPrimary).withCtxVar(1.toByte, bytesValue(protocol.market(p.market).policy.valueBytes))
-      .withCtxVar(4.toByte, intValue(3))
+    val spend = purchaseInput(p, _.fillPrimary).withCtxVar(4.toByte, intValue(3))
     prepare(s"Lend from series $seriesId to order $orderId",
       plan(Seq(orderInput(order), spend), Seq(slot, bondOut, principal, next), minted = Some(asset), dataInputs = o.map(_.box).toSeq),
       lendNotes(p, order.principal, order.repayment, primary = true))
@@ -317,8 +340,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val origin = nodeApi.boxById(bond.asset.toString).filter(NodeJson.spentBy(_).isDefined)
       .flatMap(j => Try(NodeJson.box(j)).toOption).map(_.bytes).getOrElse(fail(s"the order that minted ${bond.asset} is not in the node's index"))
     val (slot, next) = bought(p, bond, price, MinBox, primary = false, o.fold(0L)(_.price), Seq.fill(3)(bytesValue(Array.emptyByteArray)))
-    val spend = Seq(2 -> 0, 3 -> 0, 5 -> 1, 6 -> 2, 7 -> 0).foldLeft(poolInput(p, _.buySecondary)
-      .withCtxVar(1.toByte, bytesValue(protocol.market(p.market).policy.valueBytes))
+    val spend = Seq(2 -> 0, 3 -> 0, 5 -> 1, 6 -> 2, 7 -> 0).foldLeft(purchaseInput(p, _.buySecondary)
       .withCtxVar(4.toByte, bytesValue(origin))) { case (b, (id, i)) => b.withCtxVar(id.toByte, intValue(i)) }
     prepare(s"Buy bond ${bond.asset} for series $seriesId", plan(Seq(askInput(ask, 0, None), spend),
       Seq(askPayout(ask, 1L, price), slot, next), dataInputs = bond.box +: o.map(_.box).toSeq),
@@ -362,7 +384,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   private def checkDeposit(p: SeriesPool, amount: Long): Unit = {
     if (height.toLong + 1L >= p.terms.cutoff) fail(s"the series stopped taking deposits at height ${p.terms.cutoff}")
     if (amount < p.terms.minDeposit) fail(s"the series takes deposits of at least ${Units.amount(p.terms.minDeposit, p.market)}")
-    if (!knownPolicy(p)) fail("the series lends under a collateral policy this client does not know, so it cannot say what backs its loans")
+    val unknown = unknownRules(p.market, p.rules)
+    if (unknown.nonEmpty) fail(s"the series runs a ${unknown.mkString(" and a ")} this client does not know, so it cannot say what backs its loans or what they earn")
   }
 
   private def depositWarnings(p: SeriesPool, allowUnswept: Boolean): Seq[String] = {
@@ -619,13 +642,19 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val vault = settlementsOf(asset).find(_.box.tokens.head.amount == 2L).getOrElse(fail(s"bond $asset has not settled"))
     slotBorrowerTree(s)
     val proceeds = vault.proceeds
-    val auction = vault.liquidated && (!s.erg || proceeds.nonEmpty)
+    val sold = vault.liquidated && s.erg && proceeds.isEmpty
+    // An all-ERG lot is divided by the settlement rule. If this client cannot run it, the lot may wait in the auction instead.
+    val old = height.toLong - vault.box.input.getCreationHeight > LastResortBlocks
+    if (sold && !knownSettlement(s) && !old)
+      fail("the series settles by a rule this client does not know, and the lot has not waited long enough to go without it")
+    val auction = vault.liquidated && (!sold || !knownSettlement(s))
     val (kept, surplus) = if (vault.liquidated && !auction) s.split(vault.box.value) else (vault.box.value, 0L)
     val next = movedSlot(s, addAmount(s.box.value - s.pullFee, kept), s.marker +: proceeds,
       if (auction) Auctioning else Ready, if (auction) height.toLong else 0L)
     if (boxSize(next) > MaxBoxSize) fail(s"the position would be ${boxSize(next)} bytes with its collateral, above Ergo's $MaxBoxSize")
     val refund = if (surplus > 0L) Seq(surplusOutput(s, surplus)) else Nil
-    val spend = refund.foldLeft(s.box.withCtxVar(0.toByte, intValue(0)))((b, _) => b.withCtxVar(2.toByte, intValue(1)))
+    val base = if (vault.liquidated && !auction) underRule(s) else s.box.withCtxVar(0.toByte, intValue(0))
+    val spend = refund.foldLeft(base)((b, _) => b.withCtxVar(2.toByte, intValue(1)))
     prepare(s"Pull position $slotId", plan(Seq(spend, vault.box), next +: refund, burn = Seq(Token(asset, 3L))),
       Seq(if (!vault.liquidated) s"the loan was repaid: ${Units.amount(s.face, s.market)} is ready to sweep (`sweep-series` does both at once)"
         else if (auction) s"the loan was liquidated: its collateral is now for sale from ${Units.percent(s.terms(4))} of the repayment (`buy-slot`)"
@@ -634,17 +663,22 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         s"you keep the ${Fmt.erg(s.pullFee)} pull fee, less the miner fee"))
   }
 
-  /** Buy the collateral a position is auctioning, at its price now. The price only falls, so a later block still accepts it. */
+  /**
+   * Buy the collateral a position is auctioning, at its price now. The price only falls, so a later block still accepts it.
+   * Under a settlement rule this client does not know, only the contract's own last resort is open to it.
+   */
   def buySlot(slotId: String): Prepared = {
     val s = slotOf(slotId)
     if (!s.auctioning) fail("the position has no open auction")
     slotBorrowerTree(s)
-    val total = s.target(height.toLong)
-    val (kept, surplus) = s.split(total)
+    val known = knownSettlement(s)
+    val total = salePrice(s).getOrElse(fail(
+      s"the series settles by a rule this client does not know; anyone may buy the lot without it after height ${s.auctionEnd}"))
+    val (kept, surplus) = if (known) s.split(total) else (total, 0L)
     val base = soldSlot(s, kept)
     val next = base.setValue(math.max(base.value, minBoxValue(base)))
     val refund = if (surplus > 0L) Seq(surplusOutput(s, surplus)) else Nil
-    val spend = refund.foldLeft(s.box.withCtxVar(0.toByte, intValue(0)))((b, _) => b.withCtxVar(2.toByte, intValue(1)))
+    val spend = refund.foldLeft(if (known) underRule(s) else s.box.withCtxVar(0.toByte, intValue(0)))((b, _) => b.withCtxVar(2.toByte, intValue(1)))
     val ergLot = if (s.erg) 0L else math.max(0L, s.box.value - next.value - refund.map(_.value).sum)
     prepare(s"Buy the collateral of position $slotId", plan(Seq(spend), next +: refund),
       Seq(s"pay ${Units.amount(math.max(0L, total - s.held), s.market)} for ${Fmt.contents(ergLot, s.lot)}",
@@ -741,7 +775,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       Seq(s"re-creates the pool, made at height $created, for a ${Fmt.erg(p.box.value - value)} bounty"))
   }
 
-  /** An old position, re-created unchanged. An ERG auction pays no bounty that would change how it is priced. */
+  /** An old position, re-created unchanged. An ERG auction pays no bounty: its ERG is what the lot is priced by. */
   private[standard] def slotRefresh(s: SeriesSlot): Piece = {
     val created = s.box.input.getCreationHeight.toLong
     if (!StandardProtocol.refreshable(created, height.toLong))
@@ -750,8 +784,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val same = UTXO(Contract(s.box.input.getErgoTree), s.box.value, s.box.tokens, s.box.registers, Some(height))
     val floor = math.max(MinBox + s.sweepFee + (if (s.holding) s.pullFee else 0L), minBoxValue(same))
     val value = StandardProtocol.refreshedValue(s.box.value, floor)
-    def excess(v: Long): Boolean = BigInt(v - s.base) * 10000 >= BigInt(s.face) * s.terms(5)
-    val kept = if (s.erg && s.auctioning && excess(value) != excess(s.box.value)) s.box.value else value
+    val kept = if (s.erg && s.auctioning) s.box.value else value
     Piece(s.box.id.toString, i => s.box.withCtxVar(9.toByte, intValue(i)), Seq(same.setValue(kept)), s.box.value - kept,
       s"refreshes position ${s.box.id}, made at height $created, for a ${Fmt.erg(s.box.value - kept)} bounty")
   }
@@ -780,7 +813,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val pools = seriesPools().filter(p => seriesVerified(p)).sortBy(_.lpId.toString).flatMap { p =>
       val pool = p.box.id.toString
       val held = positions(p)
-      val pulls = held.collect { case SeriesPosition(s, SettledPosition(v)) if v.liquidated && alone(s.pullFee) =>
+      val pulls = held.collect { case SeriesPosition(s, SettledPosition(v)) if v.liquidated && alone(s.pullFee) &&
+        (knownSettlement(s) || Try(pullSlot(s.box.id.toString)).isSuccess) =>
         Work(s"pull the liquidated bond ${v.asset} into series ${p.lpId}", s"pull-slot ${s.box.id}", s.pullFee, Set(s.box.id.toString, v.box.id.toString))
       }
       val refreshes = held.filter(h => old(h.slot.box)).flatMap(h => Try(slotRefresh(h.slot)).toOption.map(h.slot -> _)).filter(_._2.reward > 0L)

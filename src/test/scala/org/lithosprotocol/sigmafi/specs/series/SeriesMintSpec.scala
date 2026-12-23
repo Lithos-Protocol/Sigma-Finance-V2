@@ -78,7 +78,8 @@ class SeriesMintSpec extends SeriesSuite {
         rejectsAtSigning(w.runner, g.tx(out = g.issue.withRegNum(6, emptyBytes)))
         Seq(g.initial.subValue(1L), g.initial.withRegNum(4, longsValue(0, 0, 0)),
           g.initial.withRegNum(4, longsValue(0, 0, 0, 0, 1)), g.initial.withRegNum(5, longsValue(w.terms.updated(3, 6000000L): _*)),
-          g.initial.withRegNum(6, bytesValue(w.zc.policy.hashedValueBytes)), g.initial.withRegNum(7, emptyBytes),
+          g.initial.withRegNum(6, bytesValue(w.zc.policy.hashedValueBytes)), g.initial.withRegNum(6, bytesValue(w.c.pins(
+            org.lithosprotocol.sigmafi.standard.SeriesRules.of(w.zc.policy, w.settlement, w.pricing)))), g.initial.withRegNum(7, emptyBytes),
           g.initial.setContract(otherTree(ctx))).foreach(bad => rejectsAtSigning(w.runner, g.tx(pool = bad)))
         val minimum = if (w.erg) 100000000L else 1000L
         accepts(w.runner, genesis(w, seed = minimum).tx())
@@ -114,7 +115,9 @@ class SeriesMintSpec extends SeriesSuite {
         no(17, 12001); no(17, -1); no(16, 1000001); no(18, 0); no(18, 201)
         ok(19, 21600); no(19, 21601); ok(20, 21600); no(20, 21601); no(20, 0)
         val (w, short) = mints(_.dropRight(1)); rejectsAtSigning(w.runner, short)
-        val (v, long) = mints(_ :+ 0L); rejectsAtSigning(v.runner, long)
+        // Up to eight parameters may follow for the series' own rules, and nothing is assumed about them.
+        for (extra <- Seq(Seq(0L), Seq(Long.MinValue), Seq.fill(8)(Long.MaxValue))) { val (v, tx) = mints(_ ++ extra); accepts(v.runner, tx) }
+        val (v, long) = mints(_ ++ Seq.fill(9)(0L)); rejectsAtSigning(v.runner, long)
       }
     }
 

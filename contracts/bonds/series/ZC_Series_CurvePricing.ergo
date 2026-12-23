@@ -1,0 +1,52 @@
+{
+    // The default PRICING rule of a series: the average rate over the utilization a loan uses.
+    // The pool guard runs it with the pool as SELF, from var 8, beside operation 0 (primary) or 1
+    // (secondary) and the collateral policy. Pool R6 names its hash, fixed at mint.
+    // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
+    //
+    // WHAT A PRICING RULE DECIDES
+    // Only whether this repayment is enough. It is one more condition on a purchase, so no rule can loosen
+    // the lending cap, the cost floor, the accounting or the slot. The weakest rule lends at cost.
+    //
+    // WHAT IT MAY RELY ON
+    // The operation, run on the same transaction, has fixed the slot's R8 and the successor's R4. A rule
+    // reads the purchase there instead of authenticating it again: slot R8(0) face, R8(1) price, R8(13)
+    // the loan's costs in the lending currency, and the slot's stamp, where its claim starts to accrue.
+    // Var 2 (the ask) is present on a secondary purchase and refused on a primary one, as the policy uses it.
+    // A rule with parameters of its own reads them from pool R5(27) on.
+    //
+    // R5 terms read: 0 base bps, 2 maturity, 9 kink bps, 10 kink rate, 11 full rate. PoolMint bounds them.
+    val terms = SELF.R5[Coll[Long]].get
+    val secondary = getVar[Int](2).isDefined
+    val slot = OUTPUTS(if (secondary) getVar[Int](5).get else 0)
+    val next = OUTPUTS(if (secondary) getVar[Int](6).get else getVar[Int](4).get)
+    val loan = slot.R8[Coll[Long]].get
+    val blocks = terms(2) - slot.creationInfo._1.toLong
+    val before = SELF.R4[Coll[Long]].get(2)
+    val principal = next.R4[Coll[Long]].get(2)
+    val cash = if (CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)) next.value - 1000000L
+        else if (next.tokens.size == 3) next.tokens(2)._2 else 0L
+
+    // The area is the integral of the kinked curve scaled by 2 * T * K * (10000 - K) * 10^4 with
+    // T = cash + principal after the trade and K the kink. Loans that split a range at one height pay
+    // the same interest or more. With T below 2^64, rates at most 10^6 bps and under 2^31 blocks both
+    // sides stay below 2^226.
+    val total = cash.toBigInt + principal.toBigInt
+    val k = terms(9).toBigInt
+    val rest = (10000L - terms(9)).toBigInt
+    val kink = total * k
+    val rBase = terms(0).toBigInt
+    val rOpt = terms(10).toBigInt
+    val rMax = terms(11).toBigInt
+    val two = 2L.toBigInt
+    val area = { (x: BigInt) =>
+        if (x <= kink) rest * (two * rBase * kink * x + (rOpt - rBase) * x * x)
+        else {
+            val z = x - kink
+            rest * (rBase + rOpt) * kink * kink + two * rOpt * z * kink * rest + (rMax - rOpt) * z * z * k
+        }
+    }
+    val yielded = area(principal.toBigInt * 10000L.toBigInt) - area(before.toBigInt * 10000L.toBigInt)
+    val unit = two * kink * rest * 10000L.toBigInt * 2628000000L.toBigInt
+    sigmaProp((loan(0).toBigInt - loan(1).toBigInt - loan(13).toBigInt) * unit >= yielded * blocks.toBigInt)
+}

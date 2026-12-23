@@ -24,7 +24,9 @@ class SeriesPurchaseSpec extends SeriesSuite {
             rejectsAtSigning(w.runner, w.fill(w.order(price, face - 1L), pool))
           }
         }
-        rejectsAtSigning(w.runner, w.fill(w.order(base * 98 / 100 + 1, 2 * base), pool))
+        // A repayment the collateral covers, so only the lending cap separates these two.
+        accepts(w.runner, w.fill(w.order(base * 98 / 100, base * 98 / 100 * 6 / 5), pool))
+        rejectsAtSigning(w.runner, w.fill(w.order(base * 98 / 100 + 1, base * 98 / 100 * 6 / 5), pool))
         // Hand-worked: 80% at the kink averages (4% + 10%) / 2 = 7% a year.
         val price = base * 8 / 10
         val interest = BigInt(price) * 700 * (maturity - w.h) / yearBps
@@ -120,7 +122,7 @@ class SeriesPurchaseSpec extends SeriesSuite {
         rejectsAtSigning(w.runner, w.fill(f, pool, data = Nil))
         rejectsAtSigning(w.runner, w.fill(f, pool, policy = alwaysTrue(ctx)))
         rejectsAtSigning(w.runner, w.fill(f, w.poolIn(w.pool(policy = neverTrue(ctx))), policy = neverTrue(ctx)))
-        def running(s: org.lithosprotocol.sigmafi.mutations.Contract)(b: InputUTXO) = at(op(pool, s).withCtxVar(1, liqVar(w.zc.policy)), 4, 3)
+        def running(s: org.lithosprotocol.sigmafi.mutations.Contract)(b: InputUTXO) = at(w.purchase(pool, s), 4, 3)
         accepts(w.runner, w.fill(f, pool, witness = running(w.c.fillPrimary)))
         rejectsAtSigning(w.runner, w.fill(f, pool, witness = running(w.c.sweepSlots)))
         rejectsAtSigning(w.runner, w.fill(f, pool, witness = running(alwaysTrue(ctx))))
@@ -138,29 +140,7 @@ class SeriesPurchaseSpec extends SeriesSuite {
     property(s"$kind secondary: any genuine unit at the price paid, counting at most the pool's own reserve") {
       withCtx { ctx =>
         val w = World(ctx, kind)
-        val price = w.basicPrice
-        case class Listing(fee: Long) {
-          val f: Flow = flow(ctx, kind, collateralValue = 14L * Parameters.OneErg, principalValue = if (w.erg) price else minBox,
-            principalAssets = w.currency(price), fixedMaturity = maturity, repayment = if (w.erg) repaymentErg else 700L,
-            liq = w.zc.oracleRule, extra = Seq(15000L, 60L, 16000L), fee = fee)
-          val bond: InputUTXO = output(filled(f), 1)
-          val raw: InputUTXO = at(inputAt(UTXO(w.zc.saleOrder, 3 * minBox, f.unit.tokens,
-            Seq(bytesValue(hashOf(otherTree(ctx))), longsValue(1L, 1L, 1L, f.expiry))), ctx, 2), 0, 0)
-          val payout = UTXO(otherTree(ctx), if (w.erg) price else minBox, w.currency(price),
-            Seq(bytesValue(raw.id.getBytes), ErgoValue.of(1L)))
-          def buy(reserve: Long = math.min(fee, w.terms(4)), in: InputUTXO = w.poolIn(), origin: Array[Byte] = f.orderIn.bytes,
-                  state: InputUTXO = bond, paid: UTXO = payout, start: Int = w.h, height: Int = w.h,
-                  editSlot: UTXO => UTXO = identity, editPool: UTXO => UTXO = identity,
-                  oracle: InputUTXO = oracleBox(f)): UnsignedTransaction = {
-            val base = op(in, w.c.buySecondary).withCtxVar(1, liqVar(w.zc.policy)).withCtxVar(4, bytesValue(origin))
-            val spend = Seq(2 -> 1, 3 -> 0, 5 -> 1, 6 -> 2, 7 -> 0).foldLeft(base) { case (b, (k, v)) => at(b, k, v) }
-            buildAt(ctx, height, Seq(spend, raw), Seq(paid,
-              editSlot(w.slotFor(f, in, price, start, primary = false, reserve = reserve)),
-              editPool(w.bought(in, f.data.head, price, start, w.costOf(price, primary = false), reserve))),
-              w.runner.getAddress, Seq(state, oracle))
-          }
-        }
-        val same = Listing(w.terms(4))
+        val same = Listing(w, w.terms(4))
         import same.{buy, f, payout}
         accepts(w.runner, buy())
         (1 to 8).foreach(d => accepts(w.runner, buy(height = w.h + d)))
@@ -177,11 +157,11 @@ class SeriesPurchaseSpec extends SeriesSuite {
         rejectsAtSigning(w.runner, buy(in = waiting.poolIn()))
 
         // A bond its seller made with a 1 ERG reserve must not raise the price later entrants pay.
-        val padded = Listing(Parameters.OneErg)
+        val padded = Listing(w, Parameters.OneErg)
         accepts(w.runner, padded.buy())
         rejectsAtSigning(w.runner, padded.buy(reserve = Parameters.OneErg))
         rejectsAtSigning(w.runner, padded.buy(reserve = w.terms(4) + 1))
-        val thin = Listing(minFee)
+        val thin = Listing(w, minFee)
         accepts(w.runner, thin.buy())
         rejectsAtSigning(w.runner, thin.buy(reserve = w.terms(4)))
       }

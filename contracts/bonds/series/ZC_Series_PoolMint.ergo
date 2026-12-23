@@ -2,7 +2,8 @@
     // Accrual series genesis. Spend at input 0 to mint, no context required.
     // CONST_POOL_GUARD_HASH, CONST_SLOT_HASH, CONST_INTENT_HASH pin the three trees.
     // CONST_REPAYMENT_TOKEN empty for ERG. Otherwise tokens(1) holds all seed capital.
-    // R4 Coll[Byte] creator script hash. R6 Coll[Byte] collateral policy expression hash.
+    // R4 Coll[Byte] creator script hash. R6 Coll[Byte] = expression hashes: collateral policy ++
+    //   pricing rule ++ settlement rule.
     // R7 Coll[Long] = mint fee, token-market ERG reserve (zero for ERG).
     // R8 Coll[Coll[Byte]] = EIP-4 name, description, decimals.
     // R5 Coll[Long] immutable pool terms:
@@ -15,10 +16,14 @@
     //  currency, 24 liquidation charge in bps of face, kept before a borrower's refund,
     //  25 ERG up to which a token pool buys ERG with its currency, 26 the premium it pays in bps.
     //  25 and 26 are zero in an ERG pool, which has nothing to refill.
-    //  Rates are bps per 262800 blocks. 5 and 8 are where the collateral policy reads them.
+    //  27 on: up to 8 parameters for rules that need more than the terms above. A pricing rule counts from
+    //  27 up and a settlement rule from the end down, so two rules need not claim the same one.
+    //  Rates are bps per 262800 blocks. 5 and 8 are where the collateral policy reads them. 0, 9, 10 and 11
+    //  belong to the default pricing rule and 16 to 20 to the default settlement rule. 16, 19 and 20 also
+    //  set the slot's last resort. All keep their bounds under any rule.
     //
     // ASSUMPTIONS
-    // Creator verifies the policy and fees, chooses metadata and discloses its script.
+    // Creator verifies the three expressions and fees, chooses metadata and discloses its script.
     // Only an owner co-spend may cancel, and only when no LP units are minted. A request whose
     // schedule has passed can no longer mint, so cancelling is then its only exit.
     // tokens(0) holds Long.MaxValue of a separate slot token issued when posting.
@@ -41,7 +46,7 @@
         sigmaProp(owner)
     } else {
         val terms = SELF.R5[Coll[Long]].get
-        val policy = SELF.R6[Coll[Byte]].get
+        val rules = SELF.R6[Coll[Byte]].get
         val funding = SELF.R7[Coll[Long]].get
         val metadata = SELF.R8[Coll[Coll[Byte]]].get
         val fee = funding(0)
@@ -53,7 +58,7 @@
         val reserve = 2000000000000001L - shares
 
         val now = HEIGHT.toLong
-        val schedule = terms.size == 27 && terms(1) >= 30L && terms(2) <= 2147483647L &&
+        val schedule = terms.size >= 27 && terms.size <= 35 && terms(1) >= 30L && terms(2) <= 2147483647L &&
             now < terms(6) && terms(2) - terms(6) >= terms(1) &&
             (terms(2) - terms(6)) * 4L >= terms(2) - now &&
             (terms(22) == 0L || (now < terms(22) && terms(22) < terms(6)))
@@ -90,8 +95,9 @@
             SELF.tokens(0)._1 != CONST_REPAYMENT_TOKEN && pool.tokens(1) == SELF.tokens(0) &&
             blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
             pool.tokens(0) == (SELF.id, reserve) && pool.R4[Coll[Long]].get == Coll(0L, 0L, 0L, 0L, 0L) &&
-            pool.R5[Coll[Long]].get == terms && policy.size == 32 &&
-            pool.R6[Coll[Byte]].get == policy.append(CONST_SLOT_HASH).append(CONST_INTENT_HASH) &&
+            pool.R5[Coll[Long]].get == terms && rules.size == 96 &&
+            pool.R6[Coll[Byte]].get == rules.slice(0, 32).append(CONST_SLOT_HASH).append(CONST_INTENT_HASH)
+                .append(rules.slice(32, 96)) &&
             pool.R7[Coll[Byte]].isDefined == false
         sigmaProp(schedule && rates && limits && auction && capital && issuance && initialized)
     }

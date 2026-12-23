@@ -6,7 +6,7 @@ import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 import org.lithosprotocol.sigmafi.specs.bonds.{BondSpecBase, ZcStandardSpecBase}
 import org.lithosprotocol.sigmafi.specs.harness.ContractSpecBase
-import org.lithosprotocol.sigmafi.standard.{Market, SeriesContracts}
+import org.lithosprotocol.sigmafi.standard.{Market, SeriesContracts, SeriesRules}
 import org.scalatest.propspec.AnyPropSpec
 
 /**
@@ -45,12 +45,16 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     def face: Long = f.data.head
   }
 
-  protected case class World(ctx: BlockchainContext, kind: Kind, edit: Vector[Long] => Vector[Long] = identity) {
+  /** A series on the default pricing and settlement rules, or on others. */
+  protected case class World(ctx: BlockchainContext, kind: Kind, edit: Vector[Long] => Vector[Long] = identity,
+                             otherPricing: Option[Contract] = None, otherSettlement: Option[Contract] = None) {
     val erg: Boolean = kind == ErgBond
     val market: Market = if (erg) Market.Erg else Market.SigUsd
     val zc = ZcStandardSpecBase.compiled(ctx).market(market)
     val c = SeriesContracts.compile(ctx).market(market)
     c.entries.foreach { case (n, s) => ContractSpecBase.nameScript(s, s"Series $n $market") }
+    val pricing: Contract = otherPricing.getOrElse(c.curvePricing)
+    val settlement: Contract = otherSettlement.getOrElse(c.auctionSettlement)
     val runner: ErgoProver = executor(ctx)
     val h: Int = ctx.getHeight + 10
     val cutoff: Int = h + (maturity - h) / 2
@@ -70,7 +74,8 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val basicPrice: Long = if (erg) principalErg else 600L
 
     def currency(n: Long): Seq[Token] = if (erg || n == 0) Nil else Seq(Token(SigUSD, n))
-    def pins(policy: Contract = zc.policy): ErgoValue[_] = bytesValue(c.pins(policy))
+    def rules(policy: Contract = zc.policy): SeriesRules = SeriesRules.of(policy, pricing, settlement)
+    def pins(policy: Contract = zc.policy): ErgoValue[_] = bytesValue(c.pins(rules(policy)))
 
     def pool(cash: Long = seed, shares: Long = seed * units, state: Seq[Long] = Seq(0, 0, 0, 0, 0),
              nano: Long = buffer, policy: Contract = zc.policy, id: ErgoId = lpId, marker: ErgoId = markerId): UTXO =
@@ -125,9 +130,9 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
 
     def slotTerms(face: Long, price: Long, start: Int, clock: Long = 0L, reserve: Long = terms(4)): ErgoValue[_] =
       longsValue((Seq(face, price) ++ terms.slice(14, 21) ++
-        Seq(clock, slope(face, price, start), reserve, owed(face, reserve))): _*)
+        Seq(clock, slope(face, price, start), reserve, owed(face, reserve), fixed) ++ terms.drop(27)): _*)
     def slotIds(id: ErgoId = lpId, borrower: Contract = borrowerTree(ctx)): ErgoValue[_] =
-      bytesValue(id.getBytes ++ hashOf(borrower))
+      bytesValue(id.getBytes ++ hashOf(borrower) ++ settlement.hashedValueBytes)
 
     def slotFor(f: Flow, in: InputUTXO, price: Long, start: Int, primary: Boolean, reserve: Long = terms(4)): UTXO =
       UTXO(c.slot, fundingSlot, Seq(Token(f.asset, 1L), Token(in.tokens(1).id, 1L)),
@@ -143,14 +148,18 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     def costOf(price: Long, primary: Boolean): Long =
       (if (erg) price else minBox) + fundingSlot + terms(3) + (if (primary) terms(4) else 0L)
 
+    /** The pool running `operation` with its collateral policy and pricing rule. */
+    def purchase(in: InputUTXO, operation: Contract, policy: Contract = zc.policy, rule: Contract = pricing): InputUTXO =
+      op(in, operation).withCtxVar(1, liqVar(policy)).withCtxVar(8, liqVar(rule))
+
     /** A fill at `height`, with the slot stamped `start`. The bond and order keep the flow's own start. */
     def fill(f: Flow, in: InputUTXO, start: Int = -1, height: Int = -1, editSlot: UTXO => UTXO = identity,
              editPool: UTXO => UTXO = identity, witness: InputUTXO => InputUTXO = identity,
-             data: Seq[InputUTXO] = null, policy: Contract = zc.policy): UnsignedTransaction = {
+             data: Seq[InputUTXO] = null, policy: Contract = zc.policy, rule: Contract = pricing): UnsignedTransaction = {
       val now = if (height < 0) f.height else height
       val from = if (start < 0) f.height else start
       val price = if (erg) f.data(1) else f.principal.tokens.head.amount
-      val spend = witness(at(op(in, c.fillPrimary).withCtxVar(1, liqVar(policy)), 4, 3))
+      val spend = witness(at(purchase(in, c.fillPrimary, policy, rule), 4, 3))
       buildAt(ctx, now, Seq(f.orderIn, spend),
         Seq(editSlot(slotFor(f, in, price, from, primary = true)), f.bond, f.principal,
           editPool(bought(in, f.data.head, price, from, costOf(price, primary = true)))),
@@ -192,8 +201,9 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
         Some(height))
     }
     def pull(slot: InputUTXO, vault: InputUTXO, next: UTXO, height: Int, others: Seq[UTXO] = Nil,
-             refund: Option[Int] = None, burn: Long = 3L): UnsignedTransaction = {
-      val spend = refund.foldLeft(at(slot, 0, 0))((b, i) => at(b, 2, i))
+             refund: Option[Int] = None, burn: Long = 3L, rule: Option[Contract] = None): UnsignedTransaction = {
+      val base = rule.foldLeft(at(slot, 0, 0))((b, r) => b.withCtxVar(8, liqVar(r)))
+      val spend = refund.foldLeft(base)((b, i) => at(b, 2, i))
       buildAt(ctx, height, Seq(spend, vault, funding(ctx, runner, 12)), next +: others, runner.getAddress,
         burn = Seq(Token(slot.tokens.head.id, burn)))
     }
@@ -204,6 +214,18 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
       UTXO(c.slot, terms(15) + (if (erg) 2 * minBox + held else nano), Seq(Token(marker, 1L)) ++ currency(held) ++ tail,
         Seq(emptyBytes, emptyBytes, emptyBytes, slotIds(),
           slotTerms(face, if (price < 0) face / 2 else price, h, clock), byteValue(state)))
+    }
+
+    /** A sale of `lot` at `height`: `kept` for the series, `refund` for the borrower. No `rule` is the slot's last resort. */
+    def sale(lot: InputUTXO, height: Int, kept: Long, refund: Option[Long] = None, editNext: UTXO => UTXO = identity,
+             editRefund: UTXO => UTXO = identity, point: Boolean = true, rule: Option[Contract] = Some(settlement),
+             data: Seq[InputUTXO] = Nil): UnsignedTransaction = {
+      val next = editNext(UTXO(c.slot, terms(15) + (if (erg) 2 * minBox + kept else minBox),
+        lot.tokens.head +: currency(kept), lot.registers.take(5) :+ byteValue(Cash)))
+      val returned = refund.map(v => editRefund(tagged(borrowerTree(ctx), if (erg) v else minBox, lot.id, currency(v))))
+      val base = rule.foldLeft(at(lot, 0, 0))((b, r) => b.withCtxVar(8, liqVar(r)))
+      buildAt(ctx, height, Seq(if (refund.isDefined && point) at(base, 2, 1) else base,
+        funding(ctx, runner, 6, 3 * slack, currency(20 * seed))), next +: returned.toSeq, runner.getAddress, dataInputs = data)
     }
 
     /** A sweep of `slots`, crediting `nano` and `tokens` in all. */
@@ -240,6 +262,32 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     }
   }
 
+  /** One whole unit of a live bond at an ordinary ask. The seller put `fee` into the bond as its liquidation reserve. */
+  protected case class Listing(w: World, fee: Long, face: Long = -1L) {
+    import w.{ctx, erg, kind}
+    val price: Long = w.basicPrice
+    val f: Flow = flow(ctx, kind, collateralValue = 14L * Parameters.OneErg, principalValue = if (erg) price else minBox,
+      principalAssets = w.currency(price), fixedMaturity = maturity,
+      repayment = if (face >= 0) face else if (erg) repaymentErg else 700L,
+      liq = w.zc.oracleRule, extra = Seq(15000L, 60L, 16000L), fee = fee)
+    val bond: InputUTXO = output(filled(f), 1)
+    val raw: InputUTXO = at(inputAt(UTXO(w.zc.saleOrder, 3 * minBox, f.unit.tokens,
+      Seq(bytesValue(hashOf(otherTree(ctx))), longsValue(1L, 1L, 1L, f.expiry))), ctx, 2), 0, 0)
+    val payout: UTXO = UTXO(otherTree(ctx), if (erg) price else minBox, w.currency(price),
+      Seq(bytesValue(raw.id.getBytes), ErgoValue.of(1L)))
+    def buy(reserve: Long = math.min(fee, w.terms(4)), in: InputUTXO = w.poolIn(), origin: Array[Byte] = f.orderIn.bytes,
+            state: InputUTXO = bond, paid: UTXO = payout, start: Int = w.h, height: Int = w.h,
+            editSlot: UTXO => UTXO = identity, editPool: UTXO => UTXO = identity,
+            oracle: InputUTXO = oracleBox(f), rule: Contract = w.pricing): UnsignedTransaction = {
+      val base = w.purchase(in, w.c.buySecondary, rule = rule).withCtxVar(4, bytesValue(origin))
+      val spend = Seq(2 -> 1, 3 -> 0, 5 -> 1, 6 -> 2, 7 -> 0).foldLeft(base) { case (b, (k, v)) => at(b, k, v) }
+      buildAt(ctx, height, Seq(spend, raw), Seq(paid,
+        editSlot(w.slotFor(f, in, price, start, primary = false, reserve = reserve)),
+        editPool(w.bought(in, f.data.head, price, start, w.costOf(price, primary = false), reserve))),
+        w.runner.getAddress, Seq(state, oracle))
+    }
+  }
+
   protected case class Genesis(w: World, input: InputUTXO, issue: UTXO, initial: UTXO) {
     def tx(out: UTXO = issue, pool: UTXO = initial, height: Int = w.ctx.getHeight + 1,
            extra: Seq[UTXO] = Nil): UnsignedTransaction =
@@ -255,7 +303,7 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val wallet = funding(ctx, creator, 3, value + 10000000L, w.currency(amount))
     val text = Seq("ZCS-Series", "Series LP", if (w.erg) "9" else "8")
     val request = UTXO(w.c.mint, value + minBox + batchingFee, Token(wallet.id, markers) +: w.currency(amount),
-      Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(w.terms: _*), bytesValue(w.zc.policy.hashedValueBytes),
+      Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(w.terms: _*), bytesValue(w.rules().bytes),
         longsValue(batchingFee, if (w.erg) 0L else w.buffer), textsValue(text: _*)))
     val in = output(accepts(creator, build(ctx, Seq(wallet), Seq(request), creator.getAddress)), 0)
     val initial = w.pool(amount, amount * w.units, id = in.id, marker = wallet.id)

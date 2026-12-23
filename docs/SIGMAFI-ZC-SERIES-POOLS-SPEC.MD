@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 8 · 23 December 2026 · Accrual Series contracts**
+**Revision 9 · 23 December 2026 · Pricing and settlement chosen per series**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -14,7 +14,8 @@ the discounted model.
 
 **Product 1 now has full contracts**, the `ZC_Series_*` family, with client
 support and a live test plan. §8.7 describes them and records where they
-differ from the design in §4 and §6. They are signed offline in both markets.
+differ from the design in §4 and §6. Each series also chooses its pricing and
+settlement rules at the mint (§8.8). All are signed offline in both markets.
 No node has validated them, and no deployment or audit is claimed.
 
 The `series-pools` branch of `Sigma-Finance-V2` starts at `master` `17b7079`.
@@ -44,7 +45,8 @@ Repository links resolve from the `docs` directory of that branch.
 [Recovery ceiling](#45-an-enforceable-recovery-ceiling) · [Limits](#5-guarantees-and-limits) ·
 [Integrated market](#7-series-with-integrated-liquidity) · [Interactive worksheet](SERIES_POOL_ECONOMICS.html) ·
 [Evidence](#8-implementation-and-verification) · [Prototypes](#86-accrual-and-order-prototypes) ·
-[Product 1 contracts](#87-product-1-contracts)
+[Product 1 contracts](#87-product-1-contracts) ·
+[Chosen rules](#88-pricing-and-settlement-rules)
 
 ---
 
@@ -2305,7 +2307,7 @@ asset lists, metadata, scripts and transaction combinations.
 
 ### 8.3 Remaining work and acceptance criteria
 
-**Product 1.** Items 1 and 2 are done offline in §8.7. In item 3 the bounds
+**Product 1.** Items 1, 2 and 5 are done offline in §8.7 and §8.8. In item 3 the bounds
 and early redemption are done. §8.7 shows how to choose a curve for average
 pricing, and each creator picks their own. Item 4 and
 everything on a node are open. No integrated market, hard recovery cap or
@@ -2328,6 +2330,8 @@ periodic cycle is needed for this release.
    broadcast, an omitted ancestor, refusal, dropped candidate, timeout and
    reorg. Confirm that borrower settlements, maturity redemptions and refunds
    still progress. Record §7.7 evidence before selecting Product 2 terms.
+5. **Pricing and settlement expressions.** Done offline in §8.8, ahead of the
+   live test because it changed the contract hashes.
 
 **Protected order.** This can follow the pool, since it needs no pool change.
 
@@ -2589,7 +2593,9 @@ the liquidation charge and the liquidation reserve that was spent. The excess go
 tagged with the slot's box ID, on whichever spend realizes it. That is the
 pull for an ERG series holding only ERG, and the auction sale otherwise. ERG
 excess under one box minimum stays with the series. This binds Series loans
-only. A bond an ordinary lender holds still pays its holder everything.
+only. A bond an ordinary lender holds still pays its holder everything. It
+is the default settlement rule that enforces it, so a series on another rule
+promises only what that rule does (§8.8).
 
 **Values chosen during implementation.** Kirat confirmed the cutoff and auction
 limits on 23 December 2026. The rest are open to change. `K` is at least 30 blocks, the shortest
@@ -2630,10 +2636,10 @@ auction prices.
 
 **Evidence.** The contract suites cover both markets, including counterfeit
 supply, every mint bound, forged proofs and 30-token lots. A lot with 30
-tokens is 3,229 bytes. The CLI suite runs both markets from mint to close,
+tokens is 2,928 bytes. The CLI suite runs both markets from mint to close,
 also with each transaction landing three blocks late. The live plan's 65
 transactions are signed in two different orders and return every token, for
-miner fees alone. The full repository run passed 809 tests in 54 suites. A Lithos
+miner fees alone. The full repository run passed 829 tests in 55 suites. A Lithos
 check of 200 loans costs about 73,000 units and
 15,500 bytes, and the fill after it about 24,000 units.
 
@@ -2645,3 +2651,107 @@ be checked against the release configuration before use.
 sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
 sbt livetest-series
 ```
+
+### 8.8 Pricing and settlement rules
+
+**Implemented and signed offline. Not run on a node.** A series now chooses
+three expressions at its mint: the collateral policy as before, a pricing rule
+and a settlement rule. Their hashes never change afterwards, so a new rule
+reaches the next series and never a live one.
+
+| | Pricing rule | Settlement rule |
+|---|---|---|
+| Decides | The least repayment for a purchase | What a liquidated lot sells for, and the split with the borrower |
+| Runs in | The pool guard, from var 8, beside the operation and the policy | The slot, from var 8, when a liquidated lot turns to cash |
+| Default | `ZC_Series_CurvePricing`, the average-rate curve of §4.9 | `ZC_Series_AuctionSettlement`, the auction and refund of §8.7 |
+| Still enforced by the contracts | Pool accounting, lending cap, the price and the loan's costs repaid, slot contents, collateral policy | Slot token, ids and terms carried. Only the lending currency left in the slot. One successor per slot |
+| Worst a bad one can do | Lend at cost, or refuse every loan | Lose the liquidated lot, or hold it until the last resort |
+
+With the default rules, prices and payouts are the ones §8.7 describes. The
+existing suites check them against models written apart from the contracts.
+
+**Layout**
+
+| Box | Field | Content |
+|---|---|---|
+| Mint request | R6 | Policy, pricing and settlement hashes, 96 bytes |
+| Pool | R6 | Policy, slot tree, intent tree, pricing and settlement hashes, 160 bytes |
+| Pool | R5 | The 27 terms, then up to 8 parameters that only the series' rules read |
+| Slot | R7 | Series id, borrower script hash, settlement hash, 96 bytes |
+| Slot | R8 | The 13 fields as before, the loan's costs, then the same parameters |
+
+A purchase works out the loan's costs and fixes them in the slot. A pricing rule
+reads the price, repayment and costs there, so it needs no oracle code of its
+own. By convention a pricing rule counts its parameters from the front and a
+settlement rule from the back, so the two do not collide.
+
+**The open questions, answered**
+
+1. **Hashes and parameters.** As in the table above. The 27 terms keep their
+   mint bounds whichever rules a series runs. The mint checks nothing about the
+   extra parameters, so a rule must treat a missing or absurd one as a refusal.
+2. **Last resort.** The slot has one. Once the auction's expiry and fallback
+   have both passed, anyone may buy the lot without the rule. They pay the
+   currency it holds plus an extra, which falls from the opening price to nothing
+   over 21,600 blocks. All of it goes to the series. An all-ERG lot in an ERG
+   series normally settles at the pull. If its vault is over 21,600 blocks old
+   it may enter the auction state instead, so a failing rule cannot hold it.
+3. **Borrower's refund.** The settlement rule sets it, so §1.2 holds only for
+   rules that keep it. The client knows the default and names it. It lends
+   nothing from a series on any other.
+4. **Size and cost.** The purchase operations shrank to at most 1,276 bytes and
+   the slot to 1,478. The rules are at most 400 and 662 bytes. The largest
+   purchase measured used 39,554 cost units and 8,368 bytes, the largest pull or
+   single sale 34,014 units.
+
+**Two more rules, to prove the interface.** They are experiments. The client
+does not offer them, and they are not pinned.
+
+- `EXP_Series_FlatRatePricing` charges one yield at any utilization, from one
+  extra parameter.
+- `EXP_Series_OracleSettlement` sells a lot of ERG and SigUSD at the oracle
+  price less a discount, at any height. It takes a discount and an oldest oracle
+  age. Any other token in the lot sends it to the last resort.
+
+**Changed beside this.** Refreshing a slot at auction in an ERG series no longer
+pays a bounty. Its ERG is proceeds that any rule may price by. Before, the slot
+allowed the bounty when it did not cross the default auction's floor.
+
+**What the client does**
+
+- `create-series` always uses the default rules. `series <id>` names each of the
+  three, and warns about any it does not know.
+- It refuses to deposit in or lend from a series with an unknown rule.
+- It still pulls and buys lots under an unknown settlement rule, by the last
+  resort alone, so holders of such a series are not stuck.
+
+**Limits**
+
+1. A pull into the auction state is the only step with a clock. The time a rule
+   has is `expiry + fallback`, at most 43,200 blocks. After that it competes with
+   the last resort.
+2. The last resort pays the borrower nothing. Under the default rule anyone can
+   take the lot for nothing from the same height with the refund paid, so
+   skipping it costs the extra until that reaches zero. An opening price of
+   zero removes this protection.
+3. A lot is sold whole and once. A rule cannot sell it in parts.
+4. A rule may ask for a signature, which would make a managed series. Nobody has
+   reviewed that use.
+
+**What stays fixed.** Deposits, redemptions, sweeps, refill and refresh. A bad
+expression there could take the whole pool. Entry prices use only what was paid,
+what is due and the blocks left (§4.8), so they work with any pricing rule. A
+sweep removes a loan's recorded amounts whatever it recovered, so a settlement
+rule cannot upset the pool's totals.
+
+**Evidence.** `SeriesRulesSpec` signs a loan from genesis to sweep on the second
+rule of each kind, in both markets. It also runs rules that allow everything,
+refuse everything, are missing, or belong to another series. It covers both
+purchase paths, two slots in one transaction, and each block at which the last
+resort opens and ends. `SeriesAppSpec` covers the client's refusals and its use of
+the last resort. The protected order, the live plan and the pins pass on the new
+layout.
+
+**Next.** The live test, `sbt livetest-series`, on a mainnet wallet. It exercises
+the default rules only. The experimental rules need their own review before
+anyone uses them.

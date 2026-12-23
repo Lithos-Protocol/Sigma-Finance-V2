@@ -59,7 +59,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     outputs.flatMap { o =>
       def bytes(r: Int): Option[Array[Byte]] = o.registers.lift(r - 4)
         .flatMap(v => Try(v.getValue.asInstanceOf[sigma.Coll[Byte]].toArray).toOption)
-      val inSeries = if (series.isSlot(o.contract.ergoTree)) bytes(7).filter(_.length == 64).map(_.drop(32))
+      val inSeries = if (series.isSlot(o.contract.ergoTree)) bytes(7).filter(_.length == SeriesProtocol.SlotIds).map(SeriesProtocol.borrowerOf)
         else if (series.namesOwner(o.contract.ergoTree)) bytes(4).filter(_.length == 32) else None
       inSeries ++ protocol.namedScriptRegister(o.contract.ergoTree).flatMap(r => o.registers.lift(r - 4))
         .flatMap(v => Try(v.getValue.asInstanceOf[sigma.Coll[Byte]].toArray).toOption)

@@ -12,18 +12,6 @@ class SeriesSlotSpec extends SeriesSuite {
 
   private val dust = 1000000L
 
-  /** A sale of `lot` at `height`: `kept` for the series, `refund` for the borrower. */
-  private def sale(w: World, lot: InputUTXO, height: Int, kept: Long, refund: Option[Long] = None,
-                   editNext: UTXO => UTXO = identity, editRefund: UTXO => UTXO = identity,
-                   point: Boolean = true): UnsignedTransaction = {
-    val next = editNext(UTXO(w.c.slot, w.terms(15) + (if (w.erg) 2 * minBox + kept else minBox),
-      lot.tokens.head +: w.currency(kept), lot.registers.take(5) :+ byteValue(Cash)))
-    val returned = refund.map(v => editRefund(tagged(borrowerTree(w.ctx), if (w.erg) v else minBox, lot.id, w.currency(v))))
-    val spend = if (refund.isDefined && point) at(at(lot, 0, 0), 2, 1) else at(lot, 0, 0)
-    buildAt(w.ctx, height, Seq(spend, funding(w.ctx, w.runner, 6, 3 * slack, w.currency(20 * w.seed))),
-      next +: returned.toSeq, w.runner.getAddress)
-  }
-
   for (kind <- kinds) {
     property(s"$kind mint to close: one repaid loan, and the creator redeems everything") {
       withCtx { ctx =>
@@ -72,7 +60,8 @@ class SeriesSlotSpec extends SeriesSuite {
         // A repayment is the series' in full: nothing may be sent to the borrower.
         val back = tagged(borrowerTree(ctx), if (w.erg) 2 * minBox else minBox, p.slot.id, w.currency(1))
         val less = if (w.erg) ready.subValue(2 * minBox) else ready.removeToken(SigUSD, 1)
-        rejectsAtSigning(w.runner, w.pull(p.slot, vault, less, maturity, Seq(back), Some(1)))
+        Seq(None, Some(w.settlement)).foreach(r =>
+          rejectsAtSigning(w.runner, w.pull(p.slot, vault, less, maturity, Seq(back), Some(1), rule = r)))
       }
     }
 
@@ -105,19 +94,19 @@ class SeriesSlotSpec extends SeriesSuite {
         Seq(0 -> 12000, 50 -> 10500, 100 -> 9000, 150 -> 9000, 200 -> 9000, 250 -> 4500).foreach { case (t, bps) =>
           val total = face * bps / 10000
           withClue(s"$t blocks: ") {
-            accepts(w.runner, sale(rich, lot(held), w.h + t, total))
-            rejectsAtSigning(w.runner, sale(rich, lot(held), w.h + t, total - 1))
+            accepts(w.runner, rich.sale(lot(held), w.h + t, total))
+            rejectsAtSigning(w.runner, rich.sale(lot(held), w.h + t, total - 1))
           }
         }
-        accepts(w.runner, sale(rich, lot(held), w.h + 300, held + 1))
-        rejectsAtSigning(w.runner, sale(rich, lot(held), w.h + 300, held))
-        accepts(w.runner, sale(rich, lot(held), w.h + 301, held))
-        rejectsAtSigning(w.runner, sale(rich, lot(held), w.h + 301, held - 1))
-        rejectsAtSigning(w.runner, sale(rich, lot(held), w.h + 301, held, editNext = _.addToken(defaultCollateral.head)))
+        accepts(w.runner, rich.sale(lot(held), w.h + 300, held + 1))
+        rejectsAtSigning(w.runner, rich.sale(lot(held), w.h + 300, held))
+        accepts(w.runner, rich.sale(lot(held), w.h + 301, held))
+        rejectsAtSigning(w.runner, rich.sale(lot(held), w.h + 301, held - 1))
+        rejectsAtSigning(w.runner, rich.sale(lot(held), w.h + 301, held, editNext = _.addToken(defaultCollateral.head)))
         // A lot already holding the floor sells only what is left: 60% of face halfway down.
         val most = face * 9 / 10
-        accepts(w.runner, sale(rich, lot(most), w.h + 50, most + face * 6 / 10))
-        rejectsAtSigning(w.runner, sale(rich, lot(most), w.h + 50, most + face * 6 / 10 - 1))
+        accepts(w.runner, rich.sale(lot(most), w.h + 50, most + face * 6 / 10))
+        rejectsAtSigning(w.runner, rich.sale(lot(most), w.h + 50, most + face * 6 / 10 - 1))
       }
     }
 
@@ -131,7 +120,7 @@ class SeriesSlotSpec extends SeriesSuite {
         val step = if (w.erg) dust else 1L
         val total = face * 17 / 10 // 250% falls to 90% over 100 blocks: 170% halfway
         def half(kept: Long, refund: Option[Long], editRefund: UTXO => UTXO = identity, point: Boolean = true) =
-          sale(w, lot, w.h + 50, kept, refund, editRefund = editRefund, point = point)
+          w.sale(lot, w.h + 50, kept, refund, editRefund = editRefund, point = point)
         accepts(w.runner, half(owed, Some(total - owed)))
         // The buyer cannot shave the price, the series cannot keep the surplus, nor lose what it is owed.
         rejectsAtSigning(w.runner, half(owed, Some(total - owed - 1)))
@@ -146,14 +135,14 @@ class SeriesSlotSpec extends SeriesSuite {
         }
         if (!w.erg) rejectsAtSigning(w.runner, half(owed, Some(total - owed), editRefund = _.addToken(defaultCollateral.head)))
         // Under water there is no refund, whatever the buyer offers.
-        accepts(w.runner, sale(w, lot, w.h + 100, face * 9 / 10))
-        rejectsAtSigning(w.runner, sale(w, lot, w.h + 100, face * 9 / 10, Some(if (w.erg) 5 * minBox else 5L)))
+        accepts(w.runner, w.sale(lot, w.h + 100, face * 9 / 10))
+        rejectsAtSigning(w.runner, w.sale(lot, w.h + 100, face * 9 / 10, Some(if (w.erg) 5 * minBox else 5L)))
         // A lot holding more than is owed must still return the difference when it goes for nothing.
         val more = 2 * face
         val full = inputAt(w.settled(Auction, face, more, w.h, defaultCollateral), ctx, 1)
-        rejectsAtSigning(w.runner, sale(w, full, w.h + 5300, more))
-        accepts(w.runner, sale(w, full, w.h + 5300, owed, Some(more - owed)))
-        rejectsAtSigning(w.runner, sale(w, full, w.h + 5300, owed, Some(more - owed - 1)))
+        rejectsAtSigning(w.runner, w.sale(full, w.h + 5300, more))
+        accepts(w.runner, w.sale(full, w.h + 5300, owed, Some(more - owed)))
+        rejectsAtSigning(w.runner, w.sale(full, w.h + 5300, owed, Some(more - owed - 1)))
       }
     }
 
@@ -169,9 +158,10 @@ class SeriesSlotSpec extends SeriesSuite {
           surplus should be > 7000000000L
           def split(refund: Long, less: Long, edit: UTXO => UTXO = identity, point: Option[Int] = Some(1)) =
             w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = false, maturity, less), maturity,
-              Seq(edit(tagged(borrowerTree(ctx), refund, p.slot.id))), point)
+              Seq(edit(tagged(borrowerTree(ctx), refund, p.slot.id))), point, rule = Some(w.settlement))
           val done = accepts(w.runner, split(surplus, surplus))
-          rejectsAtSigning(w.runner, w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = false, maturity), maturity))
+          Seq(None, Some(w.settlement)).foreach(r =>
+            rejectsAtSigning(w.runner, w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = false, maturity), maturity, rule = r)))
           rejectsAtSigning(w.runner, split(surplus - 1, surplus))
           rejectsAtSigning(w.runner, split(surplus + 1, surplus + 1))
           rejectsAtSigning(w.runner, split(surplus - dust, surplus - dust))
@@ -186,10 +176,11 @@ class SeriesSlotSpec extends SeriesSuite {
           w.cash(swept) shouldBe w.seed - p.price - w.terms(3) - w.terms(4) - 2 * minFee + owed
         } else {
           // SigUSD loans secured by ERG always go to auction.
-          rejectsAtSigning(w.runner, w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = false, maturity), maturity))
+          Seq(None, Some(w.settlement)).foreach(r =>
+            rejectsAtSigning(w.runner, w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = false, maturity), maturity, rule = r)))
           val lot = output(accepts(w.runner, w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = true, maturity), maturity)), 0)
           val price = ceilDiv(BigInt(p.face) * 12000, 10000)
-          val sold = output(accepts(w.runner, sale(w, lot, maturity, owed, Some(price - owed))), 0)
+          val sold = output(accepts(w.runner, w.sale(lot, maturity, owed, Some(price - owed))), 0)
           sold.tokens(1).amount shouldBe owed
         }
         // Neither a liquidated vault nor a running auction can be swept as a repayment.
@@ -268,8 +259,9 @@ class SeriesSlotSpec extends SeriesSuite {
         val cash = UTXO(w.c.slot, w.terms(15) + (if (w.erg) 2 * minBox + owed else minBox),
           lots.head.tokens.head +: w.currency(owed), lots.head.registers.take(5) :+ byteValue(Cash))
         def refund(l: InputUTXO) = tagged(borrowerTree(ctx), if (w.erg) more - owed else minBox, l.id, w.currency(more - owed))
-        def two(successor: Int, back: Int) = buildAt(ctx, w.h + 5300, Seq(at(at(lots.head, 0, 0), 2, 2),
-          at(at(lots(1), 0, successor), 2, back), funding(ctx, w.runner, 6)),
+        def ruled(l: InputUTXO) = l.withCtxVar(8, liqVar(w.settlement))
+        def two(successor: Int, back: Int) = buildAt(ctx, w.h + 5300, Seq(at(at(ruled(lots.head), 0, 0), 2, 2),
+          at(at(ruled(lots(1)), 0, successor), 2, back), funding(ctx, w.runner, 6)),
           Seq(cash, cash) ++ lots.map(refund), w.runner.getAddress)
         accepts(w.runner, two(1, 3))
         rejectsAtSigning(w.runner, two(0, 3))

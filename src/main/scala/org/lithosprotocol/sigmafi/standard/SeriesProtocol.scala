@@ -8,7 +8,7 @@ import scorex.util.encode.Base16
 import sigma.ast.ErgoTree
 
 /**
- * The 27 immutable terms of a series, R5 of its pool. Rates are simple yields in basis points per 262800 blocks,
+ * The immutable terms of a series, R5 of its pool: 27 every series has, then up to 8 parameters of its own rules. Rates are simple yields in basis points per 262800 blocks,
  * amounts are raw units of the lending currency, and fees are nanoERG.
  */
 case class SeriesTerms(values: Seq[Long]) {
@@ -51,6 +51,8 @@ case class SeriesTerms(values: Seq[Long]) {
   /** ERG up to which a SigUSD series buys ERG with its SigUSD, and the premium over the oracle price it pays. */
   def ergTarget: Long = values(25)
   def refillPremiumBps: Long = values(26)
+  /** Parameters only the series' own rules read. The default rules use none. */
+  def extra: Seq[Long] = values.drop(SeriesProtocol.TermCount)
 
   /** ERG a new slot holds: two box floors and the fees that pull and sweep it. */
   def slotFunding: Long = 2L * MinBox + pullFee + sweepFee
@@ -59,7 +61,8 @@ case class SeriesTerms(values: Seq[Long]) {
   def problem(height: Long): Option[String] = {
     val v = values
     def within(x: Long, lo: Long, hi: Long) = x >= lo && x <= hi
-    if (v.size != SeriesProtocol.TermCount) Some(s"a series has ${SeriesProtocol.TermCount} terms, not ${v.size}")
+    if (v.size < SeriesProtocol.TermCount || v.size > SeriesProtocol.MaxTerms)
+      Some(s"a series has ${SeriesProtocol.TermCount} to ${SeriesProtocol.MaxTerms} terms, not ${v.size}")
     else if (minBlocks < 30L) Some("the shortest loan must be at least 30 blocks")
     else if (maturity > Int.MaxValue) Some("the maturity is out of range")
     else if (height >= cutoff) Some(s"deposits would already be closed: the cutoff $cutoff is not above height $height")
@@ -94,7 +97,7 @@ case class SeriesTerms(values: Seq[Long]) {
  * A live series pool: R4 (unswept positions, their face, principal, slope and reserves), R5 the terms, R6 what it
  * trusts. The script proves nothing by itself; `StandardSeries.seriesVerified` checks who minted its units.
  */
-case class SeriesPool(box: InputUTXO, market: Market, state: Seq[Long], terms: SeriesTerms, policyHash: Array[Byte]) {
+case class SeriesPool(box: InputUTXO, market: Market, state: Seq[Long], terms: SeriesTerms, rules: SeriesRules) {
   import SeriesProtocol._
 
   def erg: Boolean = market.token.isEmpty
@@ -208,7 +211,9 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   def auctioning: Boolean = state == Auctioning
   def ready: Boolean = state == Ready
   def lpId: ErgoId = new ErgoId(ids.take(32))
-  def borrowerHash: Array[Byte] = ids.drop(32)
+  def borrowerHash: Array[Byte] = borrowerOf(ids)
+  /** The settlement rule its series chose. */
+  def settlementHash: Array[Byte] = ids.drop(64)
   def asset: Option[ErgoId] = if (holding) Some(box.tokens.head.id) else None
   def marker: Token = if (holding) box.tokens(1) else box.tokens.head
   def face: Long = terms(0)
@@ -220,6 +225,8 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   def reserve: Long = terms(11)
   /** The most a liquidation leaves with the series; the rest is the borrower's. */
   def owed: Long = terms(12)
+  /** What the loan cost the series, in its lending currency. */
+  def costs: Long = terms(13)
   /** The slot's own ERG funding after a pull, which is not proceeds. */
   def base: Long = 2L * MinBox + sweepFee
   /** Lending currency already in a pulled slot. */
@@ -229,7 +236,7 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   def auctionEnd: Long = start + terms(7) + terms(8)
 
   /** Currency the slot and the borrower must hold together once the lot sells at `height`. Never rises with height. */
-  def target(height: Long): Long = {
+  def target(height: Long): Long = if (erg && lot.isEmpty) held else {
     val elapsed = height - start
     val (opening, floor, fall, expiry, fallback) = (terms(4), terms(5), terms(6), terms(7), terms(8))
     def up(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
@@ -244,6 +251,19 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
         if (left <= 0L) BigInt(0) else up(BigInt(face) * floor * left, BigInt(10000) * fallback)
       }
     asked.max(BigInt(held) + (if (elapsed > expiry + fallback) 0 else 1)).toLong
+  }
+
+  /**
+   * Currency the slot must hold for anyone to buy the lot without the settlement rule, once the whole auction has run
+   * out: what it holds now, and an extra that falls from the opening price to nothing. None before that.
+   */
+  def lastResort(height: Long): Option[Long] = {
+    val late = height - auctionEnd
+    if (!auctioning || late <= 0L) None else {
+      val left = BigInt(math.max(0L, LastResortBlocks - late))
+      val den = BigInt(10000L) * LastResortBlocks
+      Some(held + ((BigInt(face) * terms(4) * left + den - 1) / den).toLong)
+    }
   }
 
   /** How `total` recovered splits: (kept by the series, returned to the borrower). Dust is not worth a box. */
@@ -269,7 +289,7 @@ case class SeriesIntent(box: InputUTXO, market: Market, ownerHash: Array[Byte], 
 
 /** A series waiting for a batcher to mint it. */
 case class SeriesRequest(box: InputUTXO, market: Market, creatorHash: Array[Byte], terms: SeriesTerms,
-                         policyHash: Array[Byte], mintFee: Long, ergReserve: Long, metadata: Seq[Array[Byte]]) {
+                         rules: SeriesRules, mintFee: Long, ergReserve: Long, metadata: Seq[Array[Byte]]) {
   def slotToken: Token = box.tokens.head
   def seed: Long = if (market.token.isEmpty) box.value - mintFee - 2L * MinBox else box.tokens(1).amount
   def units: Long = seed * SeriesProtocol.unitsPerRaw(market)
@@ -307,16 +327,17 @@ class SeriesProtocol(val contracts: SeriesContracts) {
     if box.tokens.size == 2 || (box.tokens.size == 3 && m.token.contains(box.tokens(2).id))
     if box.tokens.head.amount > MaxUnits && box.tokens.head.amount < Issued
     state <- longsReg(box, 4) if state.length == 5
-    terms <- longsReg(box, 5) if terms.length == TermCount
-    pins <- bytesReg(box, 6) if pins.length == 96
+    terms <- longsReg(box, 5) if terms.length >= TermCount && terms.length <= MaxTerms
+    pins <- bytesReg(box, 6) if pins.length == 160
     c = market(m)
     if pins.slice(32, 64).sameElements(c.slot.hashedPropBytes) && pins.slice(64, 96).sameElements(c.intent.hashedPropBytes)
-  } yield SeriesPool(box, m, state.toSeq, SeriesTerms(terms.toSeq), pins.take(32))
+  } yield SeriesPool(box, m, state.toSeq, SeriesTerms(terms.toSeq),
+    SeriesRules(pins.take(32), pins.slice(96, 128), pins.drop(128)))
 
   def asSlot(box: InputUTXO): Option[SeriesSlot] = for {
     m <- marketWhere(box.input.getErgoTree, _.slot)
-    ids <- bytesReg(box, 7) if ids.length == 64
-    terms <- longsReg(box, 8) if terms.length == 13
+    ids <- bytesReg(box, 7) if ids.length == SlotIds
+    terms <- longsReg(box, 8) if terms.length >= SlotTerms && terms.length <= SlotTerms + MaxTerms - TermCount
     state <- byteReg(box, 9) if state >= Holding && state <= Ready
     if box.tokens.size >= (if (state == Holding) 2 else 1)
   } yield SeriesSlot(box, m, ids, terms.toSeq, state)
@@ -337,13 +358,14 @@ class SeriesProtocol(val contracts: SeriesContracts) {
   def asRequest(box: InputUTXO): Option[SeriesRequest] = for {
     m <- marketWhere(box.input.getErgoTree, _.mint)
     creator <- bytesReg(box, 4) if creator.length == 32
-    terms <- longsReg(box, 5) if terms.length == TermCount
-    policy <- bytesReg(box, 6) if policy.length == 32
+    terms <- longsReg(box, 5) if terms.length >= TermCount && terms.length <= MaxTerms
+    rules <- bytesReg(box, 6) if rules.length == 96
     funding <- longsReg(box, 7) if funding.length == 2
     metadata <- bytesListReg(box, 8) if metadata.size == 3
     if box.tokens.size == (if (m.token.isEmpty) 1 else 2) && box.tokens.head.amount == Long.MaxValue
     if m.token.forall(id => box.tokens(1).id == id)
-  } yield SeriesRequest(box, m, creator, SeriesTerms(terms.toSeq), policy, funding(0), funding(1), metadata)
+  } yield SeriesRequest(box, m, creator, SeriesTerms(terms.toSeq),
+    SeriesRules(rules.take(32), rules.slice(32, 64), rules.drop(64)), funding(0), funding(1), metadata)
 
   def asProtected(box: InputUTXO): Option[SeriesProtectedOrder] = for {
     m <- marketWhere(box.input.getErgoTree, _.lithosOrder)
@@ -365,6 +387,15 @@ class SeriesProtocol(val contracts: SeriesContracts) {
 
 object SeriesProtocol {
   val TermCount = 27
+  /** With the most parameters a series' own rules may add. */
+  val MaxTerms = 35
+  /** A slot's R7: its series' unit id, the borrower's script hash and the settlement rule's hash. */
+  val SlotIds = 96
+  def borrowerOf(ids: Array[Byte]): Array[Byte] = ids.slice(32, 64)
+  /** Fields of a slot's R8 before those parameters. */
+  val SlotTerms = 14
+  /** Blocks over which a lot no settlement rule has sold falls to nothing, once its auction has run out. */
+  val LastResortBlocks = 21600L
   /** The least ERG one refill adds. */
   val MinRefill = 10000000L
   /** N: circulating units never pass it, so 2N+1 issued units leave a majority with the genuine pool. */
