@@ -1,0 +1,100 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_ERG_SigUSD_FillGuard.ergo — collateral ratio check when an FI order is filled
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // An expression, not a box script. A borrower's order (FI_Standard_Order or
+    // FI_Standard_PricedOrder) can hold the blake2b256 hash of these bytes: in R8, or in R8(1)
+    // for a priced order. When that order is filled into a new bond (FI_Standard_Bond), it takes
+    // the expression from context var 1 and runs it with itself as SELF. This guard requires a
+    // bond with a covenant (a minimum collateral ratio) to start at or above that ratio at a
+    // fresh oracle price.
+    // The borrower chooses the guard; an order with a covenant cannot fill without naming one.
+    //
+    // Reads (nothing from SELF, no context vars of its own):
+    //   OUTPUTS(1)   the new bond, which the order validates in the same transaction.
+    //     value        nanoERG; the collateral nanoERG is value minus R9(0).
+    //     tokens(1..)  collateral tokens.
+    //     R6 Coll[Long]  terms, at least 15: (0) repayment in nanoERG or raw SigUSD units,
+    //                    (9) blocks from the start to the first checkpoint, (12) covenant ratio
+    //                    in basis points (0 = no covenant),
+    //                    (14) maximum oracle age in blocks.
+    //     R7 Coll[(Coll[Byte], Long)]  principal tokens: empty means the loan is in ERG.
+    //     R9 Coll[Long]  exactly 7: (0) lender fee reserve in nanoERG, (1) start height.
+    //   data inputs  with a covenant, exactly one box holding one unit of the oracle pool NFT:
+    //                R4 Long nanoERG per USD, R5 Int epoch.
+    //
+    // Checked here:
+    //   - a ratio of 0 passes, with no oracle box;
+    //   - otherwise the ratio is positive, R6(14) is in 1..100000, the oracle price is above 0,
+    //     the epoch is 0 or more, and the oracle box was created at or before HEIGHT and no more
+    //     than R6(14) blocks before it;
+    //   - the loan is in ERG or in SigUSD, the repayment is above 0, and R9(0) lies within
+    //     0..bond.value;
+    //   - the first checkpoint, the earliest height at which a breach of the covenant can be
+    //     recorded, is at least 120 blocks after HEIGHT;
+    //   - the collateral is worth at least R6(12) of the repayment. SigUSD counts as $1 (100 raw
+    //     units) and every other collateral token as zero.
+    //
+    // Nuance: the ratio is tested here only at the fill, with no margin above it, so a bond that
+    // only just passes can fall below it by the first checkpoint. The debt measured is the
+    // repayment R6(0) alone, without coupons or accrued interest.
+    // Freshness comes from the oracle box's creation height, and no second price is consulted.
+    //////////////////////////////////////////////////////////
+
+    val bond = OUTPUTS(1)
+    val terms = bond.R6[Coll[Long]].get
+    val lender = bond.R9[Coll[Long]].get
+
+    // The sizes are tested first, so the indexed reads below are in range.
+    if (terms.size < 15 || lender.size != 7) {
+        sigmaProp(false)
+    } else if (terms(12) == 0L) {
+        sigmaProp(true)
+    } else {
+        val ratioBps = terms(12)
+        val maxAge = terms(14)
+        // The oracle pool NFT and the SigUSD token id.
+        val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
+        val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
+        val pools = CONTEXT.dataInputs.filter { (b: Box) =>
+            b.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L }
+        }
+        if (ratioBps < 0L || maxAge < 1L || maxAge > 100000L || pools.size != 1) {
+            sigmaProp(false)
+        } else {
+            val pool = pools(0)
+            val price = pool.R4[Long].get
+            val epoch = pool.R5[Int].get
+            val created = pool.creationInfo._1.toLong
+            val fresh = created >= 0L && created <= HEIGHT.toLong && HEIGHT.toLong - created <= maxAge
+            val principal = bond.R7[Coll[(Coll[Byte], Long)]].get
+            val repaysERG = principal.size == 0
+            val supported = repaysERG || (principal.size == 1 && principal(0)._1 == sigUSD)
+            val repayment = terms(0)
+            val fee = lender(0)
+            val collateral = bond.tokens.slice(1, bond.tokens.size)
+            val collateralUSD = collateral.fold(0L, { (a: Long, t: (Coll[Byte], Long)) =>
+                if (t._1 == sigUSD) a + t._2 else a
+            })
+            val collateralValue = (bond.value - fee).toBigInt * 100L.toBigInt +
+                price.toBigInt * collateralUSD.toBigInt
+            val debtValue = if (repaysERG) repayment.toBigInt * 100L.toBigInt
+                else price.toBigInt * repayment.toBigInt
+            // Both sides are in hundredths of a nanoERG: price is per USD and SigUSD raw units are
+            // cents. BigInt keeps the products from overflowing.
+            sigmaProp(
+                fresh && price > 0L && epoch >= 0 && supported && repayment > 0L &&
+                // R9(1) + R6(9) is the first checkpoint. The filler picks the moment of the fill,
+                // so this leaves the borrower time to add collateral first; the bond allows that
+                // from 60 blocks after its start. The start may lie up to 8 blocks before the
+                // fill, so an order needs a first offset, its R4(9), of 128 or more to be sure
+                // of passing.
+                lender(1) + terms(9) >= HEIGHT.toLong + 120L &&
+                fee >= 0L && fee <= bond.value &&
+                collateralValue * 10000L.toBigInt >= debtValue * ratioBps.toBigInt
+            )
+        }
+    }
+}

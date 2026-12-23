@@ -1,0 +1,134 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_AccruedAsk_Pricing.ergo — prices one bond unit at a clean price plus interest
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // An expression, not a box script. A seller lists one unit of a coupon bond in a
+    // ZC_Standard_PricedAsk.ergo box, which keeps the blake2b256 hash of this expression in R6
+    // and runs it from context variable 2 when someone buys, with the ask as SELF.
+    // The price it requires is
+    //   clean price + interest accrued in the running coupon period
+    //               + coupons the borrower has paid that nobody has collected yet
+    // so the seller names one number, the clean price, and the rest follows the bond. All
+    // amounts are in the bond's repayment asset: nanoERG, or raw units of the repayment token.
+    //
+    // A bond asset has 3 units. The bond box holds 2; the third circulates and is what is sold.
+    //
+    // Reads from SELF (the ask):
+    //   tokens(0)      (bond asset, 1), the unit for sale.
+    //   R5 Coll[Long]  exactly 5 values. Read here: R5(0) the clean price and R5(4) the maturity
+    //                  height the seller expects of the bond. The ask's own script reads R5(0)
+    //                  and R5(1) as a floor price, numerator and denominator (with R5(1) = 1 the
+    //                  floor is the clean price), R5(2) as the minimum fill, R5(3) as the expiry.
+    //   creation height, compared with the coupon pot's.
+    //
+    // Reads from context variables:
+    //   0 Int  index of the seller's payout in OUTPUTS, the same variable the ask reads.
+    //
+    // Buying the unit (run by the ask, before its expiry):
+    //   inputs       the ask, plus whatever the buyer pays from. FI_Standard_LendOffer.ergo is a
+    //                contract that can be the buyer.
+    //   outputs      the payout at variable 0, holding at least the price: in its nanoERG, or in
+    //                its tokens(0) for a token bond. The ask's script checks that it goes to the
+    //                seller. Other outputs are not read here.
+    //   data inputs  the bond, FI_Standard_Bond.ergo; and, once a coupon has been paid, its
+    //                coupon pot, FI_Standard_CouponVault.ergo, where paid coupons wait for the
+    //                unit's holder. Both are found by token and script, so their order is free.
+    //   Checked here: exactly one such bond is shown, unsettled, before maturity, with the
+    //   maturity in R5(4), no covenant breach open and no coupon missed; the pot is shown exactly
+    //   when a coupon has been paid; the ask is older than a pot that holds uncollected coupons;
+    //   the payout was created at HEIGHT - 999 or later and holds the price.
+    //
+    // Nuance: a data input may have been spent earlier in the same block, so a sale can still
+    // pass against the bond box as it stood before a breach or a repayment in that block.
+    // Nothing here proves which order issued the bond asset; a buyer has to check that, as
+    // FI_Standard_LendOffer.ergo does. A clean price above the bond's repayment R6(0) is not
+    // refused; the bond never owes the clean price, only R6(0) and its interest or coupons.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constants:
+    //   CONST_REPAYMENT_TOKEN: Coll[Byte] — the bond's repayment token id, empty for ERG. It must
+    //     equal the payment token compiled into the ask; this expression cannot check that.
+    //   CONST_BOND_HASH: Coll[Byte] — blake2b256 of the FI_Standard_Bond.ergo script compiled
+    //     for that repayment asset
+    //   CONST_COUPON_VAULT_HASH: Coll[Byte] — blake2b256 of the FI_Standard_CouponVault.ergo
+    //     script
+
+    val terms = SELF.R5[Coll[Long]].get
+    val asset = SELF.tokens(0)._1
+    // The live bond: the box at the bond script holding 2 of the asset's 3 units. After a
+    // settlement those 2 units sit at another script, so a settled bond is not found.
+    val bonds = CONTEXT.dataInputs.filter { (b: Box) =>
+        b.tokens.size > 0 && b.tokens(0)._1 == asset && b.tokens(0)._2 == 2L &&
+        blake2b256(b.propositionBytes) == CONST_BOND_HASH
+    }
+    if (terms.size != 5 || SELF.tokens(0)._2 != 1L || bonds.size != 1) {
+        sigmaProp(false)
+    } else {
+        val bond = bonds(0)
+        // Read from the bond's R6: 7 coupon amount, 8 coupon count, 9 blocks from the start to the
+        // first due height, 10 blocks between due heights, 11 grace in blocks.
+        // Read from its R9: 1 start height, 2 maturity height, 3 coupons paid so far, 5 the cure
+        // deadline of an open breach, 0 when none is open.
+        val borrower = bond.R6[Coll[Long]].get
+        val lender = bond.R9[Coll[Long]].get
+        val height = HEIGHT.toLong
+        // The empty collection is taken from the box rather than written as a literal.
+        val repaysERG = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+        val count = borrower(8)
+        val period = borrower(10)
+        val maturity = lender(2)
+        val paid = lender(3)
+        val firstDue = lender(1) + borrower(9)
+        val nextDue = firstDue + paid * period
+
+        // The maturity the seller named and not yet reached, no breach open, and the next unpaid
+        // coupon still within its grace. The clean price was set for a bond in this state.
+        val sound = maturity == terms(4) && height < maturity && lender(5) == 0L &&
+            (paid >= count || height < nextDue + borrower(11))
+
+        // The coupon pot holds the NFT that the bond's R4 names once a coupon has been paid. The
+        // first coupon payment creates it, so before that there is none to show.
+        val pots = CONTEXT.dataInputs.filter { (b: Box) =>
+            b.tokens.size > 0 && b.tokens(0)._1 == bond.R4[Coll[Byte]].get &&
+            blake2b256(b.propositionBytes) == CONST_COUPON_VAULT_HASH
+        }
+        val potShown = pots.size == (if (paid == 0L) 0 else 1)
+        // Coupons that pass to the buyer with the unit: those the bond counts as paid, less those
+        // the pot's R5 counts as claimed. The pot's balance is not read, so anything else added to
+        // it is not in the price.
+        val uncollected = borrower(7).toBigInt * pots.fold(0L, { (a: Long, b: Box) =>
+            a + max(0L, paid - b.R5[Long].get)
+        }).toBigInt
+
+        // Interest accrues as in the bond's own repayment sum. `span` is the length of the
+        // running coupon period: the first offset R6(9) while no coupon is paid and the first
+        // due height is ahead, else the period R6(10). `since` counts the blocks from the start
+        // of that period, and is 0 while the last paid coupon is not yet due. `elapsed` caps it
+        // at two spans, at one span when a single coupon is unpaid, and at 0 when all are paid.
+        val span = if (paid == 0L && height < firstDue) borrower(9) else period
+        val since = max(0L, height - nextDue + span)
+        val elapsed = min(since, span * min(2L, max(0L, count - paid)))
+
+        // What the seller receives, in the repayment asset.
+        val payout = OUTPUTS(getVar[Int](0).get)
+        val got = if (repaysERG) payout.value
+            else if (payout.tokens.size > 0 && payout.tokens(0)._1 == CONST_REPAYMENT_TOKEN) {
+                payout.tokens(0)._2
+            } else 0L
+        sigmaProp(sound && potShown &&
+            // A freshly stamped payout, so the seller's box does not start out close to the age at
+            // which storage rent is charged.
+            payout.creationInfo._1 > HEIGHT - 1000 &&
+            // A seller could collect the coupons, list the unit, and have a buyer shown the pot
+            // as it was before that claim. No output can be stamped below any input of its
+            // transaction, so a unit that went through the claim sits in an ask stamped no lower
+            // than the old pot, and is refused here.
+            (uncollected == 0L.toBigInt || pots.forall { (b: Box) => SELF.creationInfo._1 < b.creationInfo._1 }) &&
+            // got >= clean price + uncollected + coupon * elapsed / span, multiplied through by
+            // span so that nothing is rounded in the buyer's favour.
+            (got.toBigInt - terms(0).toBigInt - uncollected) * span.toBigInt >=
+                borrower(7).toBigInt * elapsed.toBigInt)
+    }
+}

@@ -1,0 +1,169 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_FractionalMint.ergo — request to split one bond unit into shares
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // An owner puts one unit of a bond asset in this box, together with the terms for
+    // splitting it into N fungible shares. Anyone may then run the mint for the fee the box
+    // offers: the shares go to the owner, and the bond unit is locked in a new
+    // FI_Standard_FractionalVault.ergo box, which later pays out to whoever holds the shares.
+    // Until the mint happens, the owner can cancel and take everything back.
+    //
+    // Anyone can create a box at this script, and the script does not run when the box is
+    // created, so nothing in it has been checked until it is spent.
+    //
+    // Box:
+    //   value      nanoERG. Funds the vault (1000000 plus the pull fee), the share output (at
+    //              least 1000000) and the mint fee.
+    //   tokens(0)  (bond asset, 1). A mint requires it to be the only token.
+    //   R4 to R6   not read here.
+    //   R7 Coll[Byte]        first 32 bytes: blake2b256 of the owner script, which receives the
+    //                        shares and may cancel. 32 further bytes may follow; they are not
+    //                        read. A box with any other length cannot mint.
+    //   R8 Coll[Long]        exactly 3 terms:
+    //                        (0) N, the number of shares, 1 to 1000000000.
+    //                        (1) pull fee, at least 100000000 nanoERG (0.1 ERG). It moves into the
+    //                            vault, for whoever later brings in the settled bond's proceeds.
+    //                        (2) mint fee, at least 2000000 nanoERG, for whoever runs the mint.
+    //   R9 Coll[Coll[Byte]]  exactly 3 items: the share token's name, description and decimals
+    //                        (EIP-4, the token display standard). Amounts in the contracts are
+    //                        always raw share units, whatever the decimals say.
+    //
+    // Mint (anyone; selected when any output holds a token whose id is this box's id):
+    //   inputs       this box first, because a new token takes the id of the first input; then
+    //                anything the minter adds.
+    //   outputs      OUTPUTS(0), the shares: exactly N shares and no other token, at the owner
+    //                script, at least 1000000 nanoERG, R4 to R6 = the three items of R9.
+    //                OUTPUTS(1), the vault: FI_Standard_FractionalVault.ergo holding
+    //                (share, N + 1) then (bond asset, 1), exactly 1000000 nanoERG
+    //                plus the pull fee, R4 = bond asset id, R5 = (N, N, pull fee), no R6.
+    //                Others are free, but may hold none of the new token.
+    //   data inputs  none.
+    //   Checked here: the terms are in range and this box's value covers both fees; exactly
+    //   2N + 1 shares are minted; the two outputs were created no more than 1000 blocks ago and
+    //   together receive at least this box's value less the mint fee.
+    //
+    // Cancel (the owner; selected when none of the new token is minted):
+    //   inputs       this box, and another box at the owner script created fewer than 1051200
+    //                blocks ago.
+    //   outputs      the refund, at the index in context variable 0 (Int): at the owner script,
+    //                exactly this box's tokens, at least its value, R4 = this box's id, no R5,
+    //                created fewer than 1000 blocks ago. Other outputs are free.
+    //   data inputs  none.
+    //   R8 and R9 are not read, so a request whose terms can never mint can still be cancelled.
+    //
+    // Nuance:
+    //   - Shares are only proven genuine if the request was spent here before it was 1051200
+    //     blocks old, the storage-rent age. This box has no refresh path, so an unminted
+    //     request should be cancelled before then.
+    //   - The owner script should be a key or multisig. If anyone can create a spendable box at
+    //     that script, anyone can cancel. The refund carries only its R4 tag, and the minter
+    //     chooses R7 to R9 of the share output, so a script that takes its authority from
+    //     registers can lose the shares or lock the refund. FI_Standard_LendOffer.ergo refuses
+    //     this script as the owner it delivers a bond unit to.
+    //   - Nothing here checks that the token is a genuine bond unit, or that the bond repays in
+    //     the asset the vault is compiled for. Share buyers have to check both.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constant:
+    //   CONST_FRACTIONAL_VAULT_HASH: Coll[Byte] — blake2b256 of the
+    //     FI_Standard_FractionalVault.ergo script. That script is compiled for one repayment
+    //     asset, so this one is too.
+
+    // Units of a token summed over every output.
+    def numTokenInOutputs(tokenId: Coll[Byte]): Long = {
+        OUTPUTS.fold(0L, { (a: Long, b: Box) =>
+            val count = b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) =>
+                if (t._1 == tokenId) z + t._2 else z
+            })
+            a + count
+        })
+    }
+
+    // Read on every path: without a Coll[Byte] in R7 this box cannot be spent.
+    // If R7 is shorter than 32 bytes, no script matches the owner hash.
+    val ownerRecord = SELF.R7[Coll[Byte]].get
+    val ownerHash = ownerRecord.slice(0, 32)
+    val minted = numTokenInOutputs(SELF.id)
+
+    if (minted > 0L) {
+        val terms = SELF.R8[Coll[Long]].get
+        val metadata = SELF.R9[Coll[Coll[Byte]]].get
+        if (terms.size != 3 || metadata.size != 3 || OUTPUTS.size < 2 || SELF.tokens.size != 1) {
+            sigmaProp(false)
+        } else {
+            val shares = terms(0)
+            val pullFee = terms(1)
+            val mintFee = terms(2)
+            val shareOut = OUTPUTS(0)
+            val vault = OUTPUTS(1)
+            // With a default: the compiler may evaluate this read ahead of the branch it sits
+            // in, and a request that holds no token must stay cancellable.
+            val bondUnit = SELF.tokens.getOrElse(0, (SELF.id, 0L))
+
+            val termsValid =
+                (ownerRecord.size == 32 || ownerRecord.size == 64) &&
+                shares >= 1L && shares <= 1000000000L &&
+                pullFee >= 100000000L && mintFee >= 2000000L &&
+                pullFee <= SELF.value && mintFee <= SELF.value - pullFee
+
+            val mintValid =
+                SELF.id == INPUTS(0).id &&
+                minted == 2L * shares + 1L &&
+                bondUnit._2 == 1L
+
+            val sharesPaid =
+                blake2b256(shareOut.propositionBytes) == ownerHash &&
+                shareOut.value >= 1000000L &&
+                // The shares alone: the minter can add no token of its own beside them.
+                shareOut.tokens.size == 1 &&
+                shareOut.tokens(0)._1 == SELF.id && shareOut.tokens(0)._2 == shares &&
+                shareOut.R4[Coll[Byte]].get == metadata(0) &&
+                shareOut.R5[Coll[Byte]].get == metadata(1) &&
+                shareOut.R6[Coll[Byte]].get == metadata(2) &&
+                shareOut.creationInfo._1 >= HEIGHT - 1000L
+
+            val vaultValid =
+                blake2b256(vault.propositionBytes) == CONST_FRACTIONAL_VAULT_HASH &&
+                // The two bounds together fix the value at 1000000 nanoERG plus the pull fee.
+                vault.value - pullFee >= 1000000L &&
+                vault.value - pullFee <= 1000000L &&
+                // The minter keeps at most the mint fee; spare nanoERG goes to the share output.
+                vault.value + shareOut.value >= SELF.value - mintFee &&
+                vault.tokens == Coll((SELF.id, shares + 1L), bondUnit) &&
+                vault.R4[Coll[Byte]].get == bondUnit._1 &&
+                // The vault reads these as (N, shares outstanding, pull fee); all N start out.
+                vault.R5[Coll[Long]].get == Coll(shares, shares, pullFee) &&
+                // No R6: the vault reads it as a Byte when it is refreshed (re-created to reset
+                // its age), and a register of another type would make that read fail. Registers
+                // are filled in order, so without R6 there is nothing after it either.
+                vault.R6[Byte].isDefined == false &&
+                vault.creationInfo._1 >= HEIGHT - 1000L
+
+            sigmaProp(termsValid && mintValid && sharesPaid && vaultValid)
+        }
+    } else {
+        // The owner approves by spending another box at the owner script. The age limit keeps out
+        // a box old enough to be spent under storage rent without its script running.
+        val ownerAuth = INPUTS.exists { (b: Box) =>
+            b.id != SELF.id && blake2b256(b.propositionBytes) == ownerHash &&
+            b.creationInfo._1 > HEIGHT - 1051200
+        }
+        if (ownerAuth) {
+            // The refund: all of this box goes back to the owner script. R4 = this box's id ties
+            // the output to this request, so one output cannot serve as the refund of two.
+            val cancelIndex = getVar[Int](0).get
+            sigmaProp(OUTPUTS.slice(cancelIndex, cancelIndex + 1).exists { (back: Box) =>
+                blake2b256(back.propositionBytes) == ownerHash &&
+                back.R4[Coll[Byte]].get == SELF.id &&
+                back.creationInfo._1 > HEIGHT - 1000 &&
+                back.R5[Coll[Byte]].isDefined == false &&
+                back.value >= SELF.value &&
+                back.tokens == SELF.tokens
+            })
+        } else {
+            sigmaProp(false)
+        }
+    }
+}

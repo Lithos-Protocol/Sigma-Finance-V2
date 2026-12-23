@@ -1,0 +1,132 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_ERG_SigUSD_CollateralPolicy.ergo — a lender's collateral rule for a bond
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // This is an expression, not a box script. A lender's offer box, FI_Standard_LendOffer.ergo,
+    // keeps the blake2b256 hash of these bytes in the first 32 bytes of its R6. When the offer
+    // buys a bond, it runs them from context variable 1 with itself as SELF.
+    //
+    // It decides whether the bond's collateral is good enough for that lender. Collateral
+    // counts as ERG and SigUSD (a dollar token) only, priced by one ERG/USD oracle box; any other
+    // token counts as zero. The bond may be new (created in this transaction) or already running.
+    //
+    // Reads from SELF, the offer:
+    //   tokens         none when the offer lends ERG; exactly one entry, SigUSD, when it
+    //                  lends SigUSD.
+    //   R5 Coll[Long]  the lender's terms. R5(5) is the collateral floor, in basis points of
+    //                  the repayment (13000 = 130%), above 0. R5(8) is the oldest oracle box
+    //                  the lender accepts, in blocks, 1 to 100000.
+    //
+    // Reads from context variables:
+    //   var 2 Int      only tested for presence: present means an existing bond is bought.
+    //   var 3 Int      the data-input index of that existing bond; read only with var 2.
+    //
+    // Reads from the bond (FI_Standard_Bond.ergo), at OUTPUTS(1) when new, otherwise at the
+    // data input named by var 3:
+    //   value          nanoERG: the lender fee reserve R9(0) plus the collateral.
+    //   tokens(1..)    collateral tokens; tokens(0), the bond asset, is skipped.
+    //   R6 Coll[Long]  at least 15 values. R6(0) is the repayment, above 0, in nanoERG or raw
+    //                  SigUSD units; R6(12) the minimum collateral ratio agreed for the bond, in
+    //                  basis points; R6(14) the oldest oracle box its ratio test takes, in blocks.
+    //   R8 Coll[Byte]  the hash of the bond's liquidation expression.
+    //   R9 Coll[Long]  exactly 7 values. R9(0) is the lender fee reserve in nanoERG, from 0 to
+    //                  the bond's value: set aside by the lender of a new bond, and left to
+    //                  whoever liquidates it by FI_Standard_Liquidation.ergo.
+    //
+    // Reads from the oracle pool, the only data input holding the pool NFT:
+    //   R4 Long        price: nanoERG per USD, above 0.
+    //   R5 Int         epoch counter, 0 or more.
+    //   creation height  not above HEIGHT, and at most R5(8) blocks below it.
+    //
+    // Checked here, all required:
+    //   - The bond carries FI_Standard_Liquidation.ergo as its liquidation expression.
+    //   - The bond's own ratio R6(12) is at least the lender's floor, so it always has one.
+    //   - The bond's oracle age R6(14) is from R5(8) to 10 times R5(8), and at most 100000.
+    //   - The collateral, without the fee reserve, is worth at least the floor times the
+    //     repayment, plus the fee reserve if the bond is new, plus an allowance of up to
+    //     0.5 ERG when the oracle price affects the cover (see the note beside it).
+    //   - The collateral is also worth at least the bond's own ratio times the repayment.
+    //   - The offer holds the tokens listed above for its asset.
+    //
+    // Nuance: this expression does not establish that the bond is genuine; the offer and, for
+    // a new bond, the order being filled (FI_Standard_Order.ergo or
+    // FI_Standard_PricedOrder.ergo) do. Those orders ask for an R6(14) of at least 60 when
+    // a bond has a minimum ratio, so an offer with R5(8) below 6 can never buy one. The debt
+    // measured is R6(0) alone: unpaid coupons and accrued interest are not counted. The cover
+    // is measured once, at the purchase. If it later falls below the bond's ratio, a recorded
+    // breach can take up to 0.5 ERG more, which on a small loan may leave less than R6(0).
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constants:
+    //   CONST_REPAYMENT_TOKEN:  Coll[Byte] — the offer's repayment asset: empty for ERG, or the
+    //                           SigUSD token id. With any other id the expression never passes.
+    //   CONST_LIQUIDATION_HASH: Coll[Byte] — blake2b256 of FI_Standard_Liquidation.ergo, the same
+    //                           value that is bound in both order contracts.
+
+    val terms = SELF.R5[Coll[Long]].get
+    // Without var 2 the bond is the one being created, at OUTPUTS(1).
+    val bond = if (getVar[Int](2).isDefined) CONTEXT.dataInputs(getVar[Int](3).get) else OUTPUTS(1)
+    val borrower = bond.R6[Coll[Long]].get
+    val lender = bond.R9[Coll[Long]].get
+    val floorBps = terms(5)
+    val maxAge = terms(8)
+    // The ERG/USD oracle pool's NFT, and the SigUSD token id. SigUSD has two decimals, so
+    // 100 raw units are one USD.
+    val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
+    val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
+    val pools = CONTEXT.dataInputs.filter { (b: Box) =>
+        b.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L }
+    }
+    val repaysERG = CONST_REPAYMENT_TOKEN.size == 0
+    val supported = repaysERG || CONST_REPAYMENT_TOKEN == sigUSD
+
+    if (!supported || floorBps <= 0L || maxAge < 1L || maxAge > 100000L || pools.size != 1 ||
+        borrower.size < 15 || lender.size != 7 || lender(0) < 0L || lender(0) > bond.value) {
+        sigmaProp(false)
+    } else {
+        val ruleAgreed = bond.R8[Coll[Byte]].get == CONST_LIQUIDATION_HASH
+        // The bond's own test must accept an oracle box as old as the one accepted here, but not
+        // one far older: otherwise a breach could be cured at a price long out of date.
+        val covenantCover = borrower(12) >= floorBps && borrower(14) >= maxAge && borrower(14) <= 100000L &&
+            // At most ten times the lender's own limit.
+            borrower(14) <= maxAge * 10L
+
+        val pool = pools(0)
+        val price = pool.R4[Long].get
+        val epoch = pool.R5[Int].get
+        val created = pool.creationInfo._1.toLong
+        val fresh = created >= 0L && created <= HEIGHT.toLong && HEIGHT.toLong - created <= maxAge
+        // Collateral and debt are in hundredths of a nanoERG: nanoERG times 100, or raw SigUSD
+        // units times nanoERG per USD. SigUSD is always taken at one USD. Products are BigInt
+        // so that they cannot overflow a Long.
+        val collateral = bond.tokens.slice(1, bond.tokens.size)
+        val collateralUSD = collateral.fold(0L, { (a: Long, t: (Coll[Byte], Long)) =>
+            if (t._1 == sigUSD) a + t._2 else a
+        })
+        val collateralValue = (bond.value - lender(0)).toBigInt * 100L.toBigInt +
+            price.toBigInt * collateralUSD.toBigInt
+        val repayment = borrower(0)
+        val debtValue = if (repaysERG) repayment.toBigInt * 100L.toBigInt
+            else price.toBigInt * repayment.toBigInt
+        // Recording a breach pays the caller up to 0.5 ERG out of the bond, never leaving less
+        // than R9(0) + 1000000 nanoERG in it. When the debt or part of the collateral is in
+        // SigUSD, a price move can cause a breach, so that much extra cover is asked for. With
+        // both in ERG alone the price plays no part and nothing is added. The literal 500000000
+        // must equal CONST_RECORD_BOUNTY in FI_Standard_Bond.ergo.
+        val takeable = if (!repaysERG || collateralUSD > 0L)
+            max(0L, min(500000000L, bond.value - lender(0) - 1000000L))
+            else 0L
+        // Both sides are scaled by 10000 for the basis points, so a plain nanoERG amount is
+        // multiplied by 1000000 (100 * 10000). The fee reserve is added only for a new bond,
+        // where this lender pays it in.
+        val coverNow = fresh && price > 0L && epoch >= 0 && repayment > 0L &&
+            collateralValue * 10000L.toBigInt >= debtValue * floorBps.toBigInt +
+                (if (getVar[Int](2).isDefined) takeable else lender(0) + takeable).toBigInt * 1000000L.toBigInt &&
+            collateralValue * 10000L.toBigInt >= debtValue * borrower(12).toBigInt
+
+        sigmaProp(ruleAgreed && covenantCover && coverNow &&
+            (if (repaysERG) SELF.tokens.size == 0 else SELF.tokens.size == 1 && SELF.tokens(0)._1 == sigUSD))
+    }
+}

@@ -1,0 +1,220 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_CouponVault.ergo — the coupon pot of one bond
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // Holds the coupons (interest payments) that a borrower has paid on one bond and the lender
+    // has not yet collected. FI_Standard_Bond.ergo creates this box at the bond's first coupon
+    // payment and mints its NFT there; each later payment adds a coupon. Whoever holds the
+    // circulating unit of the bond asset can collect the coupons in it while the bond is live.
+    // When the bond is repaid or liquidated, the settlement box takes what is left;
+    // FI_Standard_Bond.ergo requires that until 1000000 blocks after the bond's start height.
+    // No path here returns a coupon to the borrower.
+    //
+    // The bond asset is a token with a supply of 3: the bond box keeps 2 units and 1 circulates.
+    //
+    // Box:
+    //   value      1000000 nanoERG that a claim leaves behind, plus, when the bond is repaid in
+    //              ERG, the uncollected coupons in nanoERG.
+    //   tokens(0)  the pot NFT, quantity 1. Its id is the id of the bond box spent by the first
+    //              coupon payment, and the bond's R4 names it from then on.
+    //   tokens(1)  only when the bond is repaid in a token: the uncollected coupons, in raw units
+    //              of the repayment token. Absent when there are none.
+    //   R4 Coll[Byte]  the bond asset id.
+    //   R5 Long        how many coupons have been claimed so far; starts at 0.
+    //   R6 Coll[Byte]  the repayment token id; empty when the bond is repaid in ERG.
+    //   R7 is never set. R4 and R6 never change; only a claim changes R5.
+    //
+    // Which path runs depends on the boxes in the transaction; there are no context variables.
+    // This pot's bond is recognised by three things: its tokens(0) is exactly 2 units of the bond
+    // asset, its R4 is the pot NFT id, and it is not at the ZC_Standard_BondVault.ergo script.
+    // The settlement box is an output at that script holding the 2 units as tokens(0).
+    //
+    // Settle (the bond is an input and the settlement box is an output):
+    //   inputs       this box and its bond.
+    //   outputs      the settlement box; the pot NFT is in no output.
+    //   data inputs  none read here.
+    //   Checked here: the NFT is burned, and the settlement box holds at least this pot's nanoERG
+    //   and repayment tokens. That they come on top of what the bond itself owes is checked by
+    //   FI_Standard_Bond.ergo for a repayment and by FI_Standard_Liquidation.ergo for a
+    //   liquidation.
+    //
+    // Carry (the bond is an input and is re-created, for example by a coupon payment):
+    //   inputs       this box and its bond.
+    //   outputs      one successor pot, beside the bond's own successor.
+    //   data inputs  none read here.
+    //   Checked here: the successor has the same script, NFT, R4, R5 and R6, and no less nanoERG
+    //   and no fewer repayment tokens. It is created at HEIGHT - 15 or later. The size of the
+    //   coupon being added is checked by FI_Standard_Bond.ergo.
+    //
+    // Claim (the bond is not an input):
+    //   inputs       this box, and the one box holding the circulating unit, called its home
+    //                below. No other unit of the bond asset may be spent.
+    //   outputs      one successor pot with only the NFT, 1000000 nanoERG (or the pot's value if
+    //                that is less) and R5 set to the bond's paid count; and the circulating unit.
+    //                Everything else in the pot is the payout.
+    //   data inputs  this pot's bond, exactly one. Its R9(3) is the number of coupons paid; its R6
+    //                and the rest of R9 give the schedule, maturity and cure deadline.
+    //   Checked here: a coupon was paid since the last claim, this pot is at least 16 blocks old,
+    //   the claim is outside the closed windows below, and the home is less than 1051200 blocks
+    //   old. Then, depending on the home's script:
+    //   - A single public key: its owner signs, and may send the payout and the unit anywhere.
+    //   - Any other script (such as FI_Standard_FractionalVault.ergo): no signature is asked
+    //     for here; the home is an input, so its own script decides who may send the claim.
+    //     One output must be at the same script with the same Coll[Byte] R4 and the unit, and hold
+    //     the home's nanoERG and repayment tokens plus the whole payout. The miner fee therefore
+    //     comes from other inputs.
+    //
+    // Claims are closed for a number of blocks before each of these heights. A claim spends the
+    // pot, so it would invalidate a borrower's pending payment that spends the same pot.
+    //   - The height at which the next unpaid coupon counts as missed: half the grace period, at
+    //     least 2 and at most 720 blocks.
+    //   - The cure deadline, while a covenant breach is open: half the cure window, at most 720
+    //     blocks. A breach is a recorded shortfall of collateral that the borrower has to cure.
+    //   - Maturity: 720 blocks.
+    // Once the bond can be liquidated these windows do not apply. The 16-block wait still does.
+    //
+    // Nuance: anyone can create a box at this script, so the genuine pot is the one whose NFT the
+    // bond's R4 names. A claim needs the live bond as a data input, so coupons in a pot that a
+    // late settlement left out can no longer be collected.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constant:
+    //   CONST_VAULT_HASH: Coll[Byte] — blake2b256 of the ZC_Standard_BondVault.ergo script.
+
+    val nft = SELF.tokens(0)._1
+    val asset = SELF.R4[Coll[Byte]].get
+    val claimed = SELF.R5[Long].get
+    val coin = SELF.R6[Coll[Byte]].get
+    // The nanoERG a claim leaves in the pot.
+    val floor = 1000000L
+
+    // Repayment tokens a box holds: 0 for an ERG bond, whose empty R6 is no token's id.
+    val coinIn = { (b: Box) =>
+        b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == coin) z + t._2 else z })
+    }
+    // Units of the bond asset a box holds.
+    val units = { (b: Box) =>
+        b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == asset) z + t._2 else z })
+    }
+    // Whether a box is this pot's bond. Only one box can hold 2 of the 3 units. The settlement
+    // box holds 2 as well, so the vault script is excluded. A box without R4 reads as the bond
+    // asset id, which is never the NFT id once the first guard below has passed.
+    val isBond = { (b: Box) =>
+        b.tokens.size > 0 && b.tokens(0)._1 == asset && b.tokens(0)._2 == 2L &&
+        blake2b256(b.propositionBytes) != CONST_VAULT_HASH &&
+        b.R4[Coll[Byte]].getOrElse(asset) == nft
+    }
+    val bondIns = INPUTS.filter(isBond)
+    val settling = OUTPUTS.exists { (p: Box) =>
+        blake2b256(p.propositionBytes) == CONST_VAULT_HASH && p.tokens.size > 0 &&
+        p.tokens(0)._1 == asset && p.tokens(0)._2 == 2L
+    }
+    // Units of the pot NFT in the outputs: 0 when it is burned.
+    val nftLeft = OUTPUTS.fold(0L, { (a: Long, b: Box) =>
+        val n = b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == nft) z + t._2 else z })
+        a + n
+    })
+    val nexts = OUTPUTS.filter { (b: Box) => b.tokens.size > 0 && b.tokens(0)._1 == nft }
+    // What every successor of the pot keeps: script, NFT, R4, R6, no R7, a recent creation height,
+    // and no token besides the NFT and the repayment token.
+    val shaped = { (n: Box) =>
+        n.propositionBytes == SELF.propositionBytes && n.tokens(0)._2 == 1L &&
+        n.R4[Coll[Byte]].get == asset && n.R6[Coll[Byte]].get == coin &&
+        n.R7[Coll[Byte]].isDefined == false &&
+        n.creationInfo._1 >= HEIGHT - 15 &&
+        (n.tokens.size == 1 || (n.tokens.size == 2 && coin.size > 0 && n.tokens(1)._1 == coin))
+    }
+
+    // A box whose first token is the bond asset its own R4 names, or that holds a third token,
+    // is not a pot and cannot be spent.
+    if (nft == asset || SELF.tokens.size > 2) {
+        sigmaProp(false)
+    } else if (bondIns.size == 1 && settling) {
+        // Settle: the NFT is burned, and the settlement box holds the pot's whole content.
+        sigmaProp(nftLeft == 0L && OUTPUTS.exists { (p: Box) =>
+            blake2b256(p.propositionBytes) == CONST_VAULT_HASH && p.tokens.size > 0 &&
+            p.tokens(0)._1 == asset && p.tokens(0)._2 == 2L &&
+            p.value >= SELF.value && coinIn(p) >= coinIn(SELF)
+        })
+    } else if (bondIns.size == 1) {
+        // Carry: the bond is re-created, and so is the pot, whole.
+        sigmaProp(nftLeft == 1L && nexts.size == 1 && nexts.exists { (n: Box) =>
+            shaped(n) && n.R5[Long].get == claimed &&
+            n.value >= SELF.value && coinIn(n) >= coinIn(SELF)
+        })
+    } else {
+        // Claim by the holder of the circulating unit, with the live bond as a data input.
+        val bonds = CONTEXT.dataInputs.filter(isBond)
+        // Units of the bond asset in the inputs and in the outputs; a claim needs 1 in each.
+        val shown = INPUTS.fold(0L, { (a: Long, b: Box) => a + units(b) })
+        val left = OUTPUTS.fold(0L, { (a: Long, b: Box) => a + units(b) })
+        val homes = INPUTS.filter { (b: Box) => units(b) == 1L }
+        // What stays in the pot, and the payout in nanoERG and in repayment tokens.
+        val kept = min(SELF.value, floor)
+        val payErg = SELF.value - kept
+        val payTok = coinIn(SELF)
+        // Whether bond d allows a claim now: it is liquidatable, or HEIGHT is outside the windows.
+        val open = { (d: Box) =>
+            val t = d.R6[Coll[Long]].get
+            val s = d.R9[Coll[Long]].get
+            val h = HEIGHT.toLong
+            // The schedule terms, limited to the same ranges as in FI_Standard_Bond.ergo.
+            val firstDue = s(1) + min(max(t(9), 0L), 1000000000L)
+            val step = min(max(t(10), 1L), 1000000000L)
+            val grace = min(max(t(11), 0L), 1000000000L)
+            val paid = s(3)
+            val count = t(8)
+            val maturity = s(2)
+            val deadline = s(5)
+            // Coupons missed so far: each is missed once its due height plus the grace is reached.
+            val missed = if (h < firstDue + grace) 0L
+                else min(count, (h - firstDue - grace) / step + 1L)
+            val liquidatable = h >= maturity || paid < missed || (deadline > 0L && h >= deadline)
+            // The next unpaid coupon's miss height, and the lengths of the first two windows.
+            val miss = firstDue + paid * step + grace
+            val q = max(2L, min(720L, grace / 2L))
+            val c = min(720L, t(13) / 2L)
+            liquidatable || !(
+                (paid < count && h >= miss - q && h < miss) ||
+                (deadline > 0L && h >= deadline - c && h < deadline) ||
+                (h >= maturity - 720L && h < maturity))
+        }
+        // Exactly one bond must be shown as a data input; with none the claim is refused.
+        sigmaProp(
+            bonds.size == 1 && shown == 1L && left == 1L && homes.size == 1 &&
+            nftLeft == 1L && nexts.size == 1 &&
+            bonds.exists { (d: Box) =>
+                val paidNow = d.R9[Coll[Long]].get(3)
+                // A coupon payment creates the pot at HEIGHT - 15 or later, so requiring an older
+                // pot means no coupon is collected in the block that paid it.
+                open(d) && paidNow > claimed && SELF.creationInfo._1 < HEIGHT - 15 &&
+                nexts.exists { (n: Box) =>
+                    shaped(n) && n.tokens.size == 1 && n.value == kept && n.R5[Long].get == paidNow
+                }
+            } &&
+            homes.exists { (h: Box) =>
+                val home = h.propositionBytes
+                // A single public key's script is 36 bytes: 0008cd, then the key.
+                val isKey = home.size == 36 && home.slice(0, 3) == fromBase16("0008cd")
+                // From 1051200 blocks of age a box can be spent for storage rent without its
+                // script running, so an older home would prove nothing about who is claiming.
+                h.creationInfo._1 > HEIGHT - 1051200 && (isKey || OUTPUTS.exists { (p: Box) =>
+                    p.propositionBytes == home && units(p) == 1L &&
+                    // Two pots cannot count the same output as their payout: at most one pot in
+                    // the inputs may have its circulating unit in this output.
+                    INPUTS.filter { (b: Box) =>
+                        b.propositionBytes == SELF.propositionBytes &&
+                        p.tokens.exists { (t: (Coll[Byte], Long)) =>
+                            t._1 == b.R4[Coll[Byte]].get && t._2 == 1L
+                        }
+                    }.size <= 1 &&
+                    p.R4[Coll[Byte]].get == h.R4[Coll[Byte]].get &&
+                    p.value >= h.value + payErg &&
+                    coinIn(p) >= coinIn(h) + payTok
+                })
+            }
+        )
+    }
+}
