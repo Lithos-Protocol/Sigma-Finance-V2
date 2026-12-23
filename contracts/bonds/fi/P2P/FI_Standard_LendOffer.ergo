@@ -1,248 +1,174 @@
 {
-    // FI_Standard_LendOffer.ergo - the lender's offer (a yield-curve bid) for FI bonds
+    //////////////////////////////////////////////////////////
+    // FI_Standard_LendOffer.ergo — a lender's standing offer to buy coupon bonds
+    //////////////////////////////////////////////////////////
     // Author: CannonQ (2026)
     //
-    // Holds a lender's capital and buys FI_Standard_Bond units that clear a simple-interest yield
-    // the lender sets per maturity: new ones, by filling an FI_Standard_Order, and existing ones,
-    // from any ask that follows the ask convention below (ZC_Standard_SaleOrder, or a later one).
-    // Any batcher matches the offer, for the fee the offer itself sets, and the bond unit is
-    // delivered to the owner script.
-    // It is ZC_Standard_LendOffer read against the FI bond's registers, with the lender's bounds
-    // on the coupon schedule in R7. It buys whole bond units only, never shares, and refuses an
-    // owner equal to this market's share mint. Nothing here touches coupons: the bond pays them
-    // into its own coupon pool.
+    // A lender creates this box with capital in one asset, ERG or a token, and the yield they
+    // want at each maturity. Anyone (called the batcher below) may then use the capital to buy
+    // a bond for the lender, for a fee the offer itself sets. A bond is a loan in an
+    // FI_Standard_Bond box: its asset has 3 units, 2 stay in that box and the third belongs to
+    // the lender. This offer buys that third unit, either by funding a new loan
+    // (FI_Standard_Order or FI_Standard_PricedOrder, "the order" below) or from someone who
+    // already holds it. The unit goes to the owner script, and what is left of the capital
+    // stays in a new copy of this box.
     //
-    // CONSTANTS (one offer address per repayment asset, under one shared template)
-    // CONST_REPAYMENT_TOKEN: Coll[Byte] - the asset lent and repaid; EMPTY for ERG
-    // CONST_ORDER_HASH: Coll[Byte] - blake2b256 of the FI_Standard_Order tree for that asset
-    // CONST_BOND_HASH: Coll[Byte] - blake2b256 of the FI_Standard_Bond tree for that asset
-    // CONST_MINT_HASH: Coll[Byte] - blake2b256 of the FI_Standard_FractionalMint tree for that
-    //   asset; the owner hash R4 may not equal it
-    // There is no priced-order hash. No ask script is pinned.
-    // Deploy-time couplings: CONST_ORDER_HASH must name the order compiled with this
-    // CONST_BOND_HASH and CONST_REPAYMENT_TOKEN (only an existing bond is checked against
-    // CONST_BOND_HASH here); CONST_MINT_HASH must come from the mint as finally compiled.
+    // Box:
+    //   value   ERG offer: the capital, in nanoERG. Token offer: nanoERG for box minimums and
+    //           for the fee reserve of new bonds.
+    //   tokens  ERG offer: none. Token offer: one entry, the repayment token; the capital.
+    //   R4 Coll[Byte]  blake2b256 of the owner script, which receives the units and may cancel.
+    //   R5 Coll[Long]  the terms:
+    //     0  minimum yield, in basis points of simple interest per 262800 blocks
+    //     1  fewest and 2 most blocks the bond may have left to maturity
+    //     3  nanoERG the refunder may keep after expiry; on an ERG offer also the batcher's
+    //        fee for each fill. At least 100000000 for any fill.
+    //     4  fee reserve a new bond must carry in its R9(0), exact, nanoERG
+    //     5  not read here; FI_Standard_ERG_SigUSD_CollateralPolicy reads it as the lowest
+    //        collateral value, in basis points of the repayment
+    //     6  expiry height: fills stop and refunds open at this height
+    //     7  lowest price of one fill, raw units of the repayment asset
+    //     8  not read here; the same policy reads it as the greatest oracle age, in blocks
+    //     9  discount: the price plus the batcher fee stays at least this many basis points
+    //        below the repayment
+    //     10 blocks of the bond's call protection (the time in which it restricts early
+    //        repayment) that must still remain; 0 asks for none
+    //     Token offers only:
+    //     11 original capital, raw token units
+    //     12 original nanoERG budget for everything the fills take from the value
+    //     13 smallest fill, price plus fee, in basis points of R5(11), 100 to 10000
+    //     14 original budget for batcher fees, raw token units, taken from the capital
+    //     Then, from index 11 (ERG) or 15 (token), 0 to 20 points of a yield curve, each a
+    //     pair: yield in basis points, blocks left to maturity (rising from point to point).
+    //   R6 Coll[Byte]  blake2b256 of the collateral policy, an expression this script runs
+    //                  with itself as SELF. A continuation appends the id of the offer it
+    //                  replaces, so R6 is 32 or 64 bytes.
+    //   R7 Coll[Long]  limits on the bond's coupon schedule, exactly 5 values:
+    //     0  smallest coupon, raw units of the repayment asset
+    //     1  fewest coupons, at least 1
+    //     2  most blocks between two coupon due heights (the collateral ratio can be tested
+    //        from each), and from the last of them to maturity
+    //     3  longest grace after a coupon's due height, in blocks
+    //     4  longest time to cure a breach of the collateral ratio, in blocks
     //
-    // CAPITAL
-    // ERG offer: the box value, no tokens. Token offer: tokens(0) = (repayment token, amount), and
-    // the box value pays fees and box minimums.
+    // Fund a new bond (anyone, before expiry):
+    //   inputs       INPUTS(0) the order; this box.
+    //   outputs      OUTPUTS(0) the delivery: 1 unit, at the owner script;
+    //                OUTPUTS(1) the new FI_Standard_Bond;
+    //                OUTPUTS(2) the principal, paid to the borrower as the order requires;
+    //                the continuation of this box, at the index in context var 0.
+    //   data inputs  none read here; FI_Standard_ERG_SigUSD_CollateralPolicy reads an oracle.
+    //   context vars 0 Int continuation index; 1 Coll[Byte] the serialized policy expression.
+    //                Vars 2 and 3 must be absent.
+    //   Checked here: the order's script hash and age, that the unit is the asset the order
+    //   mints, that the loan is in this offer's asset, the bond's fee reserve, and the checks
+    //   common to every fill below. The price is the principal. The order's own script checks
+    //   the rest of the bond.
     //
-    // REGISTERS (R4 to R7, all present; a fill's continuation copies R4, R5, R7, resets R6, has
-    // no R8 or later register and is created at HEIGHT - 999 or later)
-    // R4: Coll[Byte] - blake2b256 of the owner script: may cancel, receives the bond unit
-    // R5: Coll[Long] - terms, at ZC_Standard_LendOffer's indices: 11 for ERG or 15 for a token
-    //   offer, then the yield curve.
-    //   0 minimum yield, basis points of simple interest per 262800 blocks (one year of 2-minute
-    //     blocks), >= 0. The yield required at any maturity is never below it. With no curve
-    //     points it is the offer's one yield at every maturity.
-    //   1 minimum and 2 maximum blocks left to maturity
-    //   3 ERG batcher fee per fill, and expiry refund fee for either market, nanoERG. A fill
-    //     needs at least 100000000 (0.1 ERG); an offer below it never fills, and its owner cancels
-    //     it or anyone refunds it after expiry.
-    //   4 lender fee reserve to put in a NEW bond (bond R9(0)), nanoERG, exact; the FI order
-    //     refuses a bond born with less than 100000000
-    //   5 collateral floor in basis points of the repayment, and 8 maximum oracle age in
-    //     blocks: read only by the collateral policy expression
-    //   6 expiry height; fills require HEIGHT < expiry, and from then on anyone may refund
-    //   7 minimum price of one fill, in raw units of the repayment asset (see LIMITS for small
-    //     loans)
-    //   9 and 10 are not read (in ZC_Standard_LendOffer they bound share purchases)
-    //   Token offers additionally commit (unchanged through every continuation):
-    //   11 original capital, raw token units, positive
-    //   12 original total ERG spending budget, excluding 1000000 plus the expiry refund fee
-    //   13 minimum fill, basis points of ORIGINAL capital, 100..10000 (at least 1%)
-    //   14 original batcher reward budget, positive and below the total spending budget
-    //   A token fill pays floor(R5(14) * price / R5(11)), never rounded up to the fee floor: a
-    //   fee so calculated below 100000000 rejects the fill. Total ERG outflow, including box
-    //   funding and new-bond reserve, is at most floor(R5(12) * price / R5(11)). Splitting cannot
-    //   increase either allowance. The continuation retains 1000000 plus the expiry refund fee.
-    //   Then the yield curve, from index 11 (ERG) or 15 (token): 0 to 20 points, each two values
-    //   (yield bps, blocks left to maturity). Blocks left strictly increase from point to point.
-    // R6: Coll[Byte] - policy hash (32 bytes), optionally followed by the predecessor offer id
-    //   (32 bytes). Every fill's continuation must set that suffix to SELF.id. The policy is an
-    //   expression supplied in context var 1 and run with this offer as SELF; it is the whole
-    //   collateral decision. FI_Standard_ERG_SigUSD_CollateralPolicy is one: it reads R5(5) and
-    //   R5(8), requires the bond's agreed liquidation expression, a covenant ratio R6(12) at or
-    //   above the floor and an oracle age R6(14) at or above R5(8), and collateral worth, now, the
-    //   floor plus a new bond's fee reserve plus (when the cover moves with the price) one Record
-    //   bounty, and at least the bond's own ratio.
-    // R7: Coll[Long] - bounds on the bond's coupon schedule, exactly 5 values:
-    //   0 minimum coupon, raw units of the repayment asset: bond R6(7) >= it
-    //   1 minimum coupon count, >= 1: bond R6(8) >= it. With no coupon there is no checkpoint,
-    //     and the covenant is never tested.
-    //   2 maximum gap in blocks between covenant tests: start to first due height (R6(9)), the
-    //     period R6(10), and the last recordable checkpoint (below) to maturity must each be at
-    //     most this. With no recordable checkpoint the gap is the bond's whole life.
-    //   3 maximum grace: bond R6(11) <= it
-    //   4 maximum cure window: bond R6(13) <= it
-    //   Every bond bought here has the grace no longer than the period, R6(11) <= R6(10): the FI
-    //   order requires it whenever there are coupons, and R7(1) >= 1 means there are. With one
-    //   coupon the period still counts: it must lie between the grace and R7(2).
+    // Buy an existing unit (anyone, before expiry):
+    //   inputs       the ask, a box selling the unit, such as ZC_Standard_SaleOrder or
+    //                ZC_Standard_PricedAsk; this box.
+    //   outputs      the delivery, at the owner script with an empty R4; the payout to the
+    //                seller; the continuation of this box.
+    //   data inputs  the live FI_Standard_Bond, and whatever the policy reads.
+    //   context vars 0 and 1 as above; 2 Int ask input index; 3 Int bond data-input index;
+    //                4 Coll[Byte] the serialized order box whose id is the bond asset;
+    //                5 Int delivery index; 7 Int payout index.
+    //   Checked here: the payout goes to the script hash in the ask's R4, names the ask in its
+    //   own R4 and states 1 unit in its R5; the seller is not this offer's owner; the asset
+    //   came from an order; the bond holds its 2 units, is in this offer's asset and cannot be
+    //   liquidated now; and the checks common to every fill. No ask script is pinned and the
+    //   asking price is not read: the price is whatever the payout holds.
     //
-    // RECORDABLE CHECKPOINTS
-    // Checkpoint k is coupon k's due height, start + R6(9) + k * R6(10). The bond accepts Record
-    // breach (opening a breach when its covenant expression finds the collateral below the
-    // ratio) from a checkpoint to checkpoint + grace, only below maturity - 720, and not in its
-    // quiet zone: the last max(2, min(720, grace / 2)) blocks before the next unpaid coupon's
-    // miss height (due + grace). The last recordable checkpoint counted here is the last one
-    // whose window closes by maturity - 721 (due + grace <= maturity - 721). The FI order gives
-    // every covenant bond a grace of at least 30, so no quiet zone covers its due heights, and
-    // puts the first due height at or after the fill, so each such checkpoint can be recorded
-    // at its own due height unless the bond is liquidatable or a breach is already open. The
-    // gaps R7(2) bounds are therefore the gaps between tests.
+    // Common to every fill:
+    //   - The coupon schedule is inside R7, no coupon has been paid ahead of its due height,
+    //     and the maturity and call protection are inside R5.
+    //   - The yield, counted on the price plus the batcher fee, is at least what the curve asks
+    //     for the blocks left: a straight line between points, the end point's yield outside
+    //     them, and never below R5(0).
+    //   - The delivery holds the unit alone, with at least 1000000 nanoERG, and names this box
+    //     in R7. The owner script may not be FI_Standard_FractionalMint.
+    //   - Only the price, the batcher fee, 1000000 nanoERG for the delivery, a new bond's fee
+    //     reserve and, beside a token price, at most 1000000 nanoERG leave this box. The
+    //     continuation keeps the script, R4, R5 and R7.
+    //   - The delivery and the continuation are stamped fewer than 1000 blocks before HEIGHT.
+    //   - The collateral policy passes. It alone judges the collateral.
     //
-    // THE YIELD CURVE
-    // The yield required for a bond with D blocks left is the curve's yield at D, and never less
-    // than R5(0). Between two neighbouring points it falls on the straight line joining them;
-    // below the first point it is the first point's yield, above the last the last's. R5(1) and
-    // R5(2) still decide which maturities are bought at all. With no points the yield is R5(0).
-    // On a segment from (y1, D1) to (y2, D2) the yield is Y / L, with L = D2 - D1 and
-    // Y = y1 * L + (y2 - y1) * (D - D1), so the test below multiplies through by L: no division,
-    // no rounding. A flat yield has L = 1. A curve with points out of order is refused.
+    // Refund after expiry (anyone, from height R5(6)):
+    //   inputs       this box.
+    //   outputs      one box at the owner script, at the index in context var 0, with every
+    //                token and the value less R5(3) at most, or the whole value if less than
+    //                1000000 nanoERG would remain. Its R4 is this box's id, it has no R5, and it
+    //                is stamped fewer than 1000 blocks before HEIGHT.
+    //   data inputs  none.
     //
-    // THE YIELD TEST (for one whole bond unit)
-    // Paying price P now for repayment R at maturity, with D blocks left, must satisfy
-    //   R * 10000 * 262800 * L >= P * (10000 * 262800 * L + Y * D).
-    // R is the bond's R6(0); coupons are not counted. D is the bond's maturity R9(2) less HEIGHT
-    // and must be above 0. P is the principal of a new bond or what the seller's payout holds.
-    // For an ERG offer P includes the batcher fee, so the yield is net of it; a token offer pays
-    // that fee in nanoERG outside the test.
+    // Cancel (the owner, at any height):
+    //   inputs       this box, and another box at the owner script that is under 1051200
+    //                blocks old.
+    //   outputs      one box as in the refund, but with at least the whole value.
+    //   data inputs  none.
+    //   While such an owner box is among the inputs, this is the only path open.
     //
-    // CONTEXT VARS
-    // 0 Int continuation index, or the refund index after expiry (every path but cancel). A fill
-    // also needs 1 Coll[Byte] the collateral policy expression.
-    // Buying from an ask also needs: 2 Int ask input index; 3 Int data-input index of the bond's
-    // state box; 4 Coll[Byte] the serialized order box that minted the bond asset; 5 Int delivery
-    // output index; 7 Int the seller's payout output index. The absence of var 2 selects a
-    // new-bond fill, which also requires var 3 absent. Var 6 is not read.
-    //
-    // THE ASK CONVENTION (what this offer expects of the box at var 2, whatever its script)
-    // tokens(0) is the token for sale. R4: Coll[Byte] is blake2b256 of the seller script. A fill
-    // pays one payout box at the seller script with R4 = the ask's box id and R5: Long = the raw
-    // units it pays for, holding the payment: its nanoERG for an ERG price, its tokens(0) for a
-    // token price. The ask's own script must enforce that R5; ZC_Standard_SaleOrder does.
-    // The offer's price is whatever that payout holds: it never reads the ask's price. It
-    // requires the payout's R5 to be 1, the unit delivered here, and the payout to be neither
-    // the continuation nor the delivery. Only one unit of a bond asset circulates (the bond
-    // holds the other 2), so the ask cannot have sold more than that unit, and anything above
-    // the ask's own price reaches the seller, not the batcher.
-    //
-    // NEW BOND (var 2 absent)
-    // INPUTS(0) is an FI_Standard_Order (CONST_ORDER_HASH), whose own script validates the bond
-    // at OUTPUTS(1) and pays the borrower at OUTPUTS(2). OUTPUTS(0) is the delivery. Checked
-    // here: the order box was created fewer than 1051200 blocks before HEIGHT (an older box can
-    // be spent under storage rent without its script running), the bond asset is the order's
-    // id, the delivery holds 1 unit of it, the bond's principal is this offer's asset, and the
-    // bond's fee reserve R9(0) equals R5(4). That order only lends in the repayment asset alone
-    // (a token loan carries at most 1000000 nanoERG beside it), so the principal is the price
-    // with no further check: bond R6(1) nanoERG for ERG, the amount of the R7 principal token for
-    // a token.
-    //
-    // EXISTING BOND (var 2 present)
-    // The ask sells one unit of asset X and is paid through its payout.
-    // Origin: var 4 hashes to X, so it is the box whose spending minted X, its script is the
-    //   FI order, and it was created fewer than 1051200 blocks before HEIGHT. Since it was spent
-    //   before HEIGHT, its script ran, which proves X was minted by the order's rules: supply 3,
-    //   2 locked in the bond. So an offer cannot buy a bond whose origin order is 1051200 or more
-    //   blocks old.
-    // State: the data input holds 2 units of X under CONST_BOND_HASH, so it is the live bond and
-    //   its registers are the terms; its principal must be this offer's asset. A settled bond (the
-    //   vault holds the 2 units) is not bought.
-    // Not liquidatable, as the bond counts it: at least as many coupons paid, R9(3), as missed
-    //   (coupon k is missed from its due height plus the grace), and no open breach at or past
-    //   its deadline R9(5). Maturity is excluded by the yield test's D > 0.
-    // No fee reserve leaves the offer on this path.
-    //
-    // DELIVERY
-    // A box at the owner script holding only (X, 1), at least 1000000 nanoERG, R7 = SELF.id,
-    // created at HEIGHT - 999 or later. The owner hash may not be CONST_MINT_HASH.
-    // On a new-bond fill it is OUTPUTS(0), which the FI order also requires to carry the EIP-4
-    // name and description in R4 and R5 and the decimals "0" in R6.
-    //
-    // WHAT MAY LEAVE THE BOX
-    // The price, the batcher fee, the delivery funding, a new bond's fee reserve, and at most
-    // 1000000 nanoERG of box minimum on a token offer. Everything else stays in the continuation.
-    // The delivery and continuation are tagged with SELF.id, so independent offers may fill in
-    // one transaction. Neither output can satisfy another offer. Additional inputs and
-    // independent matches are allowed.
-    //
-    // EXPIRY REFUND (anyone, once HEIGHT >= R5(6))
-    // Var 0 names the refund: at the owner script, R4 = this box's id, no R5, created at
-    // HEIGHT - 999 or later, every token of this box, and at least this value less R5(3). It
-    // reads only R4 and R5 (whose length must still be valid), so it works whatever R6 and R7
-    // hold. Several offers may be refunded in one
-    // transaction, each to its own tagged output.
-    //
-    // CANCEL
-    // Any other input whose script hashes to R4, created fewer than 1051200 blocks before HEIGHT
-    // (an older box can be spent under storage rent without its script running), releases this
-    // box at any height, unchecked.
-    //
-    // OWNER SCRIPTS
-    // The owner script must be one that only its owner can spend in every instance: P2PK,
-    // multisig, or a contract whose keys are compiled-in constants. Anyone can create a box at a
-    // script that reads its authority from its own registers, so naming one lets anyone cancel
-    // this offer and take everything it holds, and take a delivery, whose registers other than
-    // R7 the batcher writes. FI_Standard_FractionalMint and FI_Standard_FractionalVault can be
-    // instantiated by anyone and must never be the owner hash. Builders should refuse any other
-    // kind of owner script.
-    //
-    // LIMITS
-    // - Best execution is not enforced. The offer never does worse than its terms, but a batcher
-    //   chooses which ask it meets.
-    // - The covenant is tested at coupon checkpoints only: R7(2) bounds the gap between tests,
-    //   not how far the collateral can fall within one.
-    // - The bounds apply to the schedule as written: an existing bond is judged on its whole
-    //   coupon count, whatever it has already paid, and its coupons are not counted in the yield.
-    // - Settled bonds and shares are not bought: only whole units of a live bond.
-    // - A fill always leaves a continuation; dust left in it comes back by cancelling or at expiry.
-    // - A purchase is judged at the payout's whole value. One priced below the minimum box value
-    //   in nanoERG is therefore judged at that minimum.
-    // - No bond whose origin order is 1051200 or more blocks old can be bought, new or existing.
-    // - Small loans whose cover moves with the oracle price: one recorded breach takes up to
-    //   0.5 ERG from the collateral, so the lender can be left with less than the repayment when
-    //   (ratio - 100%) x repayment is under 0.5 ERG. The protection is the minimum fill R5(7):
-    //   keep it above 0.5 ERG / (floor - 100%) worth of the repayment asset (about 1.67 ERG at
-    //   a 130% floor, 1 ERG at 150%).
-    //   That bounds the repayment only. To stay whole on the fee reserve R5(4) as well when someone
-    //   else liquidates, use (0.5 ERG + R5(4)) / (floor - 100%), plus the batcher fee on a token
-    //   offer. On a SigUSD offer convert at the highest ERG price expected before the expiry.
-    // - A bond's 0.01 ERG Refresh bounty is paid only from maturity on; on a bond box older than
-    //   525600 blocks it can be taken in the maturity block, outside the policy's allowance.
-    // - The collateral policy values collateral at one oracle pool box; see
-    //   FI_Standard_ERG_SigUSD_CollateralPolicy.
-    // - This box has no refresh path. Left 1051200 blocks it can be spent under storage rent,
-    //   and taken whole if its value does not cover the fee; set the expiry well before that.
+    // Nuance: a box at the owner script is all a cancel asks for, so that script must be one
+    // only the owner can spend from, such as a key or a multisig. If R5 has a wrong length, only
+    // a cancel can spend this box. The batcher chooses which bond to buy and, on a
+    // FI_Standard_PricedOrder, how far above the order's least principal to pay; the terms
+    // here only set the worst deal the lender accepts.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constants, one set per repayment asset:
+    //   CONST_REPAYMENT_TOKEN: Coll[Byte] — id of the token lent and repaid; empty for ERG
+    //   CONST_ORDER_HASH: Coll[Byte] — blake2b256 of the FI_Standard_Order script
+    //   CONST_PRICED_ORDER_HASH: Coll[Byte] — blake2b256 of the FI_Standard_PricedOrder script
+    //   CONST_BOND_HASH: Coll[Byte] — blake2b256 of the FI_Standard_Bond script
+    //   CONST_MINT_HASH: Coll[Byte] — blake2b256 of the FI_Standard_FractionalMint script
+    // The two orders must be compiled for the same repayment token and the same bond script.
 
     val ownerHash = SELF.R4[Coll[Byte]].get
+    // The owner authorizes a cancel by spending another box of theirs. That box must be under
+    // 1051200 blocks old: from that age a box can be spent under the storage-rent rule without
+    // its script running, so it would prove nothing.
     val ownerAuth = INPUTS.exists { (b: Box) =>
         b.id != SELF.id && blake2b256(b.propositionBytes) == ownerHash &&
         b.creationInfo._1 > HEIGHT - 1051200
     }
 
     if (ownerAuth) {
-        sigmaProp(true)
+        // Cancel: the whole box goes back to the owner script. The refund names this box in R4,
+        // so one output cannot serve as the refund of two offers.
+        val cancelIndex = getVar[Int](0).get
+        sigmaProp(OUTPUTS.slice(cancelIndex, cancelIndex + 1).exists { (back: Box) =>
+            blake2b256(back.propositionBytes) == ownerHash &&
+            back.R4[Coll[Byte]].get == SELF.id &&
+            back.creationInfo._1 > HEIGHT - 1000 &&
+            back.R5[Coll[Byte]].isDefined == false &&
+            back.value >= SELF.value &&
+            back.tokens == SELF.tokens
+        })
     } else {
         val terms = SELF.R5[Coll[Long]].get
         val nextIndex = getVar[Int](0).get
-        // Taken from the box so the compiler cannot fold the constant into the template.
+        // The empty collection is taken from the box rather than written as a literal, so that
+        // the comparison is not folded away when the script is compiled.
         val lendsERG = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
-        // Where the yield curve starts: after the fixed terms of this market.
+        // Where the yield curve starts: after the fixed terms.
         val base = if (lendsERG) 11 else 15
 
         if (terms.size < base || terms.size > base + 40 || (terms.size - base) % 2 != 0 ||
             nextIndex < 0 || nextIndex >= OUTPUTS.size) {
             sigmaProp(false)
         } else if (HEIGHT.toLong >= terms(6)) {
-            // Expiry refund, by anyone: everything goes back to the owner, less the fee R5(3).
+            // Expiry refund, by anyone: everything goes back to the owner, less at most R5(3).
             val refund = OUTPUTS(nextIndex)
             sigmaProp(
+                terms(3) >= 0L &&
                 blake2b256(refund.propositionBytes) == ownerHash &&
                 refund.R4[Coll[Byte]].get == SELF.id &&
                 refund.creationInfo._1 > HEIGHT - 1000 &&
                 refund.R5[Coll[Byte]].isDefined == false &&
                 refund.tokens == SELF.tokens &&
-                refund.value >= SELF.value - terms(3)
+                (if (terms(3) <= SELF.value - 1000000L) refund.value >= SELF.value - terms(3)
+                 else refund.value >= SELF.value)
             )
         } else {
             // R6 and R7 are read only here, so a box with either malformed still refunds.
@@ -254,13 +180,20 @@
             } else {
                 val next = OUTPUTS(nextIndex)
                 val saleIndex = getVar[Int](2)
+                // With no ask named, the fill funds a new bond.
                 val primary = !saleIndex.isDefined
 
                 val bond = if (primary) OUTPUTS(1) else CONTEXT.dataInputs(getVar[Int](3).get)
                 val unit = if (primary) OUTPUTS(0) else OUTPUTS(getVar[Int](5).get)
                 val asset = bond.tokens(0)._1
+                // The bond's terms, R6: 0 repayment, 1 principal in nanoERG, 7 coupon, 8 coupon
+                // count, 9 blocks from start to the first due height, 10 period between due
+                // heights, 11 grace, 13 cure window, 15 call protection (optional).
                 val borrower = bond.R6[Coll[Long]].get
+                // The bond's state, R9: 0 fee reserve, 1 start height, 2 maturity height, 3
+                // coupons paid, 5 deadline of an open breach (0 when there is none).
                 val lender = bond.R9[Coll[Long]].get
+                // The principal tokens: none for an ERG loan.
                 val principalTokens = bond.R7[Coll[(Coll[Byte], Long)]].get
                 // The token delivered and how many raw units of it: exactly 1 bond unit.
                 val traded = unit.tokens(0)._1
@@ -279,6 +212,8 @@
                     } else 0L
                 }
 
+                // An ERG offer pays R5(3) for each fill. A token offer pays the share of its fee
+                // budget that the price is of the original capital, rounded down.
                 val batcherFee = if (lendsERG) terms(3)
                     else if (terms(11) > 0L && terms(14) > 0L && price > 0L && price <= terms(11)) {
                         (terms(14).toBigInt * price.toBigInt / terms(11).toBigInt).toLong
@@ -288,13 +223,20 @@
                     // The order lends in the repayment asset alone, so its principal is the price.
                     val order = INPUTS(0)
                     !(getVar[Int](3).isDefined) &&
-                    blake2b256(order.propositionBytes) == CONST_ORDER_HASH &&
+                    (blake2b256(order.propositionBytes) == CONST_ORDER_HASH ||
+                     blake2b256(order.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
+                    // Under the storage-rent age, so the order's own script ran.
                     HEIGHT.toLong - order.creationInfo._1.toLong < 1051200L &&
+                    // Still under that age at the bond's maturity: buying an existing unit asks
+                    // the same below, so this test does not stand in the way of selling this
+                    // unit to such an offer until then.
+                    HEIGHT.toLong - order.creationInfo._1.toLong + (lender(2) - HEIGHT.toLong) < 1051200L &&
                     asset == order.id && traded == asset && units == 1L &&
                     (if (lendsERG) principalTokens.size == 0
                         else principalTokens.size == 1 && principalTokens.forall { (t: (Coll[Byte], Long)) =>
                             t._1 == CONST_REPAYMENT_TOKEN
                         }) &&
+                    // This reserve is paid from the offer, so it is exactly what the lender set.
                     lender(0) == terms(4)
                 } else {
                     val sale = INPUTS(saleIndex.get)
@@ -302,57 +244,72 @@
                     val payout = OUTPUTS(payoutIndex)
                     val originBytes = getVar[Coll[Byte]](4).get
                     val origin = Global.deserializeTo[Box](originBytes)
-                    // The ask convention. No ask script is pinned: the payout goes to the seller
-                    // the ask names, is tagged with the ask, and pays for exactly the unit
-                    // delivered. Then the origin order, the live state box, and the bond's own
-                    // liquidatable test.
+                    // The payout goes to the seller the ask names, is tagged with the ask's id,
+                    // and pays for exactly the unit delivered. The ask's own price is not read.
                     sale.id != SELF.id &&
                     sale.tokens.size > 0 && sale.tokens(0)._1 == traded &&
                     traded == asset && units == 1L &&
                     blake2b256(payout.propositionBytes) == sale.R4[Coll[Byte]].get &&
+                    // Not the owner's own listing: they would pay a fee for a unit they already
+                    // had.
+                    sale.R4[Coll[Byte]].get != ownerHash &&
                     payout.R4[Coll[Byte]].get == sale.id &&
                     payout.R5[Long].get == units &&
                     payoutIndex != nextIndex && payoutIndex != getVar[Int](5).get &&
+                    // A token's id is the id of the first input of the transaction that minted
+                    // it, so the box in var 4 is the one that minted this asset, and it was an
+                    // order.
                     blake2b256(originBytes) == asset &&
-                    blake2b256(origin.propositionBytes) == CONST_ORDER_HASH &&
-                    HEIGHT.toLong - origin.creationInfo._1.toLong < 1051200L &&
+                    (blake2b256(origin.propositionBytes) == CONST_ORDER_HASH ||
+                     blake2b256(origin.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
+                    // Under the storage-rent age even at maturity, and termsValid puts maturity
+                    // above HEIGHT, so it was younger still when it was spent, and its script
+                    // ran.
+                    lender(2) - origin.creationInfo._1.toLong < 1051200L &&
                     blake2b256(bond.propositionBytes) == CONST_BOND_HASH &&
                     (if (lendsERG) principalTokens.size == 0
                         else principalTokens.size == 1 && principalTokens.forall { (t: (Coll[Byte], Long)) =>
                             t._1 == CONST_REPAYMENT_TOKEN
                         }) &&
+                    // The bond is live: after a settlement the 2 units are at another script.
                     bond.tokens(0)._2 == 2L &&
                     // Not liquidatable, as the bond counts it: at least as many coupons paid as
-                    // missed, and no open breach at or past its deadline.
+                    // missed (a coupon is missed once its grace has run out), and no open breach
+                    // at or past its deadline.
                     lender(3) >= (if (HEIGHT.toLong < lender(1) + borrower(9) + borrower(11)) 0L
                         else min(borrower(8), (HEIGHT.toLong - lender(1) - borrower(9) - borrower(11)) / borrower(10) + 1L)) &&
                     (lender(5) == 0L || HEIGHT.toLong < lender(5))
                 }
 
-                // The schedule, as the bond counts it, inside the lender's bounds. The bond is one
-                // the FI order created, which keeps its terms in the bond's clamps and every
-                // coupon due before maturity, so nothing here overflows or divides by zero.
+                // The coupon schedule against the lender's limits in R7. The orders require a
+                // period of at least 1 block, so the divisions by it are safe.
                 val count = borrower(8)
                 val period = borrower(10)
                 val firstDue = lender(1) + borrower(9)
-                // The last checkpoint whose window (due + grace) closes by maturity - 721 is the
-                // last counted as tested; with the grace no longer than the period (the FI order's
-                // rule) it can be recorded at its due height. With none, the gap runs from start.
+                // The bond tests its collateral ratio from a coupon's due height until the grace
+                // after it ends, and only below maturity - 720. The last due height whose whole
+                // grace fits before that counts as the last test. If none fits, the untested gap
+                // is the bond's whole life.
                 val recordable = lender(2) - 721L - firstDue - borrower(11)
                 val lastTested = if (recordable < 0L) lender(1)
                     else firstDue + min(count - 1L, recordable / period) * period
                 val scheduleValid =
                     bounds(1) >= 1L && count >= bounds(1) && borrower(7) >= bounds(0) &&
-                    borrower(9) <= bounds(2) && period <= bounds(2) && lender(2) - lastTested <= bounds(2) &&
-                    borrower(11) <= bounds(3) && borrower(13) <= bounds(4)
+                    borrower(9) <= period && period <= bounds(2) && lender(2) - lastTested <= bounds(2) &&
+                    borrower(11) <= bounds(3) && borrower(13) <= bounds(4) &&
+                    // No coupon paid ahead: the last one paid is already due.
+                    HEIGHT.toLong >= firstDue + (lender(3) - 1L) * period &&
+                    // The call protection still has at least R5(10) blocks to run; 0 asks for
+                    // none.
+                    (terms(10) == 0L || lender(1) + borrower.getOrElse(15, 0L) >= HEIGHT.toLong + terms(10))
 
-                // Fills run only before the expiry, R5(6); from then on this box can only be
-                // refunded or cancelled.
+                // Blocks left to maturity. Fills run only before the expiry R5(6).
                 val remaining = lender(2) - HEIGHT.toLong
                 val year = 2628000000L.toBigInt // 10000 basis points * 262800 blocks
-                val cost = if (lendsERG) price + batcherFee else price
+                val cost = price + batcherFee
 
-                // The yield curve: points of (yield bps, blocks left) after the fixed terms.
+                // The yield curve: points of (yield in basis points, blocks left) after the
+                // fixed terms.
                 val curve = terms.slice(base, terms.size)
                 val points = curve.size / 2
                 // Blocks left strictly increase from point to point (odd positions hold them).
@@ -360,8 +317,8 @@
                 // How many points lie at or below the bond's blocks left: the segment it falls on.
                 val below = curve.indices.filter { (j: Int) => j % 2 == 1 && curve(j) <= remaining }.size
                 val flat = points == 0 || below == 0 || below == points
-                // The required yield as rate / span, exactly. Flat ends and an empty curve have
-                // span 1.
+                // The required yield is rate / span, kept as a fraction so that nothing is
+                // rounded. Between two points it lies on the straight line joining them.
                 val span = if (flat) 1L.toBigInt else (curve(2 * below + 1) - curve(2 * below - 1)).toBigInt
                 val rate = if (points == 0) {
                     terms(0).toBigInt
@@ -374,14 +331,23 @@
                     curve(low).toBigInt * span +
                         (curve(low + 2).toBigInt - curve(low).toBigInt) * (remaining - curve(low + 1)).toBigInt
                 }
+                // Never below the minimum yield R5(0).
                 val floorRate = terms(0).toBigInt * span
                 val required = if (rate < floorRate) floorRate else rate
 
+                // The most the unit can still pay: the repayment and every unpaid coupon.
+                val owed = borrower(0).toBigInt + borrower(7).toBigInt * (borrower(8) - lender(3)).toBigInt
+
                 val termsValid =
-                    terms(0) >= 0L && batcherFee >= 100000000L && ordered &&
+                    terms(0) >= 0L && (if (lendsERG) batcherFee >= 100000000L else batcherFee >= 1L) && ordered &&
                     remaining > 0L && remaining >= terms(1) && remaining <= terms(2) &&
                     price > 0L && price >= terms(7) &&
-                    borrower(0).toBigInt * year * span >=
+                    // Price plus fee is never more than the repayment, less the discount R5(9).
+                    terms(9) >= 0L && cost.toBigInt * 10000L.toBigInt <=
+                        borrower(0).toBigInt * (10000L.toBigInt - terms(9).toBigInt) &&
+                    // The yield test, multiplied out, with the yield in basis points:
+                    // owed >= cost * (1 + yield / 10000 * remaining / 262800).
+                    owed * year * span >=
                         cost.toBigInt * (year * span + required * remaining.toBigInt)
 
                 // The unit goes straight to the owner script, tagged with this offer's id.
@@ -389,13 +355,18 @@
                     unit.tokens.size == 1 && unit.value >= 1000000L &&
                     unit.creationInfo._1 > HEIGHT - 1000 &&
                     blake2b256(unit.propositionBytes) == ownerHash && ownerHash != CONST_MINT_HASH &&
+                    // A purchase's delivery has an empty R4, so it cannot also pass as a payout
+                    // or refund that another box must tag with its own id. A new bond's delivery
+                    // carries the token name there.
+                    (primary || unit.R4[Coll[Byte]].get.size == 0) &&
                     unit.R7[Coll[Byte]].get == SELF.id
 
-                // nanoERG that may leave: fee, delivery, a new bond's reserve, and either the ERG
-                // price or the box minimum that rides with a token payment.
+                // The most nanoERG that may leave: the fee (ERG offer), 1000000 for the
+                // delivery, a new bond's reserve, and either the ERG price or the nanoERG that
+                // goes with a token payment.
                 val reserve = if (primary) lender(0) else 0L
                 val ergBesidePrice = if (lendsERG) price else if (primary) borrower(1) else 1000000L
-                val ergOut = batcherFee + 1000000L + reserve + ergBesidePrice
+                val ergOut = (if (lendsERG) batcherFee else 0L) + 1000000L + reserve + ergBesidePrice
                 val capitalKept = if (lendsERG) {
                     next.tokens.size == 0 && SELF.tokens.size == 0 &&
                     next.value >= SELF.value - ergOut
@@ -403,15 +374,21 @@
                     val have = if (SELF.tokens.size == 1 && SELF.tokens(0)._1 == CONST_REPAYMENT_TOKEN) {
                         SELF.tokens(0)._2
                     } else 0L
-                    val left = have - price
+                    // Token capital after this fill; the continuation must hold exactly this.
+                    val left = have - price - batcherFee
                     val original = terms(11)
                     val budget = terms(12)
                     val minPercent = terms(13)
                     original > 0L && have <= original && budget > 0L &&
-                    terms(3) >= 100000000L && terms(14) > 0L && terms(14) < budget &&
+                    terms(3) >= 100000000L && terms(14) > 0L &&
                     minPercent >= 100L && minPercent <= 10000L &&
-                    price.toBigInt * 10000L.toBigInt >= original.toBigInt * minPercent.toBigInt &&
+                    // The minimum fill is measured on what leaves the capital: the price and the
+                    // fee.
+                    cost.toBigInt * 10000L.toBigInt >= original.toBigInt * minPercent.toBigInt &&
+                    // The nanoERG taken is at most the price's share of the original budget
+                    // R5(12), so splitting a purchase into many fills cannot take more in total.
                     (SELF.value.toBigInt - next.value.toBigInt) * original.toBigInt <= budget.toBigInt * price.toBigInt &&
+                    // Enough nanoERG stays for the expiry refund and its fee.
                     next.value.toBigInt >= 1000000L.toBigInt + terms(3).toBigInt &&
                     left >= 0L &&
                     next.value >= SELF.value - ergOut &&
@@ -420,6 +397,8 @@
                           next.tokens(0)._2 == left)
                 }
 
+                // The same offer again. R6 names this box, so two offers cannot share one
+                // continuation, and there is no R8 or later register.
                 val continued =
                     next.propositionBytes == SELF.propositionBytes &&
                     next.creationInfo._1 > HEIGHT - 1000 &&
@@ -429,8 +408,8 @@
                     next.R6[Coll[Byte]].get == policyHash ++ SELF.id &&
                     next.R7[Coll[Long]].get == bounds
 
-                // The policy in var 1 must hash to R6's first 32 bytes; it runs with this box
-                // as SELF.
+                // The policy in var 1 must hash to R6's first 32 bytes; it runs with this box as
+                // SELF.
                 val policyAgreed = blake2b256(getVar[Coll[Byte]](1).get) == policyHash
 
                 sigmaProp(

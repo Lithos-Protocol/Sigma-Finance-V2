@@ -10,7 +10,7 @@ import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
 /**
  * FI_Standard_Order. Default world (FiStandardSpecBase): fill and start at s, coupon k due at
- * s + 200 + 200k (k = 0, 1, 2), grace 20, ratio 150%, cure 100, oracle age 30, maturity s + 2000.
+ * s + 240 + 240k (k = 0, 1, 2), grace 240, ratio 150%, cure 100, oracle age 60, maturity s + 2000.
  * Each refusal is a minimal pair: the same order with that one term at its boundary fills, one step
  * past it does not. Every accepted transaction also passes the node's output rules (`ok`).
  */
@@ -20,12 +20,15 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
 
   private val kinds = Seq[Kind](TokenBond, ErgBond)
 
+  /** Registers of an order that names no guard. */
+  protected def bareRegisters: Int = 4
+
   private def fills(w: W): Unit = ok(lender(w.ctx), fiFillTx(fillOf(w)))
   private def refuses(w: W): Unit = no(lender(w.ctx), fiFillTx(fillOf(w)))
 
   /** The FI order for `w`'s market compiled from its file with `edits` applied: a mutant, to show which clause refuses. */
   private val variants = scala.collection.mutable.Map.empty[(Boolean, Seq[(String, String)]), Contract]
-  private def orderVariant(w: W, edits: (String, String)*): Contract = variants.getOrElseUpdate((w.erg, edits),
+  protected def orderVariant(w: W, edits: (String, String)*): Contract = variants.getOrElseUpdate((w.erg, edits),
     FiStandardMarketSpecBase.orderFor(w.ctx, w.bond, repaymentBytes(w), edits: _*))
   /** Fills under the order mutant: the refusal of the real order is that clause's. */
   private def fillsWithout(w: W, edits: (String, String)*): Unit =
@@ -35,13 +38,13 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
   private val noGraceRule = "start + firstOffset >= HEIGHT.toLong && grace <= period &&" -> "start + firstOffset >= HEIGHT.toLong &&"
   private val noCovenantCount = "(ratio == 0L || (count >= 1L && start" -> "(ratio == 0L || (start"
   private val noCheckpointRule = "count >= 1L && start + firstOffset + grace + 720L < maturity" -> "count >= 1L"
-  /** The covenant cutoff as it stood before it counted the grace: due + 720 < maturity. */
+  /** A mutant covenant cutoff that leaves out the grace: due + 720 < maturity. */
   private val noCheckpointGrace = "start + firstOffset + grace + 720L < maturity" -> "start + firstOffset + 720L < maturity"
-  /** Mode 0's floor as it stood: maturity > HEIGHT + 1. */
+  /** A mutant floor for mode 0: maturity > HEIGHT + 1. */
   private val noFixedFloor = "maturity == borrower(3) && maturity >= HEIGHT.toLong + 30L" ->
     "maturity == borrower(3) && maturity > HEIGHT.toLong + 1L"
   private val noLifeCap = "maturity <= start + 788400L && (" -> "("
-  private val noGraceFloor = "borrower(11) >= 30L &&\n" -> "\n"
+  private val noGraceFloor = "borrower(11) >= 240L &&\n" -> "\n"
   private val noGuardRule = "sigmaProp(core && borrower(12) == 0L)" -> "sigmaProp(core)"
   private val noLiquidationPin = "SELF.R7[Coll[Byte]].get == CONST_LIQUIDATION_HASH &&" -> "CONST_LIQUIDATION_HASH.size >= 0 &&"
   private val noUnitStamp = "lenderOut.creationInfo._1 > HEIGHT - 1000 &&" -> "true &&"
@@ -69,7 +72,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
         val w = world(ctx, kind)
         val f = fillOf(w)
         val signed = ok(lender(ctx), fiFillTx(f))
-        val wide = world(ctx, kind, payload = Seq.fill(49)(Long.MaxValue))
+        val wide = world(ctx, kind, payload = 0L +: Seq.fill(48)(Long.MaxValue))
         val wf = fillOf(wide)
         val wideSigned = ok(lender(ctx), fiFillTx(wf))
         println(s"FIMKT|box|$kind|order=${f.orderIn.bytes.length}|bond=${outBytes(signed, 1)}|fill tx=${signed.toBytes.length}|" +
@@ -112,11 +115,12 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
         val signed = ok(lender(ctx), fiFillTx(f))
         val b = spendOutput(signed, 1)
         val h = w.due(0) - 10
-        val payTxn = ok(borrower(ctx), payTx(w, b, h, coupon = couponOut(w, asset = f.asset)))
+        val payTxn = ok(borrower(ctx), payTx(w, b, h))
         val next = spendOutput(payTxn, 0)
         r9(next)(3) shouldBe 1L
         // The lender holding the circulating unit collects the coupon.
-        ok(lender(ctx), collectTx(w, Seq(spendOutput(payTxn, 1)), Seq(spendOutput(signed, 0), wallet(ctx, lender(ctx), 9, h)), h + 1))
+        ok(lender(ctx), potClaimTx(w, spendOutput(payTxn, 1), Seq(next), claimableAt(spendOutput(payTxn, 1)), home = spendOutput(signed, 0),
+          extraIns = Seq(wallet(ctx, lender(ctx), 9, h))))
         // Coupon 1 unpaid at its due height plus grace: liquidatable, by the bond's own rule.
         no(executor(ctx), fiLiquidateTx(w, next, w.due(1) + grace - 1))
         ok(executor(ctx), fiLiquidateTx(w, next, w.due(1) + grace))
@@ -142,12 +146,25 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
+  property("fill: a fourth unit of the bond's asset, in any other output, is refused; without the count of three it fills") {
+    withCtx { ctx =>
+      for (kind <- kinds) {
+        val w = world(ctx, kind)
+        def withFourth(f: FiFill): Tx = txAt(ctx, f.height, Seq(orderInput(f), f.fund), Seq(f.unit, f.bond, f.principal,
+          UTXO(contractOf(lender(ctx)), minBox, Seq(Token(f.asset, 1L)))), lender(ctx).getAddress)
+        fills(w)
+        no(lender(ctx), withFourth(fillOf(w)))
+        ok(lender(ctx), withFourth(fillOf(w, orderScript = orderVariant(w, "minted == 3L &&" -> "true &&"))))
+      }
+    }
+  }
+
   // ═══ EVERY TERM REACHES THE BOND UNCHANGED ════════════════════════════════
 
   property("tamper: the filler cannot change any R6 value, R6's length, R4, R5, R7, R8 or the bond script") {
     withCtx { ctx =>
       for (kind <- kinds) {
-        val w = world(ctx, kind, payload = Seq(Long.MaxValue, Long.MinValue, 7L))
+        val w = world(ctx, kind, payload = Seq(5L, Long.MaxValue, Long.MinValue, 7L))
         val f = fillOf(w)
         ok(lender(ctx), fiFillTx(f))
         w.terms.indices.foreach { i =>
@@ -222,7 +239,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
       fills(maturingAt(plain, h + 30L))
       refuses(maturingAt(plain, h + 29L))
       refuses(maturingAt(plain, h + 2L))
-      // The floor as it stood (maturity > HEIGHT + 1) fills h + 29: the 30-block floor, and nothing else, refuses it.
+      // The mutant floor (maturity > HEIGHT + 1) fills h + 29: the 30-block floor, and nothing else, refuses it.
       fillsWithout(maturingAt(plain, h + 29L), noFixedFloor)
       fills(onClose(plain, 30L))
       refuses(onClose(plain, 29L))
@@ -239,24 +256,25 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
 
   property("schedule: the first coupon is missed no earlier than HEIGHT + 30, wherever the start lies") {
     withCtx { ctx =>
-      // No covenant: a covenant order needs a grace of at least 30, so only a plain coupon order has one this short.
-      val w = withTerm(world(ctx), 12, 0L)
+      // No covenant, whose grace is at least 240. A grace under 30 fills only when it is the whole of a shorter period:
+      // here both are 20.
+      val w = withTerms(world(ctx), 10 -> 20L, 11 -> 20L, 12 -> 0L)
       val h = fillHeight(w)
       // Started at the fill: first offset + grace of 30 fills, 29 does not.
-      fills(withTerms(w, 9 -> 0L, 11 -> 30L))
-      refuses(withTerms(w, 9 -> 0L, 11 -> 29L))
-      fills(withTerms(w, 9 -> 30L, 11 -> 0L))
-      refuses(withTerms(w, 9 -> 29L, 11 -> 0L))
-      // The floor as it stood (missed after HEIGHT + 1) filled 2: the 30-block floor, and nothing else, refuses it.
-      refuses(withTerms(w, 9 -> 0L, 11 -> 2L))
-      fillsWithout(withTerms(w, 9 -> 0L, 11 -> 2L), "firstMissed >= HEIGHT.toLong + 30L" -> "firstMissed > HEIGHT.toLong + 1L")
-      // Started 8 blocks back, the same coupon needs 38: the test is at the fill height, not the start. The
-      // first due height may not precede the fill, so the offset is at least 8 and the grace then 30.
+      fills(withTerm(w, 9, 10L))
+      refuses(withTerm(w, 9, 9L))
+      fills(withTerms(w, 9 -> 0L, 10 -> 30L, 11 -> 30L))
+      refuses(withTerms(w, 9 -> 0L, 10 -> 29L, 11 -> 29L))
+      // The mutant floor (missed after HEIGHT + 1) fills 2: the 30-block floor, and nothing else, refuses it.
+      val two = withTerms(w, 9 -> 0L, 10 -> 2L, 11 -> 2L)
+      refuses(two)
+      fillsWithout(two, "firstMissed >= HEIGHT.toLong + 30L" -> "firstMissed > HEIGHT.toLong + 1L")
+      // Started 8 blocks back, the same coupon needs 38: the test is at the fill height, not the start.
       val back = startedAt(w, h - 8)
-      fills(withTerms(back, 9 -> 8L, 11 -> 30L))
-      refuses(withTerms(back, 9 -> 8L, 11 -> 29L))
-      refuses(withTerms(back, 9 -> 8L, 11 -> 2L))
-      fillsWithout(withTerms(back, 9 -> 8L, 11 -> 2L), "firstMissed >= HEIGHT.toLong + 30L" -> "firstMissed > HEIGHT.toLong + 1L")
+      fills(withTerm(back, 9, 18L))
+      refuses(withTerm(back, 9, 17L))
+      refuses(withTerms(back, 9 -> 8L, 10 -> 8L, 11 -> 8L))
+      fillsWithout(withTerms(back, 9 -> 8L, 10 -> 8L, 11 -> 8L), "firstMissed >= HEIGHT.toLong + 30L" -> "firstMissed > HEIGHT.toLong + 1L")
       // What the refusal prevents: the bond that fill would make is liquidatable in its first block.
       val born = withTerms(back, 9 -> 0L, 11 -> 5L)
       refuses(born)
@@ -267,21 +285,23 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
   property("schedule: the last coupon is missed before maturity, so every coupon listed is one the bond enforces") {
     withCtx { ctx =>
       val w = world(ctx)
-      // Period 700 (the grace may not exceed it): coupon 2 due at s + 1600, missed at s + 1600 + grace.
-      // Grace 399 misses it at M - 1; 400 at M.
+      // Period 700 (the grace may not exceed it): coupon 2 due at s + 1640, missed at s + 1640 + grace.
+      // Grace 359 misses it at M - 1; 360 at M.
       val wide = withTerm(w, 10, 700L)
-      fills(withTerm(wide, 11, 399L))
-      refuses(withTerm(wide, 11, 400L))
-      // The same rule by count: coupon 8 due at s + 1800 fits, coupon 9 due at M does not.
-      fills(withTerm(w, 8, 9L))
-      refuses(withTerm(w, 8, 10L))
+      fills(withTerm(wide, 11, 359L))
+      refuses(withTerm(wide, 11, 360L))
+      // The same rule by count: coupon 6, missed at s + 1920, fits; coupon 7, missed at s + 2160, does not.
+      fills(withTerm(w, 8, 7L))
+      refuses(withTerm(w, 8, 8L))
       // Counts that would overflow the schedule arithmetic are refused, not wrapped.
       Seq(Long.MaxValue, Long.MaxValue / 200L).foreach(c => refuses(withTerm(w, 8, c)))
       // A coupon due at maturity is what the repayment already is: the bond cannot enforce it. No covenant,
       // so this rule alone binds (a covenant needs its first checkpoint before M - 720).
-      val atMaturity = withTerms(w, 8 -> 1L, 9 -> 2000L, 11 -> 0L, 12 -> 0L)
+      // With the least grace, 30, the last coupon is due at the latest 31 blocks before maturity.
+      val atMaturity = withTerms(w, 8 -> 1L, 9 -> 2000L, 10 -> 2000L, 11 -> 30L, 12 -> 0L)
       refuses(atMaturity)
-      fills(withTerms(w, 8 -> 1L, 9 -> 1999L, 11 -> 0L, 12 -> 0L))
+      refuses(withTerm(atMaturity, 9, 1970L))
+      fills(withTerm(atMaturity, 9, 1969L))
     }
   }
 
@@ -292,8 +312,8 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
       // Started at the fill: a first offset of 0 puts the first due height at the fill height itself.
       fills(withTerm(w, 9, 0L))
       // Started 8 blocks back: offset 8 is due at the fill height and fills; 7 is due one block before it.
-      // A grace of 31 keeps the first miss 30 blocks after the fill, so only the first-due rule refuses it.
-      val back = withTerm(startedAt(w, h - 8), 11, grace + 1L)
+      // The first miss, a grace of 240 later, is far past 30 blocks after the fill, so only the first-due rule refuses it.
+      val back = startedAt(w, h - 8)
       fills(withTerm(back, 9, 8L))
       refuses(withTerm(back, 9, 7L))
       fillsWithout(withTerm(back, 9, 7L), noFirstDueRule)
@@ -310,7 +330,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
         refuses(withTerm(w, 11, period + 1L))
         fillsWithout(withTerm(w, 11, period + 1L), noGraceRule)
         // With one coupon the period is otherwise unused, and still bounds the grace.
-        val one = withTerm(w, 8, 1L)
+        val one = withTerms(w, 8 -> 1L, 9 -> 20L)
         fills(withTerm(one, 10, grace.toLong))
         refuses(withTerm(one, 10, grace - 1L))
         // Without coupons the grace is not bounded by the period.
@@ -321,7 +341,8 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
 
   property("schedule: a covenant needs a coupon and a first checkpoint whose window, to due + grace, ends before maturity - 720") {
     withCtx { ctx =>
-      val w = world(ctx)
+      // One coupon in a period as long as the life, so that the first offset can reach the cutoff.
+      val w = withTerms(world(ctx), 8 -> 1L, 10 -> 2000L)
       val h = fillHeight(w)
       val g = grace.toLong
       // No coupon: with ratio 0 it fills; with a ratio, refused (the covenant would never run).
@@ -333,7 +354,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
       fills(withTerm(w, 9, 1279L - g))
       refuses(withTerm(w, 9, 1280L - g))
       fillsWithout(withTerm(w, 9, 1280L - g), noCheckpointRule)
-      // The cutoff as it stood (due + 720 < M) fills it: the grace term, and nothing else, refuses it.
+      // The mutant cutoff (due + 720 < M) fills it: the grace term, and nothing else, refuses it.
       fillsWithout(withTerm(w, 9, 1280L - g), noCheckpointGrace)
       fills(withTerms(w, 9 -> (1280L - g), 12 -> 0L))
       // Fixed maturity, started 8 blocks back: the first due height moves with the start, the maturity does not.
@@ -375,26 +396,31 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
 
   property("terms: first offset, period and grace inside the bond's clamps, so the bond reads them as written") {
     withCtx { ctx =>
-      // No coupons and no covenant, so only the range checks bind, not the schedule.
-      val w = withTerms(world(ctx), 8 -> 0L, 12 -> 0L)
+      // No coupons and no covenant, so only the range checks bind, not the schedule. The first offset is at most the
+      // period, so the period is at its longest while the offset is tried, and the offset 0 while the period is.
+      val w = withTerms(world(ctx), 8 -> 0L, 9 -> 0L, 10 -> 1000000000L, 12 -> 0L)
       Seq(9 -> 0L, 9 -> 1000000000L, 10 -> 1L, 10 -> 1000000000L, 11 -> 0L, 11 -> 1000000000L)
         .foreach { case (i, v) => withClue(s"R4($i) = $v")(fills(withTerm(w, i, v))) }
       Seq(9 -> -1L, 9 -> 1000000001L, 10 -> 0L, 10 -> -1L, 10 -> 1000000001L, 11 -> -1L, 11 -> 1000000001L)
         .foreach { case (i, v) => withClue(s"R4($i) = $v")(refuses(withTerm(w, i, v))) }
-      // With coupons and no covenant, a period of 1 is a schedule like any other (with a grace of at most 1:
-      // here 0). A covenant order's grace is at least 30, so its period is too.
+      // With coupons and no covenant the shortest period is 15: the first miss, offset + grace after the start, is at
+      // least 30 blocks after the fill, and neither may pass the period. A covenant order's grace is at least 240,
+      // so its period is too.
       val coupons = withTerm(world(ctx), 12, 0L)
-      fills(withTerms(coupons, 10 -> 1L, 11 -> 0L))
-      refuses(withTerms(coupons, 10 -> 0L, 11 -> 0L))
-      refuses(withTerms(world(ctx), 10 -> 1L, 11 -> 0L))
+      fills(withTerms(coupons, 9 -> 15L, 10 -> 15L, 11 -> 15L))
+      refuses(withTerms(coupons, 9 -> 14L, 10 -> 14L, 11 -> 14L))
+      refuses(withTerms(coupons, 9 -> 0L, 10 -> 0L, 11 -> 0L))
+      refuses(withTerms(world(ctx), 9 -> 15L, 10 -> 15L, 11 -> 15L))
+      refuses(withTerms(world(ctx), 9 -> 0L, 10 -> 239L, 11 -> 239L))
+      fills(withTerms(world(ctx), 9 -> 0L, 10 -> 240L, 11 -> 240L))
     }
   }
 
-  property("terms: with a covenant ratio, a cure window of 30..10^9 and an oracle age of 1..100000; with none, anything") {
+  property("terms: with a covenant ratio, a cure window of 30..10^9 and an oracle age of 60..100000; with none, anything") {
     withCtx { ctx =>
       val w = world(ctx)
-      Seq(13 -> 30L, 13 -> 1000000000L, 14 -> 1L, 14 -> 100000L).foreach { case (i, v) => fills(withTerm(w, i, v)) }
-      Seq(13 -> 29L, 13 -> 1L, 13 -> 0L, 13 -> -1L, 13 -> 1000000001L, 14 -> 0L, 14 -> 100001L)
+      Seq(13 -> 30L, 13 -> 1000000000L, 14 -> 60L, 14 -> 100000L).foreach { case (i, v) => fills(withTerm(w, i, v)) }
+      Seq(13 -> 29L, 13 -> 1L, 13 -> 0L, 13 -> -1L, 13 -> 1000000001L, 14 -> 59L, 14 -> 1L, 14 -> 0L, 14 -> 100001L)
         .foreach { case (i, v) => withClue(s"R4($i) = $v")(refuses(withTerm(w, i, v))) }
       refuses(withTerm(w, 12, -1L))
       // Ratio 0 is no covenant: the cure window and oracle age are not read.
@@ -456,9 +482,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
   property("as ZC: only a borrower co-spend cancels, at any height, even with malformed or unfillable terms") {
     withCtx { ctx =>
       val w = world(ctx)
-      def cancel(order: UTXO, by: ErgoProver, at: Int): Tx =
-        txAt(ctx, at, Seq(inputAt(order, ctx, 0), wallet(ctx, by, 1, created(w))),
-          Seq(UTXO(contractOf(by), order.value, order.tokens)), by.getAddress)
+      def cancel(order: UTXO, by: ErgoProver, at: Int): Tx = cancelTx(ctx, inputAt(order, ctx, 0), by, at)
       Seq(fillHeight(w), w.terms(4).toInt + 10).foreach(at => ok(borrower(ctx), cancel(orderBox(w), borrower(ctx), at)))
       no(other(ctx), cancel(orderBox(w), other(ctx), fillHeight(w)))
       ok(borrower(ctx), cancel(orderBox(w).withRegNum(4, utf8("not Longs")), borrower(ctx), fillHeight(w)))
@@ -496,6 +520,8 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
       ok(lender(ctx), fiFillTx(fillOf(w, guard = alwaysTrue(ctx))))
       no(lender(ctx), fiFillTx(fillOf(w, guard = alwaysTrue(ctx)), ran = neverTrue(ctx)))
       no(lender(ctx), fiFillTx(fillOf(w, guard = neverTrue(ctx))))
+      // The filler cannot run a guard that passes in place of the one R8 names.
+      no(lender(ctx), fiFillTx(fillOf(w, guard = neverTrue(ctx)), ran = alwaysTrue(ctx)))
       // ZC_Standard_ERG_SigUSD_FillGuard reads R9 as 3 Longs: with a fresh oracle and ample cover it still refuses.
       val zcGuard = marketOf(ctx, TokenBond).fillGuard
       no(lender(ctx), fiFillTx(fillOf(w, guard = zcGuard), data = Seq(oracle(ctx, 500000000L, fillHeight(w)))))
@@ -504,7 +530,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
 
   // ═══ AUDIT FIXES ══════════════════════════════════════════════════════════
 
-  property("F-008 life cap: maturity at most S + 788400 in both modes; a far fixed maturity fills once the start reaches it") {
+  property("life cap: maturity at most S + 788400 in both modes; a far fixed maturity fills once the start reaches it") {
     withCtx { ctx =>
       val h = fillHeight(world(ctx))
       val plain = withTerms(world(ctx), 8 -> 0L, 12 -> 0L)
@@ -520,21 +546,21 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("F-004 grace floor: a covenant's grace of 29 is refused by the 30-block minimum alone; 30 fills; without a covenant 29 fills") {
+  property("grace floor: a covenant's grace of 239 is refused by the 240-block minimum alone; 240 fills; without a covenant 239 fills") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)
-        withClue(s"$kind 30")(fills(withTerm(w, 11, 30L)))
-        withClue(s"$kind 29")(refuses(withTerm(w, 11, 29L)))
+        withClue(s"$kind 240")(fills(withTerm(w, 11, 240L)))
+        withClue(s"$kind 239")(refuses(withTerm(w, 11, 239L)))
         withClue(s"$kind 0")(refuses(withTerm(w, 11, 0L)))
-        withClue(s"$kind 29, no floor")(fillsWithout(withTerm(w, 11, 29L), noGraceFloor))
-        // Ratio 0: no covenant, no floor.
-        Seq(29L, 1L, 0L).foreach(v => withClue(s"$kind ratio 0, grace $v")(fills(withTerms(w, 12 -> 0L, 11 -> v))))
+        withClue(s"$kind 239, no floor")(fillsWithout(withTerm(w, 11, 239L), noGraceFloor))
+        // Ratio 0: no covenant, and only the floor of every coupon bond, 30 blocks.
+        Seq(239L, 30L).foreach(v => withClue(s"$kind ratio 0, grace $v")(fills(withTerms(w, 12 -> 0L, 11 -> v))))
       }
     }
   }
 
-  property("F-003 guard: a covenant order with no R8 never fills, yet cancels and refunds; with an R8 it fills; with no covenant none is needed") {
+  property("guard: a covenant order with no R8 never fills, yet cancels and refunds; with an R8 it fills; with no covenant none is needed") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)
@@ -548,9 +574,8 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
         ok(lender(ctx), fiFillTx(fillOf(plain, unguarded = true)))
         // The unfillable covenant order is still the borrower's: cancelled at any height, refunded at expiry.
         val order = orderBox(w, unguarded = true)
-        order.registers.size shouldBe 4
-        ok(borrower(ctx), txAt(ctx, fillHeight(w), Seq(inputAt(order, ctx, 0), wallet(ctx, borrower(ctx), 1, created(w))),
-          Seq(UTXO(contractOf(borrower(ctx)), order.value, order.tokens)), borrower(ctx).getAddress))
+        order.registers.size shouldBe bareRegisters
+        ok(borrower(ctx), cancelTx(ctx, inputAt(order, ctx, 0), borrower(ctx), fillHeight(w)))
         val refundIn = inputAt(order, ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0))
         ok(executor(ctx), txAt(ctx, w.terms(4).toInt, Seq(refundIn),
           Seq(tagged(borrowerTree(ctx), w.collateralErg, refundIn.id, w.collateral)), executor(ctx).getAddress))
@@ -558,7 +583,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("F-002 liquidation: an order naming any expression but FI_Standard_Liquidation never fills") {
+  property("liquidation: an order naming any expression but FI_Standard_Liquidation never fills") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)
@@ -572,14 +597,14 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("F-008 fill stamps: the unit and the principal are stamped within 999 blocks of the fill") {
+  property("fill stamps: the unit and the principal are stamped within 999 blocks of the fill") {
     withCtx { ctx =>
       for (kind <- kinds) {
         // Filled 1010 blocks after the order and the lender's box were created, so a stamp 1000 back is
         // still at or above every input's: only the order refuses it.
         val base = world(ctx, kind)
         val h = created(base) + 1010
-        val w = withTerm(startedAt(base, h), 4, h + 500L)
+        val w = withTerm(maturingAt(startedAt(base, h), h + 2000L), 4, h + 500L)
         val f = fillOf(w, height = h)
         ok(lender(ctx), fiFillTx(f, unit = f.unit.setCreationHeight(h - 999), principal = f.principal.setCreationHeight(h - 999)))
         no(lender(ctx), fiFillTx(f, unit = f.unit.setCreationHeight(h - 1000)))
@@ -592,13 +617,12 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("F-023 cancel: a borrower box 1051200 or more blocks old (open to storage rent) authorizes nothing; one block younger cancels") {
+  property("cancel: a borrower box 1051200 or more blocks old (open to storage rent) authorizes nothing; one block younger cancels") {
     withCtx { ctx =>
-      val w = world(ctx)
       val h = 1200000
-      def cancel(order: UTXO, boxAge: Int): Tx =
-        txAt(ctx, h, Seq(inputAt(order, ctx, 0), wallet(ctx, borrower(ctx), 1, h - boxAge)),
-          Seq(UTXO(contractOf(borrower(ctx)), order.value, order.tokens)), borrower(ctx).getAddress)
+      // Not expired at h, where the same output would be the expiry refund anyone may make.
+      val w = withTerm(world(ctx), 4, h + 500L)
+      def cancel(order: UTXO, boxAge: Int): Tx = cancelTx(ctx, inputAt(order, ctx, 0), borrower(ctx), h, h - boxAge)
       ok(borrower(ctx), cancel(orderBox(w), 1051199))
       no(borrower(ctx), cancel(orderBox(w), 1051200))
       no(borrower(ctx), cancel(orderBox(w), 1100000))
@@ -610,7 +634,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
   /** `u` with a 1000-byte R5 after its R4: the padding the payout rules refuse. */
   private def padR5(u: UTXO): UTXO = u.setRegs(u.registers.take(1) :+ bytesValue(Array.fill(1000)(7.toByte)): _*)
 
-  property("D refund: the expiry refund is stamped within 999 blocks of HEIGHT and carries no R5") {
+  property("refund: the expiry refund is stamped within 999 blocks of HEIGHT and carries no R5") {
     withCtx { ctx =>
       val w = world(ctx)
       val h = created(w) + 1010
@@ -627,7 +651,7 @@ class FiStandardOrderSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("D principal: the principal box carries no R5") {
+  property("principal: the principal box carries no R5") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)

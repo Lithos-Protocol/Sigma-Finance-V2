@@ -1,185 +1,163 @@
 {
-    // FI_Standard_Bond.ergo - a ZC Standard bond that also pays coupons and carries a covenant
+    //////////////////////////////////////////////////////////
+    // FI_Standard_Bond.ergo — one live fixed-interest loan
+    //////////////////////////////////////////////////////////
     // Author: CannonQ (2026)
     //
-    // ZC_Standard_Bond with a coupon schedule and a collateral-ratio covenant in its registers,
-    // and three more paths that re-create the box: Pay, Record breach and Cure. FI_Standard_Order
-    // creates it; a repayment or a liquidation ends it in a ZC_Standard_BondVault settlement.
-    // The coupon state lives in R9, so this one box is the bond's whole state.
+    // One box per loan, from the fill of an order to repayment or liquidation. It holds the
+    // borrower's collateral and the loan's terms: the amount to repay, the coupons (interest
+    // payments on fixed dates), and optionally a covenant, a minimum ratio of collateral to debt.
+    // FI_Standard_Order.ergo or FI_Standard_PricedOrder.ergo creates it.
     //
-    // CONSTANTS
-    // CONST_VAULT_HASH: Coll[Byte] - blake2b256 of ZC_Standard_BondVault; every settlement pays it
-    // CONST_REPAYMENT_TOKEN: Coll[Byte] - repayment token id; EMPTY for ERG repayment
-    // CONST_COUPON_VAULT_HASH: Coll[Byte] - blake2b256 of FI_Standard_CouponVault, the coupon pool
-    // CONST_COVENANT_HASH: Coll[Byte] - blake2b256 of the serialized covenant expression
-    //   (FI_Standard_ERG_SigUSD_Covenant, one expression for both markets)
-    // CONST_RECORD_BOUNTY: Long - the most nanoERG a Record breach caller keeps (500000000 in the
-    //   standard markets). FI_Standard_ERG_SigUSD_CollateralPolicy hard-codes the same number in
-    //   its cover test; the two must agree.
+    // Three units of the bond asset exist. Two stay locked here; the third circulates and belongs
+    // to the lender. Coupons are paid into a separate box, the coupon pot
+    // (FI_Standard_CouponVault.ergo), which the first payment creates and the lender collects
+    // from. When the loan ends, what the lender is due goes to a settlement box at
+    // ZC_Standard_BondVault.ergo, which the lender's unit opens.
     //
-    // TOKENS
-    // tokens(0): (bond asset, 2) - the reserve; every successor keeps it, a settlement moves it to
-    //   the vault. The third unit circulates; its holder claims the settlement and coupon pools.
-    // tokens(1..): collateral tokens. A token bond holding none of its repayment token may have it
-    //   appended last by Cure or Recollateralize.
+    // "Repayment asset" below means nanoERG for an ERG bond, or raw units of the repayment token
+    // for a token bond. "The borrower co-spends" means another input sits at the borrower script
+    // and was created fewer than 1051200 blocks ago.
     //
-    // REGISTERS (set by FI_Standard_Order; R4..R8 never change)
-    // R4: Coll[Byte] - originating order id, which is also the bond asset id
-    // R5: Coll[Byte] - blake2b256 of the borrower script
-    // R6: Coll[Long] - borrower terms, 15..64 Longs:
-    //   0..6 as ZC (read here: 0 repayment amount, 2 repayment ERG floor); 7 coupon, in units
-    //   of the repayment asset; 8 coupon count; 9 blocks from the start height to the first due
-    //   height; 10 period; 11 grace; 12 minimum collateral ratio in bps (0 = no covenant); 13 cure
-    //   window in blocks; 14 maximum oracle age in blocks; 15.. liquidation payload. This script
-    //   does not read 12 or 14; the covenant, fill guard and collateral policy expressions do.
-    // R7: Coll[(Coll[Byte], Long)] - agreed principal tokens, as ZC
-    // R8: Coll[Byte] - blake2b256 of the serialized liquidation expression, as ZC
-    // R9: Coll[Long] - exactly 7: 0 lender fee reserve; 1 start height; 2 maturity height (0..2
-    //   as ZC, never changed); 3 coupons paid; 4 last breached checkpoint (-1 = none); 5 cure
-    //   deadline (0 = no breach open); 6 recollateralize clock (the start height at creation).
-    // Value minus R9(0) is collateral nanoERG. Every path needs 0 <= R9(0) <= value - 1000000.
+    // Box:
+    //   value       nanoERG: the fee reserve R9(0), plus collateral. Every path needs at least
+    //               1000000 nanoERG beyond the reserve.
+    //   tokens(0)   the bond asset, quantity 2.
+    //   tokens(1..) collateral tokens.
+    //   R4 Coll[Byte]  the bond asset id until the first coupon is paid, then the id of the coupon
+    //                  pot's NFT. FI_Standard_CouponVault.ergo and
+    //                  FI_Standard_FractionalVault.ergo read it to match a bond with its pot.
+    //   R5 Coll[Byte]  blake2b256 of the borrower script; never changes.
+    //   R6 Coll[Long]  the borrower's terms, 15 to 64 entries; never changes:
+    //        0  repayment amount, in the repayment asset
+    //        2  least nanoERG a repayment puts in the settlement, beside the fee reserve and
+    //           the pot's nanoERG
+    //        7  one coupon, in the repayment asset
+    //        8  number of coupons
+    //        9  blocks from the start height to the first due height
+    //        10 blocks between due heights
+    //        11 grace: blocks after a due height before the coupon counts as missed
+    //        12 minimum collateral ratio in basis points, 0 for no covenant; read by
+    //           FI_Standard_ERG_SigUSD_Covenant.ergo
+    //        13 cure window: blocks the borrower gets to answer a recorded breach
+    //        14 greatest oracle age in blocks; read by the same covenant expression
+    //        15 call protection: blocks from the start height in which the loan cannot be repaid
+    //           early unless a breach is open (optional, absent means 0)
+    //        1 and 3 to 6 are read by the order contracts; 16 and up are only carried.
+    //   R7 Coll[(Coll[Byte], Long)]  the principal tokens lent, empty for an ERG bond; carried
+    //                  here, read by the liquidation and covenant expressions.
+    //   R8 Coll[Byte]  blake2b256 of the liquidation expression; the order contracts fill only
+    //                  with their pinned hash of FI_Standard_Liquidation.ergo.
+    //   R9 Coll[Long]  the lender's side and the running state, exactly 7 entries:
+    //        0  fee reserve in nanoERG: left to the liquidator by FI_Standard_Liquidation.ergo,
+    //           paid into the settlement on repayment
+    //        1  start height          2  maturity height
+    //        3  coupons paid so far
+    //        4  number of the last due height at which a breach was recorded, -1 for none
+    //        5  cure deadline, a height; 0 when no breach is open
+    //        6  the add-collateral clock: a height within 15 blocks of the last Recollateralize;
+    //           the start height at first
     //
-    // SCHEDULE
-    // R6(9) and R6(11) are clamped to 0..1000000000 and R6(10) to 1..1000000000 before use. With
-    // the clamped terms coupon k (from 0) falls due at due(k) = R9(1) + R6(9) + k * R6(10), which
-    // is also checkpoint k, and is missed from due(k) + R6(11).
-    // liquidatable: HEIGHT >= maturity; or fewer coupons paid than missed; or a breach is open
-    //   (R9(5) > 0) and HEIGHT >= R9(5). A low ratio alone never liquidates.
-    // Pay, Record breach, Cure, Recollateralize and Repayment are refused while liquidatable, so
-    // none can undo a valid liquidation and a breach that reaches its deadline is never cleared.
-    // The next unpaid coupon can be paid from one period before its due height until it is missed.
-    // Quiet zones, both applied only while the bond is not liquidatable:
-    // - Coupon: while a coupon is unpaid, let m be the next unpaid coupon's miss height and
-    //   Q = max(2, min(720, grace / 2)). Record breach and Refresh are refused at HEIGHT in
-    //   [m - Q, m), and so is a Pay that spends existing pools (which the unit holder could spend
-    //   first). So in those blocks neither a Refresh, a Record breach nor a collect of a pool it
-    //   spends can void the borrower's pending Pay; a Pay there creates a new pool instead.
-    // - Cure deadline: while a breach is open, let d be R9(5) and C = min(720, R6(13) / 2).
-    //   Refresh is refused at HEIGHT in [d - C, d), so no Refresh can void the borrower's
-    //   pending Cure or Repayment in the last blocks before the deadline.
+    // Dates: coupon k, counted from 0, is due at R9(1) + R6(9) + k * R6(10) and is missed once
+    // the grace R6(11) has also passed. The bond is liquidatable at maturity, when a missed coupon
+    // is unpaid, or when an open breach reaches its deadline. From then on only Liquidation and
+    // Refresh are possible. Before that there are quiet zones, which keep others from spending the
+    // box while the borrower tries to meet a deadline: Refresh and Record breach are refused in
+    // the last blocks before the next unpaid coupon is missed (half the grace, from 2 to 720
+    // blocks), and Refresh also in the last blocks before an open breach's deadline (half the cure
+    // window, at most 720 blocks).
     //
-    // PATHS AND CONTEXT VARS
-    // Vars 9, 4, 6, 7 and 3 each select one re-creating path and name its successor output. At
-    // most one may be set, and none with var 0. With none set the box settles: var 0 set is a
-    // liquidation, absent a repayment. A successor or pool index outside OUTPUTS reads SELF in
-    // its place, which no path accepts; settlement indices must be in range.
-    // Refresh:         9 Int successor index.
-    // Pay:             4 Int successor index; 5 Int coupon pool output index.
-    // Record breach:   6 Int successor index; 8 Coll[Byte] covenant expression.
-    // Cure:            7 Int successor index; 8 Coll[Byte] covenant expression.
-    // Recollateralize: 3 Int successor index.
-    // Liquidation:     0 Coll[Byte] liquidation expression; 1 Int settlement output index.
-    // Repayment:       1 Int settlement output index; 2 Int collateral-return output index.
-    // The covenant expression reads var 6 (set: Record breach) and var 7 (Cure's successor).
-    // Borrower co-spend (Pay, Cure, Recollateralize, and keeping back collateral at Repayment):
-    // another input whose script hashes to R5, created fewer than 1051200 blocks before HEIGHT.
-    // An older box can be spent under storage rent without its script running.
+    // The path is chosen by context variable. Vars 9, 4, 6, 7 and 3 (Int) each select one path
+    // that re-creates the bond, and give the index of the new bond in OUTPUTS; only one may be
+    // set. With none set the loan ends: var 0 set means liquidation, absent means repayment.
+    // The new bond always has this script, the same R5 to R8 and R9(0..2), and changes in R4 and
+    // R9 only what its path names below. When the pot is spent beside the bond, its own script
+    // requires it to be re-created whole, or, at the end of the loan, emptied into the settlement.
     //
-    // EVERY SUCCESSOR has this script, the same R4..R8 and R9(0..2), and changes only its own
-    // path's R9 fields. Refresh, Pay and Record breach keep the token list exactly; Pay keeps the
-    // value no lower, Refresh no lower before maturity and less at most 10000000 from maturity,
-    // Record breach less at most CONST_RECORD_BOUNTY; Refresh and Record breach never take it
-    // under R9(0) + 1000000. Cure and Recollateralize keep the reserve and every token
-    // amount no lower and must grow something, as ZC recollateralize. Only Refresh reads a
-    // successor's creation height.
+    // Pay a coupon (var 4; the borrower co-spends):
+    //   inputs       this box, the borrower's box, and the coupon pot except at the first payment.
+    //   outputs      the new bond with R9(3) one higher, the same tokens and no less value; and
+    //                the pot.
+    //   data inputs  none.
+    //   Checked here: a coupon is left to pay, and the height is no earlier than one period before
+    //   it falls due. The pot ends with at least one coupon more than it held. At the first
+    //   payment this box must be the first input, because the pot's NFT is minted with this box's
+    //   id; R4 then takes that id, and the new pot's contents and registers are checked in full.
     //
-    // SETTLEMENT (Liquidation, Repayment), as ZC, into ZC_Standard_BondVault: tokens(0) the
-    // reserve, R4 = SELF.id, R5 Byte 0 repaid / 1 liquidated, no R6, and a creation height of at
-    // least HEIGHT - 15 (the node allows none above HEIGHT). FI_Standard_FractionalVault's pull
-    // waits 720 blocks from that height, so whoever settles cannot backdate it. The check is
-    // here, on both paths, not in the liquidation expression.
-    // Repayment, including ZC's repaying from collateral, is refused while liquidatable (so it
-    // needs HEIGHT < maturity, no coupon missed and no breach past its deadline): a default is
-    // final. Coupons not yet missed are not owed. Repayment pays R9(0) into the settlement on
-    // top of the repayment. Its return box (var 2) is at the borrower script, R4 = SELF.id, no
-    // R5, created at HEIGHT - 999 or later, with no more token entries than the collateral: every
-    // collateral token other than the repayment token exactly, in order, the repayment token
-    // less at most what the borrower keeps back, and the nanoERG less R9(0) (and, for an ERG
-    // bond, less what is kept back). Keeping back up to the repayment amount from collateral
-    // needs the borrower co-spend; anyone may repay otherwise.
-    // Liquidation needs `liquidatable` and var 0 hashing to R8; that expression then runs with
-    // this box as SELF and decides the vault payout (FI_Standard_Liquidation pays the vault every
-    // token and the value less R9(0), leaving R9(0) to whoever sends the liquidation), so it can
-    // narrow eligibility but never widen it.
+    // Record a breach (var 6, and the covenant expression in var 8; anyone, for a bounty):
+    //   inputs       this box.
+    //   outputs      the new bond with the same tokens, R9(4) set to the due height's number and
+    //                R9(5) to the cure deadline. The caller may keep up to CONST_RECORD_BOUNTY
+    //                nanoERG of its value, but not the last 1000000 beyond the fee reserve.
+    //   data inputs  the oracle pool box, read by the covenant expression.
+    //   Checked here: no breach is open; the height lies between a coupon's due height and the end
+    //   of its grace, and more than 720 blocks before maturity; that due height is later than any
+    //   recorded before; the deadline is R6(13) to R6(13) + 15 blocks away. The covenant
+    //   expression must find this box's collateral below the ratio.
     //
-    // REFRESH (anyone), as ZC: the box was created more than 525600 blocks ago; HEIGHT is not in
-    // the 720 blocks before maturity; the successor is stamped 60 to 999 blocks before HEIGHT;
-    // R9 unchanged. Before maturity it keeps every nanoERG: no bounty. From maturity on the
-    // caller may keep up to 10000000 nanoERG (0.01 ERG), never taking the value under R9(0) +
-    // 1000000; on a box more than 525600 blocks old that can happen in the maturity block. Open
-    // while liquidatable; otherwise shut in both quiet zones. No output may be stamped below any
-    // input's creation height, so every input of a refresh must be at least 60 blocks old.
+    // Cure a breach (var 7, and the covenant expression in var 8; the borrower co-spends):
+    //   inputs       this box and the borrower's box.
+    //   outputs      the new bond with more collateral and R9(5) back to 0.
+    //   data inputs  the oracle pool box, read by the covenant expression.
+    //   Checked here: a breach is open, and the height is above R9(5) - R6(13), which rules out
+    //   the block that recorded it. Neither the value nor any token amount falls, and at least one
+    //   of them rises. The covenant expression must find the new bond's collateral not below the
+    //   ratio.
     //
-    // PAY (borrower-script co-spend)
-    // Pays coupon R9(3); successor R9(3) + 1. Refused once R9(3) = R6(8). Output var 5 is this
-    // bond's coupon pool: at the coupon vault script, R4 = the bond asset id and no R5, created
-    // at HEIGHT - 999 or later, at most one token entry and no token but the repayment token
-    // (none for an ERG bond), and the only output at that script with this R4. It holds at least
-    // the coupon plus what every input at that script with this R4 holds, in the repayment asset
-    // (nanoERG for an ERG bond). So a Pay creates a pool, or spends one or more and merges them
-    // into one; merging is refused in the coupon quiet zone. One coupon per Pay; paying while a
-    // breach is open is allowed. The pool names no borrower: once paid, only the unit holder can
-    // collect it.
+    // Recollateralize (var 3; the borrower co-spends):
+    //   inputs       this box and the borrower's box.
+    //   outputs      the new bond with more collateral, by the same rule as a cure, and R9(6) set
+    //                to a height within the last 15 blocks.
+    //   data inputs  none.
+    //   Checked here: at least 60 blocks have passed since R9(6). An open breach stays open.
     //
-    // RECORD BREACH (anyone, for a bounty)
-    // Records checkpoint k = successor R9(4). Needs no breach open (R9(5) = 0), R6(13) >= 1,
-    // k above this box's R9(4), 0 <= k < R6(8), HEIGHT in [due(k), due(k) + grace], HEIGHT <
-    // maturity - 720, and HEIGHT outside the coupon quiet zone. The covenant must find this box's
-    // collateral below the ratio. Successor R9(5) is a deadline in [HEIGHT + R6(13), HEIGHT +
-    // R6(13) + 15]. Recorded checkpoints only rise, so each is recorded at most once.
-    // The caller keeps up to CONST_RECORD_BOUNTY of the bond's nanoERG, never taking the value
-    // under R9(0) + 1000000, the least any path accepts (a box at that floor is recorded for
-    // nothing); tokens stay exactly. The borrower pays it from the collateral nanoERG, at most
-    // once per coupon date, so at most CONST_RECORD_BOUNTY times R6(8) over the bond's life. The
-    // covenant measures this box, before the bounty leaves, so the bounty never makes the breach
-    // (and Refresh takes nothing before maturity, while Record breach is still possible);
-    // Cure measures its successor, so a cure must also make up the bounty taken. A breach left
-    // uncured liquidates with the bounty gone from the collateral the lender receives.
+    // Refresh (var 9; anyone), which renews the box's age before storage rent can reach it:
+    //   inputs       this box, created more than 525600 blocks ago.
+    //   outputs      the new bond with the same tokens, R4 and R9, created 60 to 999 blocks before
+    //                HEIGHT. Before maturity the value may not fall; from maturity on the caller
+    //                may keep up to 10000000 nanoERG, but not the last 1000000 beyond the fee
+    //                reserve.
+    //   data inputs  none.
+    //   Checked here: the height is not in the 720 blocks before maturity.
     //
-    // CURE (borrower-script co-spend)
-    // A breach is open and its deadline not reached. The successor adds collateral by the rule
-    // above, and the covenant must find the successor's collateral not below the ratio.
-    // Successor R9(5) = 0, R9(4) kept. No wait applies.
+    // Repay (var 1 the settlement's index, var 2 the return box's index, both Int; anyone):
+    //   inputs       this box, the coupon pot if there is one, and the borrower's box when part of
+    //                the debt is paid out of the collateral.
+    //   outputs      the settlement, holding the 2 bond units, what is owed, the fee reserve and
+    //                the pot's contents, with R4 this box's id and R5 the Byte 0; and a return box
+    //                at the borrower script, with R4 this box's id and no R5, holding the
+    //                collateral.
+    //   data inputs  none.
+    //   Checked here: the bond is not liquidatable. What is owed is R6(0) plus the interest
+    //   accrued since the last paid coupon's due height, or since the start. During the call
+    //   protection repayment is refused unless a breach is open, and then R6(0) plus every unpaid
+    //   coupon is owed. If the borrower co-spends, the return box may fall short by up to the
+    //   amount owed.
     //
-    // RECOLLATERALIZE (borrower-script co-spend), as ZC, but the 60-block wait counts from the
-    // clock R9(6): HEIGHT >= R9(6) + 60, and the successor sets R9(6) within [HEIGHT - 15,
-    // HEIGHT]. It never closes a breach, even if it restores the ratio; only Cure does.
+    // Liquidate (var 0 the liquidation expression as Coll[Byte], var 1 the settlement's index;
+    // anyone):
+    //   inputs       this box, and the coupon pot if there is one.
+    //   outputs      the settlement, holding the 2 bond units, with R4 this box's id and R5 the
+    //                Byte 1.
+    //   data inputs  none read here.
+    //   Checked here: the bond is liquidatable and the expression hashes to R8. The expression
+    //   then decides the rest of the settlement: FI_Standard_Liquidation.ergo asks for every
+    //   collateral token, the value less the fee reserve, and the pot's contents.
     //
-    // COVENANT: var 8 must hash to CONST_COVENANT_HASH and runs with this box as SELF. It reads
-    // the USD oracle pool as a data input, no more than R6(14) blocks old, and fails when R6(12)
-    // is 0, so a bond without a covenant never records a breach. An ERG-repaid bond holding no
-    // SigUSD has a cover that does not move with the price and cannot fall before maturity, so
-    // once it starts at or above its ratio it is never recordable.
-    //
-    // ASSUMPTIONS
-    // A hand-made box with this script proves nothing: authenticate the asset's issuing
-    // FI_Standard_Order (its box spent fewer than 1051200 blocks after its creation height, so
-    // its script ran). The order sets R4..R9 (R9(3..6) = 0, -1, 0, start) and bounds the terms;
-    // this script re-checks none of it beyond the clamp above.
-    // With no fresh oracle box during the cure window, the breach cannot be cured, even when the
-    // cover does not depend on the price.
-    // Any spend of this box voids a pending Pay built on it, and so does the unit holder's
-    // collect of a pool that Pay spends (outside the coupon quiet zone).
-    // The liquidation and covenant expressions decide the vault payout and the breach test.
-    // FI_Standard_Order fills only with R8 = the standard FI_Standard_Liquidation hash, and the
-    // covenant is fixed by CONST_COVENANT_HASH.
-    // Storage rent after maturity: FI_Standard_Order caps the life at 788400 blocks, so a box
-    // stamped near the start (this bond, a unit box held since the fill, a share vault never
-    // absorbed, the earliest pools, a return box built early by a third party) reaches the rent
-    // age (1051200 blocks) about 262800 blocks after a full-life maturity. A box taken whole
-    // frees what it holds: a 2-unit box frees the pools; a 1-unit box (a unit box, or a share
-    // vault before the pull) frees the settlement and the pools. A covered rent event that takes
-    // this box's value under R9(0) + 1000000 locks it.
-    //
-    // BORROWER SCRIPTS
-    // The borrower script must be one that only its owner can spend in every instance: P2PK,
-    // multisig, or a contract whose keys are compiled-in constants. Anyone can create a box at a
-    // script that reads its authority from its own registers, so naming one lets anyone act as
-    // the borrower: pay, cure, recollateralize, and keep back collateral at repayment. The return
-    // box carries only the R4 tag, so whether the owner can spend it is up to that script.
-    // FI_Standard_FractionalMint and FI_Standard_FractionalVault can be instantiated by anyone
-    // and must never be the borrower hash. Builders should refuse any other kind of borrower
-    // script.
+    // Nuance: whoever can spend any box at the borrower script can act as the borrower, so that
+    // script must be one that only its owner can spend, in every box. This script does not check
+    // how its own box was created: a genuine bond is one whose asset id is the id of an order box
+    // that was spent by its own script.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constants:
+    //   CONST_VAULT_HASH: Coll[Byte] — blake2b256 of the ZC_Standard_BondVault.ergo script
+    //   CONST_REPAYMENT_TOKEN: Coll[Byte] — the repayment token id; empty for an ERG bond
+    //   CONST_COUPON_VAULT_HASH: Coll[Byte] — blake2b256 of the script of
+    //     FI_Standard_CouponVault.ergo
+    //   CONST_COVENANT_HASH: Coll[Byte] — blake2b256 of the serialized covenant expression,
+    //     FI_Standard_ERG_SigUSD_Covenant.ergo
+    //   CONST_RECORD_BOUNTY: Long — the most nanoERG the caller of Record breach may keep
 
     val borrower = SELF.R6[Coll[Long]].get
     val lender = SELF.R9[Coll[Long]].get
@@ -211,11 +189,26 @@
         val asset = SELF.tokens(0)._1
         val collateral = SELF.tokens.slice(1, SELF.tokens.size)
         val repaymentToken = CONST_REPAYMENT_TOKEN
-        // An empty collection taken from the box, not written as a literal. Testing the constant
-        // alone is folded at compile time, which gives the ERG and token bonds different
-        // templates and breaks listing every bond by template hash.
+        // An empty collection taken from the box, not written as a literal: a test on constants
+        // alone is folded at compile time, and ERG and token bonds would then have different
+        // script templates.
         val noToken = SELF.id.slice(0, 0)
         val repaysERG = repaymentToken == noToken
+        // The coupon pot's NFT id: this box's own id while no coupon is paid, since the first Pay
+        // mints it; after that, the id in R4.
+        val potId = if (paid == 0L) SELF.id else SELF.R4[Coll[Byte]].get
+        // This bond's coupon pot. The NFT has a supply of 1, so no other box can hold it.
+        val atPot = { (b: Box) =>
+            b.tokens.size > 0 && b.tokens(0)._1 == potId &&
+            blake2b256(b.propositionBytes) == CONST_COUPON_VAULT_HASH
+        }
+        // Repayment tokens a box holds; 0 for an ERG bond.
+        val coinIn = { (b: Box) =>
+            b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == repaymentToken) z + t._2 else z })
+        }
+        val potIns = INPUTS.filter(atPot)
+        // The borrower co-spends: another input at the borrower script. Boxes 1051200 or more
+        // blocks old do not count: storage rent can spend them without running their script.
         val borrowerAuth = INPUTS.exists { (b: Box) =>
             b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash &&
             b.creationInfo._1 > HEIGHT - 1051200
@@ -234,15 +227,25 @@
         val moves = (if (refresh) 1 else 0) + (if (pay) 1 else 0) + (if (record) 1 else 0) +
             (if (cure) 1 else 0) + (if (recollateralize) 1 else 0)
 
+        // The value must cover the fee reserve and 1000000 nanoERG more, on every path.
         if (fee < 0L || fee > SELF.value - 1000000L) {
             sigmaProp(false)
         } else if (moves == 0) {
-            // Settlement: liquidation or repayment, as ZC.
+            // The loan ends here, by liquidation or by repayment.
             val settlementIndex = getVar[Int](1).get
             if (settlementIndex < 0 || settlementIndex >= OUTPUTS.size) {
                 sigmaProp(false)
             } else {
                 val settlement = OUTPUTS(settlementIndex)
+                // A bond that has paid a coupon settles together with its pot. The rule lapses
+                // 1000000 blocks after the start height, so a pot lost to storage rent cannot lock
+                // the bond.
+                val swept = potIns.size == 1 || paid == 0L || height >= lender(1) + 1000000L
+                // The pot's whole content, 0 with no pot spent: it goes on top of what is owed.
+                val potErg = potIns.fold(0L, { (a: Long, b: Box) => a + b.value })
+                val potTok = potIns.fold(0L, { (a: Long, b: Box) => a + coinIn(b) })
+                // The part of the settlement's shape that both endings share. The recent creation
+                // height starts its storage-rent age afresh.
                 val toVault =
                     blake2b256(settlement.propositionBytes) == CONST_VAULT_HASH &&
                     settlement.tokens.size > 0 &&
@@ -253,10 +256,11 @@
 
                 if (liquidationScript.isDefined) {
                     val liquidated =
-                        liquidatable &&
+                        liquidatable && swept &&
                         blake2b256(liquidationScript.get) == SELF.R8[Coll[Byte]].get &&
                         toVault &&
                         settlement.R5[Byte].get == 1.toByte
+                    // The expression runs with this box as SELF and can only add conditions.
                     sigmaProp(liquidated) && executeFromVar[SigmaProp](0)
                 } else {
                     val returnIndex = getVar[Int](2).get
@@ -265,28 +269,37 @@
                         sigmaProp(false)
                     } else {
                         val returnBox = OUTPUTS(returnIndex)
-                        val repayment = borrower(0)
-                        // Subtract the fee refund rather than add to the terms, to avoid overflow.
-                        val ergPaid =
-                            settlement.value >= fee && settlement.value - fee >= borrower(2)
+                        // Accrued interest: one coupon is earned evenly over each span, which is
+                        // the time from the start to the first due height, then one period each.
+                        // since counts blocks from one span before the next unpaid coupon's due
+                        // height; it is 0 while a coupon paid early is not yet due. elapsed is
+                        // capped at one span per unpaid coupon and at two spans in all.
+                        val span = if (paid == 0L && height < firstDue) firstDue - lender(1) else step
+                        val since = max(0L, height - firstDue - paid * step + span)
+                        val elapsed = min(since, span * min(2L, max(0L, count - paid)))
+                        // During the call protection every unpaid coupon is owed in full;
+                        // otherwise the accrued interest, rounded up to one raw unit.
+                        val early = height - lender(1) < borrower.getOrElse(15, 0L)
+                        val interest = if (early) coupon.toBigInt * max(0L, count - paid).toBigInt
+                            else (coupon.toBigInt * elapsed.toBigInt + span.toBigInt - 1L.toBigInt) / span.toBigInt
+                        val repayment = (borrower(0).toBigInt + interest).toLong
+                        // The settlement's nanoERG besides the fee reserve and the pot's.
+                        // Subtracted here rather than added to the terms, to avoid overflow.
+                        val net = settlement.value - fee - potErg
+                        val ergPaid = settlement.value >= fee + potErg && net >= borrower(2)
                         val assetPaid = if (repaysERG) {
-                            settlement.tokens.size == 1 && settlement.value - fee >= repayment
+                            settlement.tokens.size == 1 && net >= repayment
                         } else {
                             settlement.tokens.size == 2 &&
                             settlement.tokens(1)._1 == repaymentToken &&
-                            settlement.tokens(1)._2 >= repayment
+                            settlement.tokens(1)._2 - potTok >= repayment
                         }
-                        // What the borrower may keep back from the return box, in the
-                        // repayment asset.
+                        // How much of the debt may come out of the collateral, in the repayment
+                        // asset: all of it if the borrower co-spends, otherwise none.
                         val fromCollateral = if (borrowerAuth) repayment else 0L
-                        val heldRepayment = collateral.fold(0L, {
-                            (a: Long, t: (Coll[Byte], Long)) =>
-                            if (t._1 == repaymentToken) a + t._2 else a
-                        })
-                        val returnedRepayment = returnBox.tokens.fold(0L, {
-                            (a: Long, t: (Coll[Byte], Long)) =>
-                            if (t._1 == repaymentToken) a + t._2 else a
-                        })
+                        val heldRepayment = coinIn(SELF)
+                        val returnedRepayment = coinIn(returnBox)
+                        // Every other collateral token goes back exactly, in the same order.
                         val otherCollateral = collateral.filter { (t: (Coll[Byte], Long)) =>
                             t._1 != repaymentToken
                         }
@@ -296,7 +309,10 @@
                         val ergReturned =
                             if (repaysERG) SELF.value - fee - fromCollateral else SELF.value - fee
                         sigmaProp(
-                            !liquidatable &&
+                            !liquidatable && swept &&
+                            // Before the call protection ends, only a bond with an open breach
+                            // can be repaid.
+                            (!early || deadline > 0L) &&
                             toVault &&
                             settlement.R5[Byte].get == 0.toByte &&
                             ergPaid && assetPaid &&
@@ -316,15 +332,17 @@
             sigmaProp(false)
         } else {
             // Exactly one re-creating path. An index outside OUTPUTS reads SELF, which fails
-            // every path below: Refresh needs a later stamp than SELF has, and every other path
-            // a changed R9 field.
+            // every path below: Refresh needs a later creation height than SELF has, and every
+            // other path a changed R9 field.
             val next = OUTPUTS.getOrElse(refreshIndex.getOrElse(recollateralizeIndex.getOrElse(
                 payIndex.getOrElse(recordIndex.getOrElse(cureIndex.getOrElse(-1))))), SELF)
             val nextLender = next.R9[Coll[Long]].get
             val size = SELF.tokens.size
             val kept =
                 next.propositionBytes == SELF.propositionBytes &&
-                next.R4[Coll[Byte]].get == SELF.R4[Coll[Byte]].get &&
+                // The first Pay names the pot's NFT, whose id is this box's id; nothing else sets
+                // R4.
+                next.R4[Coll[Byte]].get == (if (pay && paid == 0L) SELF.id else SELF.R4[Coll[Byte]].get) &&
                 next.R5[Coll[Byte]].get == borrowerHash &&
                 next.R6[Coll[Long]].get == borrower &&
                 next.R7[Coll[(Coll[Byte], Long)]].get == SELF.R7[Coll[(Coll[Byte], Long)]].get &&
@@ -336,14 +354,15 @@
                     if (record) nextLender(5) else if (cure) 0L else deadline,
                     if (recollateralize) nextLender(6) else clock)
             val holds = if (cure || recollateralize) {
-                // ZC recollateralize: the same tokens, none lower, and more of something. A token
-                // bond holding none of its repayment token may take it on, appended last.
+                // The same tokens, none lower, and more of something. A token bond holding none of
+                // its repayment token may take it on, appended last. The size limit leaves room
+                // under the 4096-byte box limit for the registers to grow on later paths.
                 val appended =
                     next.tokens.size == size + 1 &&
                     !(collateral.exists { (t: (Coll[Byte], Long)) => t._1 == repaymentToken }) &&
                     next.tokens(size)._1 == repaymentToken
                 (next.tokens.size == size || appended) &&
-                next.value >= SELF.value &&
+                next.value >= SELF.value && next.bytesWithoutRef.size <= 4053 &&
                 next.tokens(0) == SELF.tokens(0) &&
                 SELF.tokens.indices.forall { (j: Int) =>
                     next.tokens(j)._1 == SELF.tokens(j)._1 && next.tokens(j)._2 >= SELF.tokens(j)._2
@@ -358,41 +377,44 @@
             } else {
                 next.tokens == SELF.tokens && next.value >= SELF.value
             }
+            // The height at which the next unpaid coupon is missed, and how many blocks before it
+            // the coupon quiet zone begins.
             val miss = firstDue + paid * step + grace
             val quietLen = max(2L, min(720L, grace / 2L))
             val allowed = if (refresh) {
+                // For a box more than 525600 blocks old, outside the 720 blocks before maturity.
                 val stamped = next.creationInfo._1
                 SELF.creationInfo._1 < HEIGHT - 525600 &&
                 (height < maturity - 720L || height >= maturity) &&
                 stamped > HEIGHT - 1000 && stamped <= HEIGHT - 60
             } else if (pay) {
-                val couponBox = OUTPUTS.getOrElse(getVar[Int](5).getOrElse(-1), SELF)
-                // A box at the coupon vault script naming this asset: this bond's coupon pool.
-                val pool = { (b: Box) =>
-                    blake2b256(b.propositionBytes) == CONST_COUPON_VAULT_HASH &&
-                    b.R4[Coll[Byte]].getOrElse(noToken) == asset
-                }
-                // What a box holds in the repayment asset.
-                val inRepayment = { (b: Box) =>
-                    if (repaysERG) b.value else b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) =>
-                        if (t._1 == repaymentToken) z + t._2 else z
-                    })
-                }
-                // The coupon plus what the pools spent here hold.
-                val poolIns = INPUTS.filter(pool)
-                val owed = poolIns.fold(coupon, { (a: Long, b: Box) => a + inRepayment(b) })
-                // Coupon R9(3) is payable from one period before its due height.
+                val potOuts = OUTPUTS.filter(atPot)
+                // What the pot held before this payment, in the repayment asset.
+                val before = potIns.fold(0L, { (a: Long, b: Box) => a + (if (repaysERG) b.value else coinIn(b)) })
+                // Units of the token this transaction would mint if this box is its first input.
+                val minted = OUTPUTS.fold(0L, { (a: Long, b: Box) =>
+                    val n = b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == SELF.id) z + t._2 else z })
+                    a + n
+                })
+                // The next coupon is payable from one period before its due height. An output that
+                // is the pot must hold the coupon on top of what the pot held before.
                 borrowerAuth && paid < count && height >= firstDue + (paid - 1L) * step &&
-                (poolIns.size == 0 || height < miss - quietLen) &&
-                pool(couponBox) && couponBox.creationInfo._1 > HEIGHT - 1000 &&
-                couponBox.R5[Coll[Byte]].isDefined == false &&
-                couponBox.tokens.size <= 1 &&
-                couponBox.tokens.forall { (t: (Coll[Byte], Long)) => t._1 == repaymentToken } &&
-                inRepayment(couponBox) >= owed &&
-                OUTPUTS.filter(pool).size == 1
+                potOuts.exists { (p: Box) => (if (repaysERG) p.value else coinIn(p)) >= before + coupon } &&
+                (if (paid == 0L) {
+                    // The first payment: one NFT is minted, and the new pot is checked whole,
+                    // since its own script does not run when it is created.
+                    minted == 1L &&
+                    potOuts.exists { (p: Box) =>
+                        p.R4[Coll[Byte]].get == asset && p.R5[Long].get == 0L &&
+                        p.R6[Coll[Byte]].get == repaymentToken && p.R7[Coll[Byte]].isDefined == false &&
+                        p.creationInfo._1 >= HEIGHT - 15 &&
+                        (if (repaysERG) p.tokens.size == 1 && p.value >= 1000000L + coupon
+                         else p.tokens.size == 2 && p.tokens(1)._1 == repaymentToken && p.value >= 1000000L)
+                    }
+                } else true)
             } else if (record) {
-                // k: the checkpoint recorded; until: how far the new deadline lies beyond
-                // HEIGHT plus the cure window, at most 15 blocks.
+                // k: the coupon whose due height is recorded. until: how far the new deadline lies
+                // beyond HEIGHT plus the cure window, at most 15 blocks.
                 val k = nextLender(4)
                 val checkpoint = firstDue + k * step
                 val until = nextLender(5) - height - borrower(13)
@@ -400,21 +422,24 @@
                 height >= checkpoint && height <= checkpoint + grace && height < maturity - 720L &&
                 until >= 0L && until <= 15L && nextLender(5) > 0L
             } else if (cure) {
-                borrowerAuth && deadline > 0L
+                // The deadline is set at least R6(13) blocks after the recording height, so the
+                // last test fails in the block that recorded the breach.
+                borrowerAuth && deadline > 0L && height > deadline - borrower(13)
             } else {
                 // Recollateralize: 60 blocks since the clock, which the successor re-sets.
                 borrowerAuth && height >= clock + 60L &&
                 nextLender(6) >= height - 15L && nextLender(6) <= height
             }
-            // The quiet zones: before the next unpaid coupon's miss height (Refresh and Record
-            // breach), and before an open breach's cure deadline (Refresh).
+            // The quiet zones: the last blocks before the next unpaid coupon is missed (no Refresh
+            // or Record breach) and before an open breach's deadline (no Refresh). Either path
+            // would spend this box, and so void a payment or cure the borrower has already sent.
             val quiet = ((refresh || record) && paid < count && height < miss &&
                 height >= miss - quietLen) ||
                 (refresh && deadline > 0L && height < deadline &&
                 height >= deadline - min(720L, borrower(13) / 2L))
             val covenanted = record || cure
-            // While liquidatable only Refresh may re-create the box; otherwise Refresh and
-            // Record breach are shut in their quiet zones.
+            // While liquidatable only Refresh may re-create the box. The covenant expression in
+            // var 8 runs with this box as SELF, and only for Record breach and Cure.
             sigmaProp(kept && holds && allowed && (if (liquidatable) refresh else !quiet) &&
                 (!covenanted || blake2b256(getVar[Coll[Byte]](8).get) == CONST_COVENANT_HASH)) &&
                 (if (covenanted) executeFromVar[SigmaProp](8) else sigmaProp(true))

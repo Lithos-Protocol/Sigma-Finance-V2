@@ -1,33 +1,78 @@
 {
-    // FI_Standard_Liquidation.ergo - pays an FI bond out to its settlement vault on liquidation
+    //////////////////////////////////////////////////////////
+    // FI_Standard_Liquidation.ergo — payout rule for a liquidated coupon bond
+    //////////////////////////////////////////////////////////
     // Author: CannonQ (2026)
     //
-    // An expression, not a box script. FI_Standard_Bond's R8 holds the blake2b256 hash of these
-    // bytes, and the bond runs them from its context var 0, with the bond as SELF, when it is
-    // liquidated. The bond itself decides whether it is liquidatable (maturity, a missed coupon,
-    // or an open breach past its deadline) and pins the vault script, tokens(0), the R4 tag, the
-    // path marker, a recent creation height (HEIGHT - 15 or later) and no R6 on the settlement
-    // output; this expression adds no eligibility test.
-    // FI_Standard_Order fills only an order whose R7 equals its CONST_LIQUIDATION_HASH, so every
-    // bond it creates carries this expression. That constant, and the one of the same name in
-    // FI_Standard_ERG_SigUSD_CollateralPolicy, must be blake2b256 of these bytes.
+    // This is an expression, not a box script: no box sits at it. A bond
+    // (FI_Standard_Bond.ergo) stores the blake2b256 hash of these bytes in its R8. When the
+    // bond is liquidated, the transaction supplies the bytes in context variable 0 and the
+    // bond runs them with itself as SELF. The expression decides one thing: how much of the
+    // bond, and of the coupons waiting to be collected, must reach the settlement box that
+    // the lender side later redeems. FI_Standard_Order.ergo and FI_Standard_PricedOrder.ergo
+    // only create bonds that carry this hash, and
+    // FI_Standard_ERG_SigUSD_CollateralPolicy.ergo only accepts such bonds.
     //
-    // Reads from the bond (SELF): R9, which must hold exactly 7 Longs; R9(0) is the lender fee
-    // reserve and must be within 0..SELF.value. Context var 1 (Int) names the settlement output.
+    // Reads:
+    //   SELF.value, SELF.tokens  the bond's nanoERG and tokens: 2 units of the bond asset
+    //                            first, then the collateral tokens.
+    //   SELF.R4 Coll[Byte]       once a coupon has been paid, the id of the NFT held by this
+    //                            bond's coupon pot (FI_Standard_CouponVault.ergo), the box
+    //                            that collects paid coupons. Before that, the bond asset id.
+    //   SELF.R7 Coll[(Coll[Byte], Long)]  the principal tokens, at most one entry; its id is
+    //                            the repayment token. Empty for a bond repaid in ERG.
+    //   SELF.R9 Coll[Long]       exactly 7 entries. Used here: R9(0), the fee reserve in
+    //                            nanoERG, and R9(3), the number of coupons paid.
+    //   context variable 1 Int   the index of the settlement box in OUTPUTS.
     //
-    // Checked here: the settlement output carries exactly SELF.tokens (the reserve, then all
-    // collateral tokens, same order) and at least SELF.value minus the fee reserve in nanoERG.
-    // So the fee reserve R9(0) goes wherever the sender of the liquidation puts it: it is the
-    // liquidator's pay. (On Repayment the bond instead sends it into the settlement.)
-    // The ZC liquidation expressions read R9 as 3 Longs, so they do not fit an FI bond.
+    // Liquidate:
+    //   inputs       the bond, and its coupon pot when there is one to collect.
+    //   outputs      the settlement box; the rest are not looked at here.
+    //   data inputs  none read here.
+    //   Checked here: the settlement box holds exactly the bond's tokens, in the same order,
+    //   plus the pot's repayment tokens, and no others. Its value is at least the bond's
+    //   nanoERG less R9(0), plus all of the pot's nanoERG. R9(0) lies between 0 and the
+    //   bond's value.
+    //
+    // Nuance: R9(0) is left for whoever sends the liquidation to direct as they like; it is
+    // their pay. Whether the bond may be liquidated yet, whether the pot has to be spent
+    // with it, and the settlement box's script and registers are all checked by the bond.
+    //////////////////////////////////////////////////////////
 
     val lender = SELF.R9[Coll[Long]].get
     val index = getVar[Int](1).get
-    if (lender.size != 7 || index < 0 || index >= OUTPUTS.size) {
+    val principal = SELF.R7[Coll[(Coll[Byte], Long)]].get
+    if (lender.size != 7 || index < 0 || index >= OUTPUTS.size || principal.size > 1) {
         sigmaProp(false)
     } else {
         val settlement = OUTPUTS(index)
+        // The coupon pot's NFT, once a coupon has been paid.
+        val nft = SELF.R4[Coll[Byte]].get
+        // The repayment token id; empty for an ERG bond, which matches no token.
+        val coin = principal.fold(SELF.id.slice(0, 0), { (a: Coll[Byte], t: (Coll[Byte], Long)) => t._1 })
+        // The coupon pot, found by its NFT at any input position. With no coupon paid R4 is still
+        // the bond asset, which the bond itself holds first, so nothing is looked for.
+        val pots = INPUTS.filter { (b: Box) => lender(3) >= 1L && b.tokens.size > 0 && b.tokens(0)._1 == nft }
+        // All the pot holds: its nanoERG, then its repayment tokens. Both are 0 with no pot.
+        val potErg = pots.fold(0L, { (a: Long, b: Box) => a + b.value })
+        val potTok = pots.fold(0L, { (a: Long, b: Box) =>
+            val n = b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == coin) z + t._2 else z })
+            a + n
+        })
+        // The position of the bond's first entry in the repayment token, or -1.
+        val first = SELF.tokens.indices.fold(-1, { (a: Int, j: Int) =>
+            if (a < 0 && SELF.tokens(j)._1 == coin) j else a
+        })
+        // The bond's own tokens, with the pot's repayment tokens added to the entry the bond
+        // already has for them, or appended last when it has none.
+        val expected = if (potTok == 0L) SELF.tokens
+            else if (first < 0) SELF.tokens.append(Coll((coin, potTok)))
+            else SELF.tokens.indices.map { (j: Int) =>
+                if (j == first) (coin, SELF.tokens(j)._2 + potTok) else SELF.tokens(j)
+            }
+        // The value may be higher than required; the token list must match exactly.
         sigmaProp(lender(0) >= 0L && lender(0) <= SELF.value &&
-            settlement.value >= SELF.value - lender(0) && settlement.tokens == SELF.tokens)
+            settlement.value >= SELF.value - lender(0) + potErg &&
+            settlement.tokens == expected)
     }
 }

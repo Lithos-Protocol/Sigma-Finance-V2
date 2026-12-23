@@ -42,16 +42,24 @@ import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
  *                          (context var)                                  request script is the FI mint, and the
  *                                                                         request was created fewer than 1051200
  *                                                                         blocks before HEIGHT
- * coupon pools             any pool box                                 NO: a pool made by the bond's Pay and one
- *                                                                         made by hand are equal in script, value,
- *                                                                         tokens and registers, and several can be
- *                                                                         unspent at once
+ * coupons uncollected      state box (bond, 2 units) + its coupon pot   yes: the pot holds the NFT, of supply 1, that
+ *                          (both data inputs) + the order's bytes        the bond's R4 names, under the pot script;
+ *                          (context var)                                 what it holds in the repayment asset, less an
+ *                                                                         ERG pot's 1000000 nanoERG, is uncollected. The
+ *                                                                         order box must be under 1000000 blocks old.
+ *                                                                         With no coupon paid there is no pot: 0
  * }}}
  *
- * The limit is on the coupon pools only: a reader can ask a pool for its script, its asset and what it holds, and a
- * forged pool answers the same. The fields that differ between the two (id, creation height, creating transaction)
- * do not say whether the bond's Pay made it. The bond's R9(3) says how many coupons were paid; nothing on chain says where
- * each of them is now.
+ * The pot's reader finds both boxes by what they hold, never by position, and needs exactly one of each. It reports the
+ * balance itself, which includes anything a carrier added; it never reports a count from a register. The order's age is
+ * the limit on all of it: while the order box is under 1000000 blocks old, no box made from it can have reached the
+ * storage-rent age (1051200), so the 2 units and the NFT are where the scripts put them. The age of the bond box itself
+ * would prove nothing: whoever takes a box under storage rent can make a new one. A pot left out of a settlement cannot
+ * be read, for the bond that names it is gone; nor can anyone collect from it, except in the block of that settlement,
+ * where a claim can still be shown the bond it spent.
+ *
+ * A data input shows a state that existed at the start of the block or was created in it. It may already have been spent
+ * in that block. A contract that pays on the answer must spend the box it relies on, or accept being one block behind.
  */
 class FiVerifiabilitySpec extends AnyPropSpec with FiStandardMarketSpecBase with FiStandardSharesSpecBase {
   import BondSpecBase._
@@ -152,13 +160,36 @@ class FiVerifiabilitySpec extends AnyPropSpec with FiStandardMarketSpecBase with
       |    v.R5[Coll[Long]].get(1) == getVar[Long](2).get)
       |}""".stripMargin
 
-  private val PoolReader =
+  private val PotReader =
     """{
-      |  // All a contract can ask of a coupon pool: the pool script, the asset in R4, and what it holds.
-      |  val p = CONTEXT.dataInputs(0)
-      |  val held = p.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_COUPON_TOKEN) z + t._2 else z })
-      |  sigmaProp(blake2b256(p.propositionBytes) == CONST_COUPON_VAULT_HASH &&
-      |    p.R4[Coll[Byte]].get == CONST_ASSET && held == getVar[Long](0).get)
+      |  // Decides how much of an FI bond's coupons is uncollected, in the repayment asset: var 0 the order's bytes,
+      |  // var 1 the amount. The bond and its pot are data inputs, in any order and among any others.
+      |  val bytes = getVar[Coll[Byte]](0).get
+      |  val amount = getVar[Long](1).get
+      |  val origin = Global.deserializeTo[Box](bytes)
+      |  val asset = blake2b256(bytes)
+      |  val coin = CONST_COIN
+      |  val bonds = CONTEXT.dataInputs.filter { (b: Box) =>
+      |    b.tokens.size > 0 && b.tokens(0)._1 == asset && b.tokens(0)._2 == 2L &&
+      |    blake2b256(b.propositionBytes) == CONST_BOND_HASH
+      |  }
+      |  sigmaProp(
+      |    blake2b256(origin.propositionBytes) == CONST_ORDER_HASH &&
+      |    HEIGHT.toLong - origin.creationInfo._1.toLong < 1000000L &&
+      |    bonds.size == 1 &&
+      |    bonds.exists { (d: Box) =>
+      |      val nft = d.R4[Coll[Byte]].get
+      |      val pots = CONTEXT.dataInputs.filter { (p: Box) =>
+      |        p.tokens.size > 0 && p.tokens(0)._1 == nft &&
+      |        blake2b256(p.propositionBytes) == CONST_COUPON_VAULT_HASH
+      |      }
+      |      if (d.R9[Coll[Long]].get(3) < 1L) amount == 0L
+      |      else nft != asset && pots.size == 1 && pots.exists { (p: Box) =>
+      |        val held = if (coin.size == 0) max(0L, p.value - 1000000L)
+      |          else p.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) => if (t._1 == coin) z + t._2 else z })
+      |        held == amount
+      |      }
+      |    })
       |}""".stripMargin
 
   // ═══ ORIGIN ═══════════════════════════════════════════════════════════════
@@ -365,9 +396,9 @@ class FiVerifiabilitySpec extends AnyPropSpec with FiStandardMarketSpecBase with
       val b0 = fiIn(w, fiBox(w))
       val settled0 = spendOutput(ok(borrower(ctx), fiRepayTx(w, b0, w.due(0) - 10)), 0)
       val settledAt = w.due(0) - 10
-      val pull = ok(executor(ctx), pullTx(w, m.vault, settled0, settledAt + PullWait))
+      val pull = ok(executor(ctx), pullTx(w, m.vault, settled0, settledAt))
       val pv = spendOutput(pull, 0)
-      val h1 = settledAt + PullWait + 1
+      val h1 = settledAt + 1
       ok(executor(ctx), read(pv, h1, req, 0, N))
       no(executor(ctx), read(pv, h1, req, -1, N))            // no longer holding
       no(executor(ctx), read(pv, h1, req, 1, N))             // repaid, not liquidated
@@ -388,10 +419,10 @@ class FiVerifiabilitySpec extends AnyPropSpec with FiStandardMarketSpecBase with
       val liqAt = w.due(0) + grace
       val bondBox = fiIn(w, fiBox(w))
       val settled1 = spendOutput(ok(executor(ctx), fiLiquidateTx(w, bondBox, liqAt)), 0)
-      val pv2 = spendOutput(ok(executor(ctx), pullTx(w, m2.vault, settled1, liqAt + PullWait)), 0)
-      ok(executor(ctx), read(pv2, liqAt + PullWait + 1, req2, 1, N))
-      no(executor(ctx), read(pv2, liqAt + PullWait + 1, req2, 0, N))
-      no(executor(ctx), read(pv2, liqAt + PullWait + 1, req2, -1, N))
+      val pv2 = spendOutput(ok(executor(ctx), pullTx(w, m2.vault, settled1, liqAt)), 0)
+      ok(executor(ctx), read(pv2, liqAt + 1, req2, 1, N))
+      no(executor(ctx), read(pv2, liqAt + 1, req2, 0, N))
+      no(executor(ctx), read(pv2, liqAt + 1, req2, -1, N))
     }
   }
 
@@ -424,47 +455,172 @@ class FiVerifiabilitySpec extends AnyPropSpec with FiStandardMarketSpecBase with
     }
   }
 
-  // ═══ THE LIMIT: COUPON POOLS ══════════════════════════════════════════════
+  // ═══ UNCOLLECTED COUPONS ══════════════════════════════════════════════════
 
-  property("a reader cannot tell a coupon pool the bond paid from one made by hand, nor know it has seen every pool") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val r = reader(ctx, PoolReader, "CONST_COUPON_VAULT_HASH" -> hashed(fi(ctx).couponVault),
-        "CONST_ASSET" -> Colls.fromArray(bondAsset.getBytes), "CONST_COUPON_TOKEN" -> Colls.fromArray(SigUSD.getBytes))
-      def read(pool: InputUTXO, h: Int, held: Long): Tx = readTx(ctx, r, h, Seq(0 -> lng(held)), Seq(pool))
-      val b0 = fiIn(w, fiBox(w))
-      val early = w.due(0) - 10
-      // Coupon 0, paid by the bond's own Pay: the pool is the Pay's output 1.
-      val pay0 = ok(borrower(ctx), payTx(w, b0, early))
-      val b1 = spendOutput(pay0, 0)
-      val real = spendOutput(pay0, 1)
-      // A box made by hand at the pool script, naming the same asset, holding the same amount. No bond paid it.
-      val forged = vaultIn(w, early, index = 5)
-      // Script, value, tokens and registers are equal. The id, creation height and creating transaction differ,
-      // and none of them says whether the bond's Pay made the box.
-      real.toUTXO.contract.propBytes.toSeq shouldBe forged.toUTXO.contract.propBytes.toSeq
-      real.value shouldBe forged.value
-      real.tokens shouldBe forged.tokens
-      real.registers.map(_.getValue.toString) shouldBe forged.registers.map(_.getValue.toString)
-      // The reader accepts both as "a pool of this bond holding one coupon", and refuses a wrong amount of either.
-      ok(executor(ctx), read(real, early + 1, w.coupon))
-      ok(executor(ctx), read(forged, early + 1, w.coupon))
-      no(executor(ctx), read(real, early + 1, w.coupon + 1L))
-      no(executor(ctx), read(forged, early + 1, w.coupon + 1L))
-      // The unit holder can collect the forged pool too: a gift, but a contract adding up pools counts it.
-      ok(lender(ctx), collectTx(w, Seq(forged), Seq(unit(ctx, early + 1)), early + 1))
-      // Coupon 1, paid without spending the first pool: two pools of one bond are unspent at once.
-      val pay1 = ok(borrower(ctx), payTx(w, b1, w.due(0) + 1))
-      val b2 = spendOutput(pay1, 0)
-      val second = spendOutput(pay1, 1)
-      r9(b2)(3) shouldBe 2L
-      // Shown either pool, the reader sees one coupon. The bond says two were paid. Nothing on chain tells the
-      // reader whether the other coupon was collected or sits in a box it was not shown.
-      ok(executor(ctx), read(real, w.due(0) + 2, w.coupon))
-      ok(executor(ctx), read(second, w.due(0) + 2, w.coupon))
-      no(executor(ctx), read(real, w.due(0) + 2, 2L * w.coupon))
-      // Both are still collectable together by the unit holder: two coupons are really there.
-      ok(lender(ctx), collectTx(w, Seq(real, second), Seq(unit(ctx, w.due(0) + 2)), w.due(0) + 2))
+  private val kinds = Seq[Kind](TokenBond, ErgBond)
+
+  private def potReader(w: W, edits: (String, String)*): Contract =
+    FiStandardSpecBase.variant(w.ctx, s"pot reader|${w.erg}", FiStandardSpecBase.edited(PotReader, edits),
+      "CONST_ORDER_HASH" -> hashed(fiMarket(w).order), "CONST_BOND_HASH" -> hashed(w.bond),
+      "CONST_COUPON_VAULT_HASH" -> hashed(fi(w.ctx).couponVault), "CONST_COIN" -> Colls.fromArray(repaymentBytes(w)))
+
+  /** A bond made by its order's fill, with coupon 0 paid: the order box, the bond, its pot, and the bond before the Pay. */
+  private case class Paid(w: W, order: InputUTXO, bond: InputUTXO, pot: InputUTXO, before: InputUTXO) {
+    val asset: ErgoId = bond.tokens.head.id
+    val h: Int = w.due(0)
+    def born: Int = order.input.getCreationHeight
+  }
+  private def paidBond(ctx: BlockchainContext, kind: Kind): Paid = {
+    val w = world(ctx, kind)
+    val f = fillOf(w)
+    val before = spendOutput(ok(lender(ctx), fiFillTx(f)), 1)
+    val pay = ok(borrower(ctx), payTx(w, before, w.due(0) - 10))
+    Paid(w, f.orderIn, spendOutput(pay, 0), spendOutput(pay, 1), before)
+  }
+  private def readPot(x: Paid, c: Contract, amount: Long, data: Seq[InputUTXO], order: InputUTXO = null, h: Int = -1): Tx =
+    readTx(x.w.ctx, c, if (h < 0) x.h else h, Seq(0 -> bytesValue((if (order == null) x.order else order).bytes), 1 -> lng(amount)), data)
+  private def remade(x: Paid, u: UTXO, index: Int = 15): InputUTXO = inputAt(u.setCreationHeight(x.h - 5), x.w.ctx, index, "ce" * 32)
+
+  for (kind <- kinds) {
+    property(s"a reader decides how much of a bond's coupons is uncollected ($kind): none before the first Pay, each Pay's coupon, none after a claim") {
+      withCtx { ctx =>
+        val x = paidBond(ctx, kind)
+        val w = x.w
+        val r = potReader(w)
+        def held(n: Long, data: Seq[InputUTXO], h: Int = -1): Unit = {
+          ok(executor(ctx), readPot(x, r, n, data, h = h))
+          Seq(n - 1L, n + 1L).foreach(m => no(executor(ctx), readPot(x, r, m, data, h = h)))
+        }
+        // No coupon paid: 0, with no pot to show.
+        held(0L, Seq(x.before))
+        held(w.coupon, Seq(x.bond, x.pot))
+        // In any order and among other boxes, one that holds no token included.
+        held(w.coupon, Seq(wallet(ctx, other(ctx), 16, x.h), x.pot, oracle(ctx, w.calm, x.h), x.bond))
+        // A paid bond shown without its pot is no answer, 0 least of all.
+        Seq(0L, w.coupon).foreach(n => no(executor(ctx), readPot(x, r, n, Seq(x.bond))))
+        no(executor(ctx), readPot(x, r, w.coupon, Seq(x.pot)))
+        no(executor(ctx), readPot(x, r, 0L, Seq.empty))
+        // The second coupon, then the claim of both, then a third.
+        val pay1 = ok(borrower(ctx), payTx(w, x.bond, w.due(0) + 1, pots = Seq(x.pot)))
+        val (b2, p2) = (spendOutput(pay1, 0), spendOutput(pay1, 1))
+        held(2L * w.coupon, Seq(b2, p2), h = w.due(0) + 2)
+        val c = claimableAt(p2)
+        val p3 = spendOutput(ok(lender(ctx), potClaimTx(w, p2, Seq(b2), c, home = unit(ctx, x.h - 50, asset = x.asset))), 0)
+        held(0L, Seq(b2, p3), h = c + 1)
+        // What a carrier added is there to collect, and is reported.
+        held(w.coupon + 3L, Seq(x.bond, remade(x, potNext(w, x.pot, 3L))))
+        // Settled, the bond is gone and there is nothing to read; the settlement holds the coupons.
+        val vault = spendOutput(ok(borrower(ctx), fiRepayTx(w, b2, c + 2, pots = Seq(p3))), 0)
+        Seq(0L, w.coupon).foreach(n => no(executor(ctx), readPot(x, r, n, Seq(vault, p3), h = c + 3)))
+      }
+    }
+
+    property(s"a reader of uncollected coupons ($kind): no look-alike of the bond or of the pot is taken for it, and beside the real ones none changes the answer") {
+      withCtx { ctx =>
+        val x = paidBond(ctx, kind)
+        val w = x.w
+        val r = potReader(w)
+        val any = Contract.SIGMA_TRUE
+        val nft = x.pot.tokens.head.id
+        def bondAs(c: Contract, tokens: Seq[Token], r4: ErgoId = nft): InputUTXO =
+          remade(x, x.bond.toUTXO.setContract(c).setTokens(tokens: _*).withRegNum(4, bytesValue(r4.getBytes)))
+        val two = Token(x.asset, 2L)
+        val n = w.coupon
+        ok(executor(ctx), readPot(x, r, n, Seq(x.bond, x.pot)))
+        // In the bond's place.
+        Seq("the lender's box holding 1 unit" -> unit(ctx, x.h, asset = x.asset),
+          "1 unit at the bond script, naming the pot" -> bondAs(w.bond, Seq(Token(x.asset, 1L))),
+          "2 units of another token, naming the pot" -> bondAs(any, Seq(Token(otherBondAsset, 2L))),
+          "2 units of another token at the bond script, naming the pot" -> bondAs(w.bond, Seq(Token(otherBondAsset, 2L))),
+          "the settlement of the bond" -> remade(x, settled(w, x.bond, 5L * minBox, x.bond.tokens, 1.toByte)),
+          "a vault-script box holding 2 units, naming the pot" -> bondAs(scripts(ctx).vault, Seq(two)),
+          "2 units at any script, naming the pot" -> bondAs(any, Seq(two)),
+          "the bond naming another pot" -> bondAs(w.bond, x.bond.tokens, r4 = otherNft),
+          "another bond" -> bondAs(w.bond, Seq(Token(otherBondAsset, 2L)), r4 = otherNft),
+          "the bond before its first Pay" -> x.before
+        ).foreach { case (name, box) =>
+          withClue(s"$name: ") {
+            no(executor(ctx), readPot(x, r, n, Seq(box, x.pot)))
+            // Two boxes with the 2 units cannot both be unspent on chain; every other may stand beside the bond.
+            if (!Seq("the bond naming another pot", "the bond before its first Pay").contains(name))
+              ok(executor(ctx), readPot(x, r, n, Seq(box, x.bond, x.pot)))
+          }
+        }
+        // In the pot's place: each holds more than the pot does.
+        def potAs(id: ErgoId, asset: ErgoId, c: Contract = null): InputUTXO = remade(x, potBox(w, nft = id, asset = asset, coupons = 5L * n, contract = c))
+        Seq("a second pot of this asset" -> potAs(otherNft, x.asset),
+          "another bond's pot" -> potAs(otherNft, otherBondAsset),
+          "the NFT at any script" -> potAs(nft, x.asset, any),
+          "a box at the pot script holding the unit" -> potAs(x.asset, x.asset),
+          "a box at the pot script holding coupons and no NFT" -> remade(x, UTXO(fi(ctx).couponVault, potErg(w, 5L * n),
+            if (w.erg) Nil else Seq(Token(SigUSD, 5L * n)), potRegs(w, asset = x.asset)))
+        ).foreach { case (name, box) =>
+          withClue(s"$name: ") {
+            Seq(n, 5L * n).foreach(m => no(executor(ctx), readPot(x, r, m, Seq(x.bond, box))))
+            ok(executor(ctx), readPot(x, r, n, Seq(box, x.bond, x.pot)))
+            no(executor(ctx), readPot(x, r, 6L * n, Seq(box, x.bond, x.pot)))
+          }
+        }
+      }
     }
   }
+  private def potErg(w: W, n: Long): Long = FiStandardSpecBase.PotFloor + (if (w.erg) n else 0L)
+
+  // One condition, one test: the reader refuses `bad`, accepts `good`, and without the condition accepts `bad`.
+  private type Read = (Paid, Contract) => Tx
+  private val honest: Read = (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, x.pot))
+  private def condition(title: String, edits: (String, String)*)(good: Read)(bad: Read): Unit =
+    property(s"a reader of uncollected coupons: $title") {
+      withCtx { ctx =>
+        val x = paidBond(ctx, TokenBond)
+        no(executor(ctx), bad(x, potReader(x.w)))
+        ok(executor(ctx), good(x, potReader(x.w)))
+        ok(executor(ctx), bad(x, potReader(x.w, edits: _*)))
+      }
+    }
+  private def spare(title: String, edits: (String, String)*)(good: Read): Unit =
+    property(s"a reader of uncollected coupons: $title") {
+      withCtx { ctx =>
+        val x = paidBond(ctx, TokenBond)
+        ok(executor(ctx), good(x, potReader(x.w)))
+        no(executor(ctx), good(x, potReader(x.w, edits: _*)))
+      }
+    }
+  /** The bond and its pot as if `origin` had been the order: the asset is its id. */
+  private def fromOrigin(x: Paid, origin: InputUTXO): Seq[InputUTXO] = Seq(
+    remade(x, x.bond.toUTXO.setTokens(Token(origin.id, 2L) +: x.bond.tokens.drop(1): _*)),
+    remade(x, x.pot.toUTXO.withRegNum(4, bytesValue(origin.id.getBytes)), index = 16))
+
+  condition("the bytes in var 0 are a box at the FI order script", "blake2b256(origin.propositionBytes) == CONST_ORDER_HASH &&" -> "true &&")(honest)(
+    (x, c) => { val hand = inputAt(UTXO(otherTree(x.w.ctx), minBox, Seq.empty, Seq.empty, Some(x.h - 20)), x.w.ctx, 11)
+      readPot(x, c, x.w.coupon, fromOrigin(x, hand), order = hand) })
+  condition("the order box is under 1000000 blocks old, so nothing made from it can have been taken under storage rent",
+    "HEIGHT.toLong - origin.creationInfo._1.toLong < 1000000L &&" -> "true &&")(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, x.pot), h = x.born + 999999))(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, x.pot), h = x.born + 1000000))
+  condition("the bond's asset is the order's id", "b.tokens(0)._1 == asset && b.tokens(0)._2 == 2L" -> "b.tokens(0)._2 == 2L")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(remade(x, x.bond.toUTXO.setTokens(Token(otherBondAsset, 2L) +: x.bond.tokens.drop(1): _*)), x.pot)))
+  condition("the bond holds exactly 2 units", "b.tokens(0)._2 == 2L &&" -> "true &&")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(remade(x, x.bond.toUTXO.setTokens(Token(x.asset, 1L) +: x.bond.tokens.drop(1): _*)), x.pot)))
+  condition("the bond is at the FI bond script", "b.tokens(0)._2 == 2L &&\n    blake2b256(b.propositionBytes) == CONST_BOND_HASH" -> "b.tokens(0)._2 == 2L")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(remade(x, x.bond.toUTXO.setContract(Contract.SIGMA_TRUE)), x.pot)))
+  condition("exactly one bond is shown", "bonds.size == 1 &&" -> "true &&")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, remade(x, x.bond.toUTXO.withRegNum(4, bytesValue(otherNft.getBytes))), x.pot)))
+  condition("exactly one pot is shown", "pots.size == 1 &&" -> "true &&")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, x.pot, remade(x, potNext(x.w, x.pot, 5L)))))
+  condition("the pot is the box holding the NFT the bond's R4 names", "p.tokens(0)._1 == nft &&" -> "true &&")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, remade(x, potBox(x.w, nft = otherNft, asset = x.asset)))))
+  condition("the pot is at the pot script", "p.tokens(0)._1 == nft &&\n        blake2b256(p.propositionBytes) == CONST_COUPON_VAULT_HASH" -> "p.tokens(0)._1 == nft")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(x.bond, remade(x, x.pot.toUTXO.setContract(Contract.SIGMA_TRUE)))))
+  condition("the bond's R4 names a pot's NFT, not the bond asset", "nft != asset &&" -> "true &&")(honest)(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(remade(x, x.bond.toUTXO.withRegNum(4, bytesValue(x.asset.getBytes))),
+      remade(x, potBox(x.w, nft = x.asset, asset = x.asset), index = 16))))
+  condition("the amount is what the pot holds", "held == amount" -> "true")(honest)((x, c) => readPot(x, c, x.w.coupon + 1L, Seq(x.bond, x.pot)))
+  condition("with no coupon paid the amount is 0", "amount == 0L" -> "true")(
+    (x, c) => readPot(x, c, 0L, Seq(x.before)))((x, c) => readPot(x, c, x.w.coupon, Seq(x.before)))
+  spare("with no coupon paid it needs no pot", "if (d.R9[Coll[Long]].get(3) < 1L) amount == 0L\n      else nft" -> "nft")((x, c) => readPot(x, c, 0L, Seq(x.before)))
+  spare("a data input holding no token is passed over in the search for the bond", "b.tokens.size > 0 &&" -> "true &&")(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(wallet(x.w.ctx, other(x.w.ctx), 16, x.h), x.bond, x.pot)))
+  spare("a data input holding no token is passed over in the search for the pot", "p.tokens.size > 0 &&" -> "true &&")(
+    (x, c) => readPot(x, c, x.w.coupon, Seq(wallet(x.w.ctx, other(x.w.ctx), 16, x.h), x.bond, x.pot)))
 }

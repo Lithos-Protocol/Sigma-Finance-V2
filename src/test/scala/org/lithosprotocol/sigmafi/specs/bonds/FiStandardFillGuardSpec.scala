@@ -149,12 +149,13 @@ class FiStandardFillGuardSpec extends AnyPropSpec with FiStandardMarketSpecBase 
 
   /**
    * Around each world's boundary, on ONE oracle box: the guarded fill passes exactly when the bond it would
-   * create cannot be recorded as breached at its first checkpoint on that same box. Coupon 0 falls due 10
-   * blocks after the start, so the box (created 5 blocks before the fill) is fresh at both.
+   * create cannot be recorded as breached at its first checkpoint on that same box. Coupon 0 falls due 120
+   * blocks after the start, the guard's least, and the oracle age is 200, so the box (created 5 blocks before the fill) is
+   * fresh at both.
    */
   property("tie: a fill the guard passes is not recordable as breached on the same oracle box; one it refuses is") {
     withCtx { ctx =>
-      val worlds = for (kind <- kinds; ratio <- Seq(15000L, 17000L)) yield withTerms(world(ctx, kind), 9 -> 10L, 12 -> ratio)
+      val worlds = for (kind <- kinds; ratio <- Seq(15000L, 17000L)) yield withTerms(world(ctx, kind), 9 -> 120L, 12 -> ratio, 14 -> 200L)
       for (w <- worlds) {
         // At 170%: the ERG bond holds down to 0.58 ERG per USD, the SigUSD bond up to 0.514705882.
         val (pass, fail) = if (w.terms(12) == 15000L) edge(w) else if (w.erg) (580000000L, 579999999L) else (514705882L, 514705883L)
@@ -211,7 +212,7 @@ class FiStandardFillGuardSpec extends AnyPropSpec with FiStandardMarketSpecBase 
 
   // ═══ AUDIT FIXES ══════════════════════════════════════════════════════════
 
-  property("F-012: the guard reads the repayment asset from the bond's R7: empty is ERG, SigUSD alone is SigUSD, anything else refuses") {
+  property("the guard reads the repayment asset from the bond's R7: empty is ERG, SigUSD alone is SigUSD, anything else refuses") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)

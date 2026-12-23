@@ -9,12 +9,11 @@ import sigma.Colls
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
 /**
- * Adversarial review 2 of the FI market contracts (order, lend offer, collateral policy, fill guard).
- * Each FINDING is closed: its property refuses the attack, a mutant compiled from the contract file without
- * the fix signs it (so the fix is what refuses it), and the honest path is kept. The FAILED ATTACK
- * properties pin the lines that stopped an attack.
+ * Refusals of the FI market contracts (order, lend offer, collateral policy, fill guard). Where a property
+ * names a rule, the contract refuses the transaction, a mutant compiled from the contract file without that
+ * rule signs it (so the rule is what refuses it), and the honest path beside it signs.
  */
-class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
+class FiStandardOfferRefusalsSpec extends AnyPropSpec with FiStandardMarketSpecBase {
   import BondSpecBase._
   import ZcStandardSpecBase._
 
@@ -45,16 +44,16 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
   private def orderVariant(w: W, edits: (String, String)*): Contract =
     FiStandardMarketSpecBase.orderFor(w.ctx, w.bond, repaymentBytes(w), edits: _*)
 
-  // ═══ FINDING 1 (closed): the offer bought a bond that was already liquidatable ════════
+  // ═══ THE OFFER BUYS NO BOND THAT IS ALREADY LIQUIDATABLE ═════════════════
 
-  // The fix: the existing-bond branch requires the bond's own `liquidatable` to be false. Mutants without
+  // The existing-bond branch requires the bond's own `liquidatable` to be false. Mutants without
   // each half: the missed-coupon count, and the open breach at its deadline.
   private val noMissedCheck =
     "lender(3) >= (if (HEIGHT.toLong < lender(1) + borrower(9) + borrower(11)) 0L" -> "lender(3) >= (if (true) 0L"
   private val noDeadlineCheck = "(lender(5) == 0L || HEIGHT.toLong < lender(5))" -> "true"
 
   for (kind <- kinds) {
-    property(s"FINDING 1 $kind (closed): an offer refuses a unit of a bond whose coupon is missed; without the missed-coupon rule it buys it") {
+    property(s"$kind: an offer refuses a unit of a bond whose coupon is missed; without the missed-coupon rule it buys it") {
       withCtx { ctx =>
         val l = held(ctx, kind)
         val w = l.w
@@ -76,7 +75,7 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("FINDING 1 (closed): an offer refuses a unit of a bond whose open breach has reached its deadline; without the deadline rule it buys it") {
+  property("an offer refuses a unit of a bond whose open breach has reached its deadline; without the deadline rule it buys it") {
     withCtx { ctx =>
       val l = held(ctx, TokenBond)
       val w = l.w
@@ -88,13 +87,13 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("FINDING 1 cost (closed): under the real policy at a 50% floor the offer no longer pays 650 SigUSD for a defaulted unit whose collateral is worth $5") {
+  property("under the real policy at a 50% floor the offer does not pay 650 raw SigUSD for a defaulted unit whose collateral is worth $5") {
     withCtx { ctx =>
       val l = held(ctx, TokenBond)
       val w = l.w
       val h = w.due(0) + grace
       // 1.4 ERG per USD: 7 ERG of collateral is $5 against $8 owed (62.5%), above a 50% floor. The real policy
-      // now also refuses it as below the bond's own 150% ratio (F-026); that term is taken out here so the
+      // also refuses it as below the bond's own 150% ratio; that term is taken out here so the
       // offer's missed-coupon rule is shown alone.
       val policy = FiStandardMarketSpecBase.policyFor(ctx, repaymentBytes(w),
         " &&\n            collateralValue * 10000L.toBigInt >= debtValue * borrower(12).toBigInt" -> "")
@@ -114,7 +113,7 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("FINDING 1 fix (applied): the offer refuses both purchases at their edges and keeps the performing ones") {
+  property("an offer refuses a unit of a bond with a missed coupon or a breach at its deadline, at the exact block, and buys a performing one") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val l = held(ctx, kind)
@@ -136,23 +135,23 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  // ═══ FINDING 2 (closed): the "settled bond" test passed for the wrong reason ═══════
-  // FiStandardLendOfferSpec's "the origin must be the FI order ..." now also refuses the forged vault below and
+  // ═══ A SETTLED BOND'S VAULT BOX IS NOT A BOND ═════════════════════════════
+  // FiStandardLendOfferSpec's "the origin must be the FI order ..." also refuses the forged vault below and
   // signs it against the offer without the state-script check, so that check is pinned there.
 
-  property("FINDING 2 (closed): a settled bond's vault box can carry FI-shaped R6/R9; only CONST_BOND_HASH refuses it") {
+  property("a settled bond's vault box can carry FI-shaped R6/R9; only CONST_BOND_HASH refuses it") {
     withCtx { ctx =>
       val l = held(ctx, ErgBond)
       val w = l.w
       val h = l.f.height + 50
-      // The repayer wrote the vault box: the bond pinned only its script, tokens(0), R4 and R5. It now also refuses
-      // an R6 on it (round 3, C), so the forged box is written through the bond without that term.
-      def forgedRegs(b: InputUTXO) = repaid(w, b).registers ++ Seq(longsValue(w.terms: _*), Protocol.tokensValue(Seq.empty),
+      // The repayer wrote the vault box: the bond pinned only its script, tokens(0), R4 and R5. It also refuses
+      // an R6 on it too, so the forged box is written through the bond without that term.
+      def forgedRegs(b: InputUTXO) = repaid(w, b, h).registers ++ Seq(longsValue(w.terms: _*), Protocol.tokensValue(Seq.empty),
         bytesValue(fi(ctx).payout.hashedValueBytes), longsValue(bornState(w): _*))
-      no(borrower(ctx), fiRepayTx(w, l.state, h, settle = repaid(w, l.state).setRegs(forgedRegs(l.state): _*)))
+      no(borrower(ctx), fiRepayTx(w, l.state, h, settle = repaid(w, l.state, h).setRegs(forgedRegs(l.state): _*)))
       val loose = inputAt(l.state.toUTXO.setContract(FiStandardSpecBase.bondVariant(ctx, repaymentBytes(w), fi(ctx).couponVault,
         " &&\n                    settlement.R6[Coll[Byte]].isDefined == false" -> "")), ctx, 0, "cd" * 32)
-      val forged = spendOutput(ok(borrower(ctx), fiRepayTx(w, loose, h, settle = repaid(w, loose).setRegs(forgedRegs(loose): _*))), 0)
+      val forged = spendOutput(ok(borrower(ctx), fiRepayTx(w, loose, h, settle = repaid(w, loose, h).setRegs(forgedRegs(loose): _*))), 0)
       val plain = spendOutput(ok(borrower(ctx), fiRepayTx(w, l.state, h)), 0)
       // The real offer refuses both.
       no(executor(ctx), buyTx(w, l.origin, plain, fiOffer(w), unitPrice(w), h + 1))
@@ -165,10 +164,10 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  // ═══ FINDING 3 (closed): anyone's expiry refund of an offer read R6 and R7 first ══
+  // ═══ ANYONE'S EXPIRY REFUND OF AN OFFER READS NEITHER R6 NOR R7 ═══════════
 
-  // The offer as it was: R6 and R7 read before the expiry branch.
-  private val hoisted = Seq(
+  // A mutant of the offer that reads R6 and R7 before the expiry branch.
+  private val readsBeforeExpiry = Seq(
     "            // R6 and R7 are read only here, so a box with either malformed still refunds.\n" +
       "            val bounds = SELF.R7[Coll[Long]].get\n            val policyRecord = SELF.R6[Coll[Byte]].get\n" +
       "            val policyHash = policyRecord.slice(0, 32)\n" -> "",
@@ -181,7 +180,7 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     Seq(offer.setRegs(offer.registers.take(3): _*), offer.withRegNum(7, bytesValue(Array[Byte](1))),
       offer.withRegNum(6, longsValue(1L)))
 
-  property("FINDING 3 (closed): an offer with R7 absent or mistyped (or R6 mistyped) is expiry-refunded by anyone; with the reads before the expiry branch it is not") {
+  property("an offer with R7 absent or mistyped (or R6 mistyped) is expiry-refunded by anyone; with the reads before the expiry branch it is not") {
     withCtx { ctx =>
       val w = world(ctx)
       val exp = ctx.getHeight + 50
@@ -191,13 +190,12 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
         txAt(ctx, exp, Seq(in, wallet(ctx, executor(ctx), 9, created(w))),
           Seq(tagged(lenderTree(ctx), b.value - batchingFee, in.id, b.tokens)), executor(ctx).getAddress)
       }
-      def cancel(b: UTXO): Tx = txAt(ctx, exp, Seq(inputAt(b, ctx, 1), wallet(ctx, lender(ctx), 9, created(w))),
-        Seq(UTXO(lenderTree(ctx), b.value, b.tokens)), lender(ctx).getAddress)
+      def cancel(b: UTXO): Tx = cancelTx(ctx, inputAt(b, ctx, 1), lender(ctx), exp)
       ok(executor(ctx), refund(offer))
-      val before = offerVariant(w, hoisted: _*)
+      val early = offerVariant(w, readsBeforeExpiry: _*)
       malformed(offer).foreach { bad =>
         ok(executor(ctx), refund(bad))
-        no(executor(ctx), refund(bad.setContract(before)))
+        no(executor(ctx), refund(bad.setContract(early)))
         ok(lender(ctx), cancel(bad)) // the owner's cancel works either way
       }
       // Wrong length but right type refunds (the size checks sit after the expiry branch).
@@ -205,7 +203,7 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("FINDING 3 fix (applied): the fill is unchanged; an offer with R7 absent, mistyped or of the wrong length still never fills") {
+  property("the fill signs for a well-formed offer; an offer with R7 absent, mistyped or of the wrong length still never fills") {
     withCtx { ctx =>
       val w = world(ctx)
       val f = fillOf(w)
@@ -215,23 +213,23 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  // ═══ FINDING 4 (closed): a backdated start could put checkpoint 0 before the fill ════
-  // Fixed in the FI order (every FI bond has it): with coupons, the first due height is at or after the fill.
+  // ═══ A BACKDATED START CANNOT PUT CHECKPOINT 0 BEFORE THE FILL ═════════════
+  // The FI order holds this rule (every FI bond has it): with coupons, the first due height is at or after the fill.
 
   private val noFirstDueRule = "start + firstOffset >= HEIGHT.toLong && grace <= period &&" -> "grace <= period &&"
 
-  property("FINDING 4 (closed): a schedule whose first due height precedes the fill is refused by the order, so no offer buys it") {
+  property("a schedule whose first due height precedes the fill is refused by the order, so no offer buys it") {
     withCtx { ctx =>
       val h = fillHeight(world(ctx))
-      // Start 8 back, first due at the start, one coupon; period and grace 38, so the first miss is 30 blocks
-      // after the fill (the order's least).
-      val filled = withTerms(startedAt(world(ctx), h - 8), 8 -> 1L, 9 -> 0L, 10 -> 38L, 11 -> 38L)
+      // Start 8 back, first due at the start, one coupon; period and grace 240, the covenant order's least grace, so
+      // the first miss is 232 blocks after the fill.
+      val filled = withTerms(startedAt(world(ctx), h - 8), 8 -> 1L, 9 -> 0L)
       no(lender(ctx), fiFillTx(fillOf(filled)))
       no(executor(ctx), offerFillTx(fillOf(filled), fiOffer(filled)))
       // The order without the first-due rule fills it: that rule refuses it.
       ok(lender(ctx), fiFillTx(fillOf(filled, orderScript = orderVariant(filled, noFirstDueRule))))
-      // Why, on hand-made boxes with grace 10 (missed at h + 2, the order's minimum; the FI order now also
-      // refuses a covenant grace under 30): Record at the fill height and the next block is refused by the
+      // Why, on hand-made boxes with grace 10 (missed at h + 2, the order's minimum; the FI order also
+      // refuses a covenant grace under 240): Record at the fill height and the next block is refused by the
       // quiet zone [h - 3, h + 2) ...
       val w = withTerms(startedAt(world(ctx), h - 8), 8 -> 1L, 9 -> 0L, 10 -> 10L, 11 -> 10L)
       val d0 = w.due(0) - firstOffset // due(0) uses the default offset; this world's is 0
@@ -254,10 +252,10 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("FINDING 4 fix probe: the offer-side variant (first due at or after the fill) adds nothing once the order has the rule") {
+  property("the offer-side variant (first due at or after the fill) adds nothing once the order has the rule") {
     withCtx { ctx =>
       val h = fillHeight(world(ctx))
-      val back = withTerms(startedAt(world(ctx), h - 8), 8 -> 1L, 9 -> 0L, 10 -> 30L, 11 -> 30L)
+      val back = withTerms(startedAt(world(ctx), h - 8), 8 -> 1L, 9 -> 0L)
       def variant(w: W): UTXO = fiOffer(w).setContract(offerVariant(w,
         "val scheduleValid =\n                    bounds(1) >= 1L" ->
           "val scheduleValid =\n                    (!primary || firstDue >= HEIGHT.toLong) && bounds(1) >= 1L"))
@@ -273,27 +271,27 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  // ═══ FAILED ATTACKS (pinned) ══════════════════════════════════════════════
+  // ═══ RECORD WINDOW, BOUNDARY PRICE, ONE ORDER PER OFFER ═══════════════════
 
-  property("FAILED ATTACK: grace = period below 720 keeps every later checkpoint recordable at its due height") {
+  property("grace = period below 720 keeps every later checkpoint recordable at its due height") {
     withCtx { ctx =>
-      // Period 100, grace 100 (Q = 50), 5 coupons. Coupon 0 paid in its last block; checkpoint 1 records at d1.
-      val w = withTerms(world(ctx), 8 -> 5L, 9 -> 100L, 10 -> 100L, 11 -> 100L)
+      // Period 240, grace 240 (Q = 120), 5 coupons. Coupon 0 paid in its last block; checkpoint 1 records at d1.
+      val w = withTerm(world(ctx), 8, 5L)
       ok(executor(ctx), offerFillTx(fillOf(w), fiOffer(w)))
-      val d1 = w.start + 100 + 100
+      val d1 = w.start + 240 + 240
       ok(executor(ctx), recordTx(w, fiIn(w, fiBox(w, paid = 1L)), d1, 1L))
       // Paid two ahead: still recordable at d1.
       ok(executor(ctx), recordTx(w, fiIn(w, fiBox(w, paid = 3L)), d1, 1L))
       // Unpaid at d1: missed and liquidatable, so nothing is lost by refusing Record.
       ok(executor(ctx), fiLiquidateTx(w, fiIn(w, fiBox(w)), d1))
       // One coupon, first due at the fill (not backdated): recordable in the fill's own block.
-      val one = withTerms(world(ctx), 8 -> 1L, 9 -> 0L, 10 -> 30L, 11 -> 30L)
+      val one = withTerms(world(ctx), 8 -> 1L, 9 -> 0L)
       ok(executor(ctx), offerFillTx(fillOf(one), fiOffer(one)))
       ok(executor(ctx), recordTx(one, fiIn(one, fiBox(one)), one.start, 0L))
     }
   }
 
-  property("FAILED ATTACK: the fill guard and the covenant agree to the unit at the boundary price") {
+  property("the fill guard and the covenant agree to the unit at the boundary price") {
     withCtx { ctx =>
       // Token bond: 7 ERG against 800 raw SigUSD at 150%: boundary 583333333 nanoERG per USD passes the guard.
       val w = world(ctx, TokenBond)
@@ -310,7 +308,7 @@ class FiReview2MarketSpec extends AnyPropSpec with FiStandardMarketSpecBase {
     }
   }
 
-  property("FAILED ATTACK: one order cannot be filled against two offers (the delivery tag names one)") {
+  property("one order cannot be filled against two offers (the delivery tag names one)") {
     withCtx { ctx =>
       val w = world(ctx, ErgBond)
       val f = fillOf(w)

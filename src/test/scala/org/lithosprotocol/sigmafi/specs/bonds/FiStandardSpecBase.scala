@@ -12,7 +12,8 @@ import scala.collection.JavaConverters._
 
 /**
  * The FI Standard contracts for the specs: FI_Standard_Bond (one tree per repayment asset), the
- * ERG/SigUSD covenant expression it runs on Record breach and Cure, and FI_Standard_CouponVault.
+ * ERG/SigUSD covenant expression it runs on Record breach and Cure, and FI_Standard_CouponVault, the
+ * bond's coupon pot.
  *
  * `StandardContracts.compile` does not know these contracts yet, so they are compiled here, from
  * their files, with the same constant bindings it would use (the ZC bond vault's tree hash, the
@@ -30,6 +31,8 @@ object FiStandardSpecBase {
   val LiquidationPath = "bonds/fi/liquidations/FI_Standard_Liquidation"
   /** CONST_RECORD_BOUNTY of the standard markets: 0.5 ERG. */
   val RecordBounty: Long = 500000000L
+  /** The nanoERG a claim leaves in a coupon pot, and the least its first Pay puts there beside the coupon. */
+  val PotFloor: Long = 1000000L
 
   lazy val PayoutSrc: String = ScriptGenerator.mkScript(LiquidationPath)
 
@@ -45,29 +48,42 @@ object FiStandardSpecBase {
     s.replace(a, b)
   }
 
-  /** A coupon pool compiled from its file with `edits` applied: a mutant, to show which clause refuses. */
-  def poolVariant(ctx: BlockchainContext, edits: (String, String)*): Contract = synchronized {
-    Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.empty(),
-      edited(ScriptGenerator.mkScript(CouponVaultPath), edits)))
+  private val variants = scala.collection.mutable.Map.empty[String, Contract]
+
+  /** One compilation per distinct `key` and `src` and JVM, so `key` must tell the `terms` apart: the sigma compiler mutates shared AST nodes. */
+  def variant(ctx: BlockchainContext, key: String, src: String, terms: (String, Any)*): Contract = synchronized {
+    variants.getOrElseUpdate(key + "|" + src, {
+      val constants = terms.foldLeft(ConstantsBuilder.create()) { case (b, (k, v)) => b.item(k, v) }.build()
+      Contract.fromErgoContract(ctx.compileContract(constants, src))
+    })
   }
+
+  private def vaultHash(ctx: BlockchainContext) = Colls.fromArray(ZcStandardSpecBase.scripts(ctx).vault.hashedPropBytes)
+
+  /** The coupon pot compiled from its file with `edits` applied: a mutant, to show which clause refuses. */
+  def potVariant(ctx: BlockchainContext, edits: (String, String)*): Contract =
+    variant(ctx, "pot", edited(ScriptGenerator.mkScript(CouponVaultPath), edits), "CONST_VAULT_HASH" -> vaultHash(ctx))
 
   /**
    * A bond compiled from its file with `edits` applied, for the repayment asset `token` (empty for ERG),
-   * pinning `pool` as its coupon pool script and the real covenant of that asset.
+   * pinning `pot` as its coupon pot script and the real covenant of that asset.
    */
-  def bondVariant(ctx: BlockchainContext, token: Array[Byte], pool: Contract, edits: (String, String)*): Contract = {
+  def bondVariant(ctx: BlockchainContext, token: Array[Byte], pot: Contract, edits: (String, String)*): Contract = {
     val f = compiled(ctx)
     val covenant = if (token.isEmpty) f.ergCovenant else f.tokenCovenant
-    synchronized {
-      Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.create()
-        .item("CONST_VAULT_HASH", Colls.fromArray(ZcStandardSpecBase.scripts(ctx).vault.hashedPropBytes))
-        .item("CONST_REPAYMENT_TOKEN", Colls.fromArray(token))
-        .item("CONST_COUPON_VAULT_HASH", Colls.fromArray(pool.hashedPropBytes))
-        .item("CONST_COVENANT_HASH", Colls.fromArray(covenant.hashedValueBytes))
-        .item("CONST_RECORD_BOUNTY", RecordBounty).build(),
-        edited(ScriptGenerator.mkScript(BondPath), edits)))
-    }
+    variant(ctx, s"bond|${token.isEmpty}|${pot.hashedPropBytesHex}", edited(ScriptGenerator.mkScript(BondPath), edits),
+      "CONST_VAULT_HASH" -> vaultHash(ctx),
+      "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(token),
+      "CONST_COUPON_VAULT_HASH" -> Colls.fromArray(pot.hashedPropBytes),
+      "CONST_COVENANT_HASH" -> Colls.fromArray(covenant.hashedValueBytes),
+      "CONST_RECORD_BOUNTY" -> RecordBounty)
   }
+
+  /** FI_Standard_Liquidation compiled from its file with `edits` applied. */
+  def payoutVariant(ctx: BlockchainContext, edits: (String, String)*): Contract = variant(ctx, "payout", edited(PayoutSrc, edits))
+
+  /** A box script that only runs the expression in context var 0: an expression on its own, with no bond around it. */
+  def expressionHost(ctx: BlockchainContext): Contract = variant(ctx, "host", "{ executeFromVar[SigmaProp](0) }")
 
   private var otherCache: Option[Contract] = None
 
@@ -80,20 +96,6 @@ object FiStandardSpecBase {
       val c = Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.empty(),
         edited(ScriptGenerator.mkScript(CovenantPath), Seq("cover * 10000L.toBigInt < debt" -> "cover * 10000L.toBigInt <= debt"))))
       otherCache = Some(c)
-      c
-    }
-  }
-
-  private var openCache: Option[Contract] = None
-
-  /**
-   * The coupon pool with every rule but refresh replaced by `true`. A spend of a pool that the real pool
-   * refuses and that signs with the pool moved here was refused by the pool, and by nothing else in it.
-   */
-  def openPool(ctx: BlockchainContext): Contract = synchronized {
-    openCache.getOrElse {
-      val c = poolVariant(ctx, "sigmaProp(collect || topUp)" -> "sigmaProp(true)")
-      openCache = Some(c)
       c
     }
   }
@@ -112,7 +114,7 @@ object FiStandardSpecBase {
       }
       def expr(src: String): Contract = Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.empty(), src))
       val vaultHash = Colls.fromArray(ZcStandardSpecBase.scripts(ctx).vault.hashedPropBytes)
-      val couponVault = build(CouponVaultPath)
+      val couponVault = build(CouponVaultPath, "CONST_VAULT_HASH" -> vaultHash)
       def market(token: Array[Byte]): (Contract, Contract) = {
         val asset = Colls.fromArray(token)
         // The covenant reads the repayment asset from the bond's R7, so it has no constant: one expression
@@ -135,8 +137,8 @@ object FiStandardSpecBase {
 }
 
 /**
- * Builders for FI bond transactions. The FI order does not exist yet, so every bond box here is built
- * directly with the registers an order would write (R9 = fee, start, maturity, 0, -1, 0, start),
+ * Builders for FI bond transactions. Every bond box here is built directly with the registers
+ * FI_Standard_Order requires (R9 = fee, start, maturity, 0, -1, 0, start),
  * created at its start height, rather than signed into existence by a fill.
  *
  * Every builder returns a [[Tx]]: the unsigned transaction, the inclusion height, and how many of its
@@ -156,7 +158,10 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
 
   protected val firstOffset: Int = 200
   protected val period: Int = 200
-  /** At least 30: a covenant order refuses a shorter grace (the window a checkpoint is recordable in). */
+  /**
+   * The grace of a bond box built directly. An order accepts a covenant bond only with a grace of at least 240 blocks and an
+   * oracle age of at least 60: `FiStandardMarketSpecBase`, whose bonds come from orders, has its own schedule.
+   */
   protected val grace: Int = 30
   protected val couponCount: Long = 3L
   protected val minRatio: Long = 15000L
@@ -164,7 +169,7 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
   protected val maxAge: Int = 30
   protected val Bounty: Long = 10000000L
   protected val RefreshAge: Int = 525600
-  /** Blocks after maturity at which the specs try to take a pool: about 30 days, and about 19 years. */
+  /** Blocks after maturity at which the specs try to take a paid coupon: about 30 days, and about 19 years. */
   protected val LongAfter: Seq[Int] = Seq(21600, 10000000)
   protected val MaxBox: Int = 4096
 
@@ -207,26 +212,42 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
 
   protected def loanTokens(w: W): Seq[Token] = if (w.erg) Seq.empty else Seq(Token(SigUSD, 600L))
 
+  /** The coupon pot's NFT id of a bond box built directly in a paid state: a stand-in for the id its first Pay spent. */
+  protected val potNft: ErgoId = ErgoId.create("e0" * 32)
+  /** Another bond's pot NFT. */
+  protected val otherNft: ErgoId = ErgoId.create("e1" * 32)
+
   /** The R9 an order writes, then the state given. `clock` -1 is the start height. */
   protected def fiState(w: W, paid: Long = 0L, last: Long = -1L, deadline: Long = 0L, clock: Long = -1L): Seq[Long] =
     Seq(batchingFee, w.start.toLong, w.maturity, paid, last, deadline, if (clock < 0L) w.start.toLong else clock)
 
+  /**
+   * A bond box in the state given. R4 is the bond asset before the first Pay and `nft` (default `potNft`) once a
+   * coupon is paid.
+   */
   protected def fiBox(w: W, paid: Long = 0L, last: Long = -1L, deadline: Long = 0L, clock: Long = -1L,
                       stamp: Int = -1, value: Long = -1L, tokens: Seq[Token] = null, terms: Seq[Long] = null,
-                      liq: Contract = null, r9: Seq[Long] = null, borrowerHash: Array[Byte] = null): UTXO =
-    UTXO(w.bond, if (value >= 0L) value else w.collateralErg + batchingFee,
-      if (tokens != null) tokens else w.tokens,
-      Seq(bytesValue(bondAsset.getBytes),
+                      liq: Contract = null, r9: Seq[Long] = null, borrowerHash: Array[Byte] = null,
+                      nft: ErgoId = null): UTXO = {
+    val state = if (r9 != null) r9 else fiState(w, paid, last, deadline, clock)
+    val held = if (tokens != null) tokens else w.tokens
+    UTXO(w.bond, if (value >= 0L) value else w.collateralErg + batchingFee, held,
+      Seq(bytesValue((if (nft != null) nft else if (state(3) >= 1L) potNft else held.head.id).getBytes),
         bytesValue(if (borrowerHash != null) borrowerHash else hashOf(borrowerTree(w.ctx))),
         longsValue((if (terms != null) terms else w.terms): _*), Protocol.tokensValue(loanTokens(w)),
         bytesValue((if (liq != null) liq else fi(w.ctx).payout).hashedValueBytes),
-        longsValue((if (r9 != null) r9 else fiState(w, paid, last, deadline, clock)): _*)),
+        longsValue(state: _*)),
       Some(if (stamp < 0) w.start else stamp))
+  }
 
   protected def fiIn(w: W, box: UTXO): InputUTXO = inputAt(box, w.ctx, 0)
 
   protected def r9(b: InputUTXO): Seq[Long] = b.registers(5).getValue.asInstanceOf[sigma.Coll[Long]].toArray.toSeq
   protected def r6(b: InputUTXO): Seq[Long] = b.registers(2).getValue.asInstanceOf[sigma.Coll[Long]].toArray.toSeq
+
+  /** The id a bond's R4 holds. */
+  protected def r4(b: InputUTXO): ErgoId = ErgoId.create(
+    org.bouncycastle.util.encoders.Hex.toHexString(b.registers.head.getValue.asInstanceOf[sigma.Coll[Byte]].toArray))
 
   /** The bond re-created with R9 replaced, stamped at `stamp`. */
   protected def succ(b: InputUTXO, state: Seq[Long], stamp: Int): UTXO =
@@ -285,45 +306,140 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
     signed
   }
 
+  /** What a cancel of `in` leaves at its owner's script: everything the box held, R4 the box's id. */
+  protected def cancelRefund(in: InputUTXO, owner: Contract): UTXO = tagged(owner, in.value, in.id, in.tokens)
+
+  /**
+   * `by` cancels an order, an offer or a mint request, spending `own` (default a new key box) beside it. Output 0 is the
+   * refund, or `back` of it; the input's var 0 names it.
+   */
+  protected def cancelTx(ctx: BlockchainContext, in: InputUTXO, by: ErgoProver, h: Int, ownCreated: Int = -1,
+                         back: UTXO => UTXO = identity): Tx =
+    txAt(ctx, h, Seq(in.withCtxVar(0.toByte, int(0)), wallet(ctx, by, 9, if (ownCreated < 0) ctx.getHeight else ownCreated)),
+      Seq(back(cancelRefund(in, contractOf(by)))), by.getAddress)
+
   /** Built, then refused by a contract when signing. */
   protected def no(p: ErgoProver, t: => Tx): Throwable = rejectsAtSigning(p, t.unsigned)
+
+  /** The first height a claim or an absorb of `pot` signs at, as far as the wait goes. */
+  protected def claimableAt(pot: InputUTXO): Int = pot.input.getCreationHeight + FiStandardPricing.ClaimWait
+
+  /** Bytes of the box `u` without its transaction id and index, as the scripts count them. */
+  protected def bareBytes(ctx: BlockchainContext, u: UTXO): Int = inputAt(if (u.creationHeight.isDefined) u else u.setCreationHeight(ctx.getHeight), ctx, 0).bytes.length - 33
 
   /** Byte length of planned output `i` of a signed transaction. */
   protected def outBytes(s: SignedTransaction, i: Int): Int = s.getOutputsToSpend.get(i).getBytes.length
 
-  // ── Pay. Outputs: 0 successor, 1 coupon pool.
+  // ── The coupon pot.
 
-  /** The coupon pool's one register: R4, the bond asset. */
-  protected def poolRegs(asset: ErgoId = bondAsset): Seq[ErgoValue[_]] = Seq(bytesValue(asset.getBytes))
+  protected def potRegs(w: W, claimed: Long = 0L, asset: ErgoId = bondAsset): Seq[ErgoValue[_]] =
+    Seq(bytesValue(asset.getBytes), ErgoValue.of(claimed), bytesValue(repaymentBytes(w)))
 
-  /** A coupon pool holding `amount` (default one coupon) of the repayment asset; a token pool also holds `erg`. */
-  protected def couponOut(w: W, amount: Long = -1L, asset: ErgoId = bondAsset, erg: Long = -1L): UTXO = {
-    val a = if (amount < 0L) w.coupon else amount
-    val regs = poolRegs(asset)
-    if (w.erg) UTXO(fi(w.ctx).couponVault, a, Seq.empty, regs)
-    else UTXO(fi(w.ctx).couponVault, if (erg < 0L) minBox else erg, Seq(Token(SigUSD, a)), regs)
+  /**
+   * A coupon pot holding `coupons` uncollected (default one coupon): nanoERG above the floor for an ERG bond,
+   * SigUSD for a token bond, whose pot at 0 has no SigUSD entry. `extraErg` is nanoERG a carrier added.
+   */
+  protected def potBox(w: W, nft: ErgoId = potNft, claimed: Long = 0L, coupons: Long = -1L, extraErg: Long = 0L,
+                       asset: ErgoId = bondAsset, contract: Contract = null): UTXO = {
+    val c = if (coupons < 0L) w.coupon else coupons
+    UTXO(if (contract != null) contract else fi(w.ctx).couponVault,
+      FiStandardSpecBase.PotFloor + extraErg + (if (w.erg) c else 0L),
+      Token(nft, 1L) +: (if (!w.erg && c > 0L) Seq(Token(SigUSD, c)) else Seq.empty), potRegs(w, claimed, asset))
   }
 
-  /** The pool a Pay must create when it spends `pools`: the coupon on top of everything they hold. */
-  protected def toppedPool(w: W, pools: Seq[InputUTXO], extra: Long = 0L, ergExtra: Long = 0L): UTXO = {
-    val erg = pools.map(_.value).sum
-    if (w.erg) couponOut(w, amount = w.coupon + erg + extra)
-    else couponOut(w, amount = w.coupon + pools.flatMap(_.tokens).filter(_.id == SigUSD).map(_.amount).sum + extra,
-      erg = erg + ergExtra)
+  protected def potIn(w: W, u: UTXO, created: Int, index: Int = 1): InputUTXO =
+    inputAt(u.setCreationHeight(created), w.ctx, index, "ab" * 32)
+
+  protected def sigUsd(ts: Seq[Token]): Long = ts.filter(_.id == SigUSD).map(_.amount).sum
+
+  /** Uncollected coupons in a pot: nanoERG above the floor (ERG bond) or SigUSD (token bond). */
+  protected def uncollected(w: W, pot: InputUTXO): Long =
+    if (w.erg) pot.value - FiStandardSpecBase.PotFloor else sigUsd(pot.tokens)
+
+  /** The pot re-created with its registers, `more` of the repayment asset on top. */
+  protected def potNext(w: W, pot: InputUTXO, more: Long = 0L): UTXO = {
+    val u = pot.toUTXO
+    if (w.erg) u.addValue(more)
+    else {
+      val t = sigUsd(u.tokens) + more
+      u.setTokens(u.tokens.filterNot(_.id == SigUSD) ++ (if (t > 0L) Seq(Token(SigUSD, t)) else Seq.empty): _*)
+    }
   }
 
-  protected def paid(w: W, b: InputUTXO, h: Int): UTXO = { val c = r9(b); succ(b, c.updated(3, c(3) + 1L), h) }
+  /** The pot of a bond box in a paid state, none of its coupons claimed; None before the first Pay. */
+  protected def standingPot(w: W, b: InputUTXO): Option[InputUTXO] = r9(b)(3) match {
+    case n if n >= 1L =>
+      Some(potIn(w, potBox(w, nft = r4(b), coupons = n * w.coupon, asset = b.tokens.head.id), w.start, index = 13))
+    case _ => None
+  }
 
-  protected def payTx(w: W, b: InputUTXO, h: Int, next: UTXO = null, coupon: UTXO = null, by: ErgoProver = null,
+  /** Boxes put where the pot belongs, none of them this bond's pot. Those at a contract's script are at the always-true one. */
+  protected def notThePot(w: W, potScript: Contract): Seq[(String, InputUTXO)] = {
+    val open = Contract.SIGMA_TRUE
+    def in(u: UTXO): InputUTXO = potIn(w, u, w.start, index = 14)
+    val state = fiBox(w, paid = 1L)
+    Seq("the lender's box holding 1 unit" -> unit(w.ctx, w.start, index = 14, holder = borrower(w.ctx)),
+      "2 units of another token" -> in(UTXO(open, 5L * minBox, Seq(Token(otherBondAsset, 2L), Token(SigUSD, 100L)), potRegs(w))),
+      "the settlement box holding the 2 units" -> in(UTXO(open, 5L * minBox, Seq(Token(bondAsset, 2L), Token(SigUSD, 100L)),
+        Seq(bytesValue(potNft.getBytes), ErgoValue.of(1.toByte)))),
+      "another NFT with the pot's registers at another script" -> in(potBox(w, nft = otherNft, contract = lenderTree(w.ctx)).setContract(borrowerTree(w.ctx))),
+      "a box with the bond's registers and made-up terms" -> in(state.setContract(open).withRegNum(8, bytesValue(alwaysTrue(w.ctx).hashedValueBytes))
+        .withRegNum(9, longsValue(batchingFee, 0L, 1L, 1L, -1L, 0L, 0L))),
+      "a second pot of this asset" -> in(potBox(w, nft = otherNft, contract = potScript)),
+      "another bond's pot" -> in(potBox(w, nft = otherNft, asset = otherBondAsset, contract = potScript)))
+  }
+
+  // ── Pay. Outputs: 0 successor, 1 the pot. The bond is the first input, as its first Pay needs.
+
+  /** Pay's successor: R9(3) one higher and, at the first Pay, R4 the pot's NFT, this box's id. */
+  protected def paid(w: W, b: InputUTXO, h: Int): UTXO = {
+    val c = r9(b)
+    val u = succ(b, c.updated(3, c(3) + 1L), h)
+    if (c(3) == 0L) u.withRegNum(4, bytesValue(b.id.getBytes)) else u
+  }
+
+  /**
+   * The first Pay creates the pot; a later Pay spends `pots` (default the bond's `standingPot`) and re-creates it
+   * with one coupon more. `pot` replaces the pot output.
+   */
+  protected def payTx(w: W, b: InputUTXO, h: Int, next: UTXO = null, pot: UTXO = null, by: ErgoProver = null,
                       vs: Seq[(Int, ErgoValue[_])] = null, extraOuts: Seq[UTXO] = Seq.empty,
                       extraIns: Seq[InputUTXO] = Seq.empty, data: Seq[InputUTXO] = Seq.empty,
-                      burn: Seq[Token] = Seq.empty, coSpend: Boolean = true, payerCreated: Int = -1): Tx = {
+                      burn: Seq[Token] = Seq.empty, coSpend: Boolean = true, payerCreated: Int = -1,
+                      pots: Seq[InputUTXO] = null, payerFirst: Boolean = false): Tx = {
     val p = if (by == null) borrower(w.ctx) else by
-    val outs = Seq(if (next == null) paid(w, b, h) else next, if (coupon == null) couponOut(w) else coupon) ++ extraOuts
-    val payer = wallet(w.ctx, p, 6, if (payerCreated < 0) h else payerCreated, borrowerFunds)
-    txAt(w.ctx, h, (vars(b, if (vs == null) Seq(4 -> int(0), 5 -> int(1)) else vs) +: extraIns) ++
-      (if (coSpend) Seq(payer) else Seq(wallet(w.ctx, executor(w.ctx), 7, h, borrowerFunds))),
-      outs, p.getAddress, data, burn)
+    val spent = if (pots != null) pots else standingPot(w, b).toSeq
+    val potOut =
+      if (pot != null) pot
+      else if (spent.nonEmpty) potNext(w, spent.head, w.coupon)
+      else potBox(w, nft = b.id, asset = b.tokens.head.id)
+    val payer = if (coSpend) wallet(w.ctx, p, 6, if (payerCreated < 0) h else payerCreated, borrowerFunds)
+      else wallet(w.ctx, executor(w.ctx), 7, h, borrowerFunds)
+    val bond = vars(b, if (vs == null) Seq(4 -> int(0)) else vs)
+    txAt(w.ctx, h, (if (payerFirst) Seq(payer, bond) else Seq(bond)) ++ spent ++ extraIns ++
+      (if (payerFirst) Seq.empty else Seq(payer)),
+      Seq(if (next == null) paid(w, b, h) else next, potOut) ++ extraOuts, p.getAddress, data, burn)
+  }
+
+  // ── Claim. Output 0 the pot's successor, output 1 the unit back at its home.
+
+  /** What a claim must leave: the NFT alone beside the floor (or all the nanoERG, if less), R5 = the bond's R9(3). */
+  protected def claimedPot(pot: InputUTXO, paidNow: Long): UTXO =
+    UTXO(pot.contract, math.min(pot.value, FiStandardSpecBase.PotFloor), pot.tokens.take(1),
+      pot.registers.updated(1, ErgoValue.of(paidNow)))
+
+  /**
+   * The unit holder claims `pot`, the bond boxes in `data` as data inputs. `home` is the box holding the unit
+   * (default the lender's, or `by`'s, key box), re-created by `outs` (default at `by`'s key).
+   */
+  protected def potClaimTx(w: W, pot: InputUTXO, data: Seq[InputUTXO], h: Int, home: InputUTXO = null,
+                           potOut: UTXO = null, outs: Seq[UTXO] = null, by: ErgoProver = null,
+                           extraIns: Seq[InputUTXO] = Seq.empty, burn: Seq[Token] = Seq.empty): Tx = {
+    val p = if (by == null) lender(w.ctx) else by
+    val at = if (home == null) unit(w.ctx, pot.input.getCreationHeight, holder = p) else home
+    txAt(w.ctx, h, Seq(pot, at) ++ extraIns,
+      (if (potOut != null) potOut else claimedPot(pot, data.headOption.map(d => r9(d)(3)).getOrElse(1L))) +:
+        (if (outs != null) outs else Seq(UTXO(contractOf(p), minBox, at.tokens))), p.getAddress, data, burn)
   }
 
   // ── Record breach. Output 0 successor.
@@ -359,10 +475,11 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
 
   protected def cureTx(w: W, b: InputUTXO, h: Int, next: UTXO = null, price: Long = -1L, priced: Int = -1,
                        by: ErgoProver = null, vs: Seq[(Int, ErgoValue[_])] = null,
-                       data: Seq[InputUTXO] = null, extraOuts: Seq[UTXO] = Seq.empty, burn: Seq[Token] = Seq.empty): Tx = {
+                       data: Seq[InputUTXO] = null, extraOuts: Seq[UTXO] = Seq.empty, burn: Seq[Token] = Seq.empty,
+                       extraIns: Seq[InputUTXO] = Seq.empty): Tx = {
     val p = if (by == null) borrower(w.ctx) else by
-    txAt(w.ctx, h, Seq(vars(b, if (vs == null) Seq(7 -> int(0), 8 -> covVar(w.covenant)) else vs),
-      wallet(w.ctx, p, 6, h, borrowerFunds)),
+    txAt(w.ctx, h, (vars(b, if (vs == null) Seq(7 -> int(0), 8 -> covVar(w.covenant)) else vs) +: extraIns) :+
+      wallet(w.ctx, p, 6, h, borrowerFunds),
       (if (next == null) cured(w, b, h) else next) +: extraOuts, p.getAddress,
       if (data != null) data else Seq(oracle(w.ctx, if (price < 0L) w.slump else price, if (priced < 0) h - 5 else priced)),
       burn)
@@ -374,10 +491,13 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
     succ(b, r9(b).updated(6, if (clock < 0L) h.toLong else clock), h).addValue(1L)
 
   protected def recollatTx(w: W, b: InputUTXO, h: Int, next: UTXO = null, by: ErgoProver = null,
-                           vs: Seq[(Int, ErgoValue[_])] = null, burn: Seq[Token] = Seq.empty): Tx = {
+                           vs: Seq[(Int, ErgoValue[_])] = null, burn: Seq[Token] = Seq.empty,
+                           extraIns: Seq[InputUTXO] = Seq.empty, extraOuts: Seq[UTXO] = Seq.empty,
+                           payerCreated: Int = -1): Tx = {
     val p = if (by == null) borrower(w.ctx) else by
-    txAt(w.ctx, h, Seq(vars(b, if (vs == null) Seq(3 -> int(0)) else vs), wallet(w.ctx, p, 6, h, borrowerFunds)),
-      Seq(if (next == null) regrown(w, b, h) else next), p.getAddress, burn = burn)
+    txAt(w.ctx, h, (vars(b, if (vs == null) Seq(3 -> int(0)) else vs) +: extraIns) :+
+      wallet(w.ctx, p, 6, if (payerCreated < 0) h else payerCreated, borrowerFunds),
+      (if (next == null) regrown(w, b, h) else next) +: extraOuts, p.getAddress, burn = burn)
   }
 
   // ── Refresh. Output 0 successor; the executor's box pays the miner fee; a post-maturity bounty is change.
@@ -400,88 +520,93 @@ trait FiStandardSpecBase extends ZcStandardSpecBase {
     txAt(w.ctx, h, (vars(b, if (vs == null) Seq(9 -> int(0)) else vs) +: extraIns) :+ refreshFee(w, h),
       (if (next == null) refreshed(b, h) else next) +: extraOuts, executor(w.ctx).getAddress, burn = burn)
 
-  // ── Settlements, into ZC_Standard_BondVault.
+  // ── Settlements, into ZC_Standard_BondVault. A bond that has paid a coupon settles together with its pot: `pots`
+  //    are spent beside it (default the bond's `standingPot`), their NFTs burned unless `burnNft` is false.
 
   protected def settled(w: W, b: InputUTXO, value: Long, tokens: Seq[Token], path: Byte): UTXO =
     UTXO(scripts(w.ctx).vault, value, tokens, Seq(bytesValue(b.id.getBytes), ErgoValue.of(path)))
 
+  /** `u` holding everything `pots` hold but their NFTs: SigUSD on the entry `u` has, or appended last. */
+  protected def onTop(u: UTXO, pots: Seq[InputUTXO]): UTXO = {
+    val t = pots.map(p => sigUsd(p.tokens)).sum
+    val v = u.addValue(pots.map(_.value).sum)
+    if (t == 0L) v
+    else if (v.tokens.exists(_.id == SigUSD)) v.setTokens(v.tokens.map(x => if (x.id == SigUSD) Token(SigUSD, x.amount + t) else x): _*)
+    else v.setTokens(v.tokens :+ Token(SigUSD, t): _*)
+  }
+
+  /** A liquidation's settlement without the pot. */
   protected def proceeds(w: W, b: InputUTXO): UTXO = settled(w, b, b.value - batchingFee, b.tokens, 1.toByte)
 
+  /** `out` replaces the settlement; the default is `proceeds` with the pots' content on top. */
   protected def fiLiquidateTx(w: W, b: InputUTXO, h: Int, out: UTXO = null, ran: Contract = null,
                             vs: Seq[(Int, ErgoValue[_])] = null, data: Seq[InputUTXO] = Seq.empty,
-                            burn: Seq[Token] = Seq.empty): Tx =
-    txAt(w.ctx, h, Seq(vars(b, if (vs == null) Seq(0 -> liqVar(if (ran == null) fi(w.ctx).payout else ran), 1 -> int(0)) else vs)),
-      Seq(if (out == null) proceeds(w, b) else out), executor(w.ctx).getAddress, data, burn)
+                            burn: Seq[Token] = Seq.empty, pots: Seq[InputUTXO] = null, burnNft: Boolean = true,
+                            extraIns: Seq[InputUTXO] = Seq.empty, extraOuts: Seq[UTXO] = Seq.empty,
+                            by: ErgoProver = null): Tx = {
+    val spent = if (pots != null) pots else standingPot(w, b).toSeq
+    txAt(w.ctx, h, Seq(vars(b, if (vs == null) Seq(0 -> liqVar(if (ran == null) fi(w.ctx).payout else ran), 1 -> int(0)) else vs)) ++
+      spent ++ extraIns,
+      Seq(if (out == null) onTop(proceeds(w, b), spent) else out) ++ extraOuts,
+      (if (by == null) executor(w.ctx) else by).getAddress, data, burn ++ (if (burnNft) spent.map(_.tokens.head) else Nil))
+  }
 
-  protected def repaid(w: W, b: InputUTXO): UTXO =
-    if (w.erg) settled(w, b, w.repayment + batchingFee, Seq(b.tokens.head), 0.toByte)
-    else settled(w, b, minBox + batchingFee, Seq(b.tokens.head, Token(SigUSD, w.repayment)), 0.toByte)
+  /** What a repayment of `b` at `h` owes, in the repayment asset: R6(0) and the interest. */
+  protected def owedAt(b: InputUTXO, h: Int): Long = r6(b).head + FiStandardPricing.interest(r6(b), r9(b), h)
+
+  /** The settlement of a repayment that pays `amount` of the repayment asset, the reserve beside it, without the pot. */
+  protected def paying(w: W, b: InputUTXO, amount: Long): UTXO =
+    if (w.erg) settled(w, b, amount + batchingFee, Seq(b.tokens.head), 0.toByte)
+    else settled(w, b, minBox + batchingFee, Seq(b.tokens.head, Token(SigUSD, amount)), 0.toByte)
+
+  /** A repayment's settlement at `h` without the pot: exactly what the bond asks, the repayment and the interest. */
+  protected def repaid(w: W, b: InputUTXO, h: Int): UTXO = paying(w, b, owedAt(b, h))
 
   protected def returned(w: W, b: InputUTXO): UTXO = tagged(borrowerTree(w.ctx), b.value - batchingFee, b.id, b.tokens.drop(1))
 
+  /** `settle` replaces the settlement; the default is `repaid` with the pots' content on top. */
   protected def fiRepayTx(w: W, b: InputUTXO, h: Int, settle: UTXO = null, back: UTXO = null, payer: ErgoProver = null,
-                        vs: Seq[(Int, ErgoValue[_])] = null, payerCreated: Int = -1): Tx = {
+                        vs: Seq[(Int, ErgoValue[_])] = null, payerCreated: Int = -1, pots: Seq[InputUTXO] = null,
+                        burnNft: Boolean = true, extraIns: Seq[InputUTXO] = Seq.empty, extraOuts: Seq[UTXO] = Seq.empty,
+                        burn: Seq[Token] = Seq.empty): Tx = {
     val p = if (payer == null) borrower(w.ctx) else payer
-    txAt(w.ctx, h, Seq(vars(b, if (vs == null) Seq(1 -> int(0), 2 -> int(1)) else vs),
-      wallet(w.ctx, p, 6, if (payerCreated < 0) h else payerCreated, borrowerFunds)),
-      Seq(if (settle == null) repaid(w, b) else settle, if (back == null) returned(w, b) else back), p.getAddress)
+    val spent = if (pots != null) pots else standingPot(w, b).toSeq
+    txAt(w.ctx, h, (vars(b, if (vs == null) Seq(1 -> int(0), 2 -> int(1)) else vs) +: spent) ++
+      (wallet(w.ctx, p, 6, if (payerCreated < 0) h else payerCreated, borrowerFunds) +: extraIns),
+      Seq(if (settle == null) onTop(repaid(w, b, h), spent) else settle, if (back == null) returned(w, b) else back) ++ extraOuts,
+      p.getAddress, burn = burn ++ (if (burnNft) spent.map(_.tokens.head) else Nil))
   }
 
-  // ── Coupon vault.
+  // ── The unit.
 
   /** The circulating unit, in the lender's (or `holder`'s) key box. */
   protected def unit(ctx: BlockchainContext, created: Int, holder: ErgoProver = null, asset: ErgoId = bondAsset,
                      amount: Long = 1L, index: Int = 8): InputUTXO =
     wallet(ctx, if (holder == null) lender(ctx) else holder, index, created, Seq(Token(asset, amount)), minBox * 5L)
 
-  /** A coupon pool input holding one coupon (or `amount`); `index` makes its box id. */
-  protected def vaultIn(w: W, created: Int, asset: ErgoId = bondAsset, index: Int = 1, amount: Long = -1L): InputUTXO =
-    inputAt(couponOut(w, amount = amount, asset = asset).setCreationHeight(created), w.ctx, index, "ab" * 32)
-
-  /** A coupon pool input at `pool` (default the real script), holding `amount` and, for a token pool, `erg`. */
-  protected def poolIn(w: W, created: Int, index: Int = 1, amount: Long = -1L, erg: Long = -1L,
-                       asset: ErgoId = bondAsset, pool: Contract = null): InputUTXO = {
-    val u = couponOut(w, amount = amount, asset = asset, erg = erg)
-    inputAt((if (pool == null) u else u.setContract(pool)).setCreationHeight(created), w.ctx, index, "ab" * 32)
-  }
-
-  /** What a contract-home collect may leave out of an amount the pools hold: 0.5% (1/200), rounded down. */
-  protected def cut(amount: Long): Long = amount / 200L
-
   protected def repaymentBytes(w: W): Array[Byte] = if (w.erg) Array.emptyByteArray else SigUSD.getBytes
 
-  /** Collect: the coupon vaults and the unit box in; the unit back out to its holder. */
-  protected def collectTx(w: W, vaults: Seq[InputUTXO], shown: Seq[InputUTXO], h: Int, by: ErgoProver = null,
-                          outs: Seq[UTXO] = null, burn: Seq[Token] = Seq.empty): Tx = {
-    val p = if (by == null) lender(w.ctx) else by
-    txAt(w.ctx, h, vaults ++ shown,
-      if (outs != null) outs else Seq(UTXO(contractOf(p), minBox, shown.flatMap(_.tokens))), p.getAddress, burn = burn)
-  }
+  /** The holder burns the 3 units beside the settled bond vault and takes everything it holds. */
+  protected def burnUnitsTx(w: W, vault: InputUTXO, h: Int, created: Int): Tx =
+    txAt(w.ctx, h, Seq(vault, unit(w.ctx, created)), Seq(UTXO(lenderTree(w.ctx), minBox)), lender(w.ctx).getAddress,
+      burn = Seq(Token(bondAsset, 3L)))
 
   /**
    * `by` (default the borrower, so the transaction spends an input at the borrower's script) tries to take
-   * `pool` outright: the pool and a key box of `by` in, everything the pool holds out to `by`, no bond unit.
+   * `box` outright: the box and a key box of `by` in, everything the box holds out to `by`, no bond unit.
    */
-  protected def takeTx(w: W, pool: InputUTXO, h: Int, by: ErgoProver = null): Tx = {
+  protected def takeTx(w: W, box: InputUTXO, h: Int, by: ErgoProver = null): Tx = {
     val p = if (by == null) borrower(w.ctx) else by
-    txAt(w.ctx, h, Seq(pool, wallet(w.ctx, p, 6, h)), Seq(UTXO(contractOf(p), pool.value, pool.tokens)), p.getAddress)
+    txAt(w.ctx, h, Seq(box, wallet(w.ctx, p, 6, h)), Seq(UTXO(contractOf(p), box.value, box.tokens)), p.getAddress)
   }
 
-  /** `pool` with the same contents and creation height at `FiStandardSpecBase.openPool`. */
-  protected def opened(w: W, pool: InputUTXO, index: Int = 1): InputUTXO =
-    inputAt(pool.toUTXO.setContract(FiStandardSpecBase.openPool(w.ctx)).setCreationHeight(pool.input.getCreationHeight),
-      w.ctx, index, "cd" * 32)
+  /** `box` with the same contents and creation height at an always-true script. */
+  protected def opened(w: W, box: InputUTXO, index: Int = 1): InputUTXO =
+    inputAt(box.toUTXO.setContract(Contract.SIGMA_TRUE).setCreationHeight(box.input.getCreationHeight), w.ctx, index, "cd" * 32)
 
-  /** `tx` on `pool` is refused, and signs on the same pool moved to the open pool: the pool's own rules refused it. */
-  protected def poolRefuses(p: ErgoProver, w: W, pool: InputUTXO)(tx: InputUTXO => Tx): Unit = {
-    no(p, tx(pool))
-    ok(p, tx(opened(w, pool)))
-  }
-
-  /** Anyone renews `pool` (old enough) unchanged at `h`, var 9 naming output 0; the fee is `by`'s. */
-  protected def renewTx(w: W, pool: InputUTXO, h: Int, by: ErgoProver = null): Tx = {
-    val p = if (by == null) executor(w.ctx) else by
-    txAt(w.ctx, h, Seq(pool.withCtxVar(9.toByte, int(0)), wallet(w.ctx, p, 7, h)),
-      Seq(pool.toUTXO.setCreationHeight(h)), p.getAddress)
+  /** `tx` on `box` is refused, and signs on the same box moved to an always-true script: the box's own rules refused it. */
+  protected def poolRefuses(p: ErgoProver, w: W, box: InputUTXO)(tx: InputUTXO => Tx): Unit = {
+    no(p, tx(box))
+    ok(p, tx(opened(w, box)))
   }
 }

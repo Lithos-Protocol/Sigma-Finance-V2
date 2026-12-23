@@ -76,27 +76,30 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
         r9(bond) shouldBe bornState(w)
         // The bond the offer bought is a working FI bond: the borrower pays coupon 0, the owner collects it.
         val h = w.due(0) - 10
-        val paid = ok(borrower(ctx), payTx(w, bond, h, coupon = couponOut(w, asset = f.asset)))
-        ok(lender(ctx), collectTx(w, Seq(spendOutput(paid, 1)), Seq(spendOutput(tx, 0), wallet(ctx, lender(ctx), 9, h)), h + 1))
-        // The continuation fills a second order (the token offer's 400 SigUSD left cannot lend 600).
+        val paid = ok(borrower(ctx), payTx(w, bond, h))
+        ok(lender(ctx), potClaimTx(w, spendOutput(paid, 1), Seq(spendOutput(paid, 0)), claimableAt(spendOutput(paid, 1)), home = spendOutput(tx, 0),
+          extraIns = Seq(wallet(ctx, lender(ctx), 9, h))))
+        // The continuation fills a second order (the token offer's 399 raw SigUSD left cannot lend 600).
         val second = fillOf(withTerm(w, 4, w.terms(4) + 1L))
         val next = spendOutput(tx, 3).toUTXO
         if (w.erg) ok(executor(ctx), offerFillTx(second, next))
-        else next.tokens shouldBe Seq(Token(SigUSD, tokenCapital - priceOf(w)))
+        else next.tokens shouldBe Seq(Token(SigUSD, tokenCapital - costOf(w, offer, priceOf(w))))
       }
     }
 
-    property(s"$kind new bond: the yield test is exact on the repayment alone; coupons come on top") {
+    property(s"$kind new bond: the yield test is exact on the repayment and every coupon") {
       withCtx { ctx =>
         val w = world(ctx, kind)
         val f = fillOf(w)
-        val cost = if (w.erg) priceOf(w) + OTerms().batcherFee else priceOf(w)
-        val y = maxYield(w.terms(0), cost, w.maturity - f.height)
+        val cost = costOf(w, fiOffer(w), priceOf(w))
+        val y = maxYield(w.terms(0) + 3L * w.coupon, cost, w.maturity - f.height)
         fillsBy(f, fiOffer(w, OTerms(yieldBps = y)))
         refusedBy(f, fiOffer(w, OTerms(yieldBps = y + 1L)))
-        // A larger coupon does not lower the price the offer may pay.
-        val rich = withTerm(w, 7, w.terms(7) * 10L)
-        refusedBy(fillOf(rich), fiOffer(rich, OTerms(yieldBps = y + 1L)))
+        // A larger coupon pays more, so the offer meets a higher yield at the same price; a smaller one does not.
+        val rich = withTerm(w, 7, w.terms(7) + 1000L)
+        fillsBy(fillOf(rich), fiOffer(rich, OTerms(yieldBps = y + 1L)))
+        val poor = withTerm(w, 7, 1L)
+        refusedBy(fillOf(poor), fiOffer(poor, OTerms(yieldBps = y)))
       }
     }
   }
@@ -122,32 +125,34 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  property("bounds: the maximum gap binds the first offset, the period and the stretch from the last due to maturity") {
+  property("bounds: the maximum gap binds the period, which the first offset may not pass, and the stretch from the last due to maturity") {
     withCtx { ctx =>
       val base = world(ctx)
-      // Each world has one stretch strictly longest: first offset 1000 (then 100, 800), period 1000
-      // (then 100, 900), last gap 1400 (then 200, 200).
-      val first = withTerms(base, 9 -> 1000L, 10 -> 100L)
-      val period = withTerms(maturingAt(base, base.start + 3000L), 9 -> 100L, 10 -> 1000L)
-      Seq("first" -> (first, 1000L), "period" -> (period, 1000L), "last" -> (base, 1400L)).foreach { case (name, (w, gap)) =>
+      // First offset and period 1000 with one coupon (then 980 to maturity); period 1000 (then 100, 990); last gap 1280
+      // (then 240, 240).
+      val first = withTerms(maturingAt(base, base.start + 1980L), 8 -> 1L, 9 -> 1000L, 10 -> 1000L)
+      val period = withTerms(maturingAt(base, base.start + 3090L), 9 -> 100L, 10 -> 1000L)
+      Seq("first" -> (first, 1000L), "period" -> (period, 1000L), "last" -> (base, 1280L)).foreach { case (name, (w, gap)) =>
         gapOf(w) shouldBe gap
         val f = fillOf(w)
         withClue(name)(fillsBy(f, fiOffer(w, bounds = tightBounds(w))))
         withClue(name)(refusedBy(f, fiOffer(w, bounds = tightBounds(w).copy(maxGap = gap - 1L))))
       }
+      // A first offset past the period: no order makes that bond.
+      no(lender(ctx), fiFillTx(fillOf(withTerms(first, 9 -> 1001L))))
     }
   }
 
   property("bounds: checkpoints in the last 720 blocks, where the bond shuts Record breach, do not shorten the gap") {
     withCtx { ctx =>
       val base = world(ctx)
-      // Life 1000: checkpoints from s + 280 on cannot be recorded. Coupons at 100..800: only 100 and 200
-      // can, so the last stretch is 800 blocks, though the last coupon falls 200 before maturity.
-      val late = withTerms(maturingAt(base, base.start + 1000L), 8 -> 8L, 9 -> 100L, 10 -> 100L)
-      // Coupons at 300..600: none can be recorded, so the gap is the whole life. With a covenant the FI order
+      // Life 2400: checkpoints from s + 1440 on cannot be recorded for their whole window. Coupons at 240..1920: only the
+      // first five can, so the last stretch is 1200 blocks, though the last coupon falls 480 before maturity.
+      val late = withTerms(maturingAt(base, base.start + 2400L), 8 -> 8L)
+      // Coupons at 300 and 600: none can be recorded, so the gap is the whole life. With a covenant the FI order
       // refuses this schedule (its first checkpoint is not before maturity - 720), so it has none.
-      val none = withTerms(maturingAt(base, base.start + 1000L), 8 -> 4L, 9 -> 300L, 10 -> 100L, 12 -> 0L)
-      Seq("late" -> (late, 800L), "none" -> (none, 1000L)).foreach { case (name, (w, gap)) =>
+      val none = withTerms(maturingAt(base, base.start + 1000L), 8 -> 2L, 9 -> 300L, 10 -> 300L, 12 -> 0L)
+      Seq("late" -> (late, 1200L), "none" -> (none, 1000L)).foreach { case (name, (w, gap)) =>
         gapOf(w) shouldBe gap
         val f = fillOf(w)
         withClue(name)(fillsBy(f, fiOffer(w, bounds = tightBounds(w))))
@@ -155,15 +160,16 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
       }
       // The boundary: a checkpoint whose last block, due + grace, is maturity - 721 is recordable for its whole
       // window, so it ends the stretch.
-      val edge = withTerms(maturingAt(base, base.start + 1051L), 8 -> 3L, 9 -> 100L, 10 -> 100L)
-      gapOf(edge) shouldBe 751L
-      // One block later the third checkpoint's last block falls at maturity - 720: the stretch runs from the second.
-      val later = withTerm(edge, 9, 101L)
-      gapOf(later) shouldBe 850L
+      val edge = withTerms(maturingAt(base, base.start + 1681L), 8 -> 3L)
+      gapOf(edge) shouldBe 961L
+      // Maturity one block sooner, and the third checkpoint's last block falls at maturity - 720: the stretch runs from
+      // the second.
+      val later = maturingAt(edge, base.start + 1680L)
+      gapOf(later) shouldBe 1200L
       // A checkpoint due at maturity - 721 itself is recordable in its due block only: it no longer ends the stretch.
-      val due721 = withTerms(maturingAt(base, base.start + 1021L), 8 -> 3L, 9 -> 100L, 10 -> 100L)
-      gapOf(due721) shouldBe 821L
-      Seq(edge -> 751L, later -> 850L, due721 -> 821L).foreach { case (w, gap) =>
+      val due721 = withTerms(maturingAt(base, base.start + 1441L), 8 -> 3L)
+      gapOf(due721) shouldBe 961L
+      Seq(edge -> 961L, later -> 1200L, due721 -> 961L).foreach { case (w, gap) =>
         refusedBy(fillOf(w), fiOffer(w, bounds = tightBounds(w).copy(maxGap = gap - 1L)))
         fillsBy(fillOf(w), fiOffer(w, bounds = tightBounds(w)))
       }
@@ -205,18 +211,18 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
         no(lender(ctx), fiFillTx(fillOf(longer)))
         refusedBy(fillOf(longer), fiOffer(longer))
         refusedBy(fillOf(longer), fiOffer(longer, bounds = tightBounds(longer).copy(maxGap = 1000000000L, maxGrace = 1000000000L)))
-        // Why. Grace 201: unpaid coupon 0's quiet zone is [d0 + 101, d0 + 201) and covers d1 = d0 + 200.
+        // Why. Grace 241: unpaid coupon 0's quiet zone is [d0 + 121, d0 + 241) and covers d1 = d0 + 240.
         // Coupon 0 is not yet missed, so the bond is not liquidatable either, and checkpoint 1 cannot be
         // recorded at its due height.
         val d1 = longer.due(1)
         quietRefuses(longer, fiBox(longer), d1, 1L)
         no(executor(ctx), fiLiquidateTx(longer, fiIn(longer, fiBox(longer)), d1))
-        // Grace 200: coupon 0 unpaid at d1 is missed and the bond is liquidatable; paid, checkpoint 1 records at d1.
+        // Grace 240: coupon 0 unpaid at d1 is missed and the bond is liquidatable; paid, checkpoint 1 records at d1.
         ok(executor(ctx), fiLiquidateTx(even, fiIn(even, fiBox(even)), even.due(1)))
         ok(executor(ctx), recordTx(even, fiIn(even, fiBox(even, paid = 1L)), even.due(1), 1L))
       }
       // One coupon: the period is otherwise unused, and must still be at least the grace (the order's rule).
-      val one = withTerm(world(ctx), 8, 1L)
+      val one = withTerms(world(ctx), 8 -> 1L, 9 -> 20L)
       fillsBy(fillOf(withTerm(one, 10, grace.toLong)), fiOffer(withTerm(one, 10, grace.toLong)))
       refusedBy(fillOf(withTerm(one, 10, grace - 1L)), fiOffer(withTerm(one, 10, grace - 1L)))
     }
@@ -228,7 +234,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
       // coupon 0's zone covers checkpoint 1. Paid in its last block, coupon 1's zone [d0 + 400, d0 + 600)
       // starts at once and covers checkpoints 1 and 2, and so on to the last coupon. The FI order refuses it
       // (the boxes below are made by hand).
-      val w = withTerm(world(ctx), 11, 400L)
+      val w = withTerms(world(ctx), 10 -> 200L, 11 -> 400L)
       no(lender(ctx), fiFillTx(fillOf(w)))
       val d0 = w.due(0)
       ok(executor(ctx), recordTx(w, fiIn(w, fiBox(w)), d0 + 199, 0L))
@@ -297,10 +303,10 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
         val f = fillOf(w)
         val offer = fiOffer(w)
         val id = inputAt(offer, ctx, 1).id
-        val ergOut = batcherFeeOf(w, offer, priceOf(w)) + minBox + batchingFee + w.terms(1)
+        val ergOut = ergOutOf(w, offer, priceOf(w), primary = true)
         val next = continuationOf(w, offer, id, ergOut, priceOf(w))
         ok(executor(ctx), offerFillTx(f, offer, next = next))
-        val keptTokens = if (kind == TokenBond) Seq("tokens" -> next.setTokens(Token(SigUSD, tokenCapital - priceOf(w) - 1L))) else Nil
+        val keptTokens = if (kind == TokenBond) Seq("tokens" -> next.setTokens(Token(SigUSD, tokenCapital - costOf(w, offer, priceOf(w)) - 1L))) else Nil
         (Seq("value" -> next.subValue(1L), "script" -> next.setContract(otherTree(ctx)),
           "R4" -> next.withRegNum(4, bytesValue(hashOf(otherTree(ctx)))),
           "R5" -> next.withRegNum(5, longsValue(offerTerms(ctx, kind, OTerms(minFill = 2L)): _*)),
@@ -346,8 +352,8 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
         // The covenant's 150% is below a 150.01% floor, though collateral covers it (175% at the calm price).
         no(executor(ctx), policyFill(w, floor = 15001L))
       }
-      // Cover now at a 150% floor, plus the new bond's 0.1 ERG reserve (F-027) and the 0.5 ERG a Record can take
-      // from a bond whose cover moves with the price (F-026). SigUSD bond: 7 ERG against $8 holds 150% and
+      // Cover now at a 150% floor, plus the new bond's 0.1 ERG reserve and the 0.5 ERG a Record can take
+      // from a bond whose cover moves with the price. SigUSD bond: 7 ERG against $8 holds 150% and
       // 0.6 ERG up to 0.53333 ERG/USD (with the reserve alone up to 0.575, with neither up to 0.58333).
       ok(executor(ctx), policyFill(token, price = 533333333L))
       no(executor(ctx), policyFill(token, price = 533333334L))
@@ -364,9 +370,9 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     withCtx { ctx =>
       val w = world(ctx)
       val h = fillHeight(w)
-      ok(executor(ctx), policyFill(w, maxAge = 30L))
-      no(executor(ctx), policyFill(w, maxAge = 31L))
-      ok(executor(ctx), policyFill(withTerm(w, 14, 31L), maxAge = 31L))
+      ok(executor(ctx), policyFill(w, maxAge = 60L))
+      no(executor(ctx), policyFill(w, maxAge = 61L))
+      ok(executor(ctx), policyFill(withTerm(w, 14, 61L), maxAge = 61L))
       ok(executor(ctx), policyFill(w, priced = h - 30))
       no(executor(ctx), policyFill(w, priced = h - 31))
       no(executor(ctx), policyFill(w, priced = h + 1))
@@ -424,23 +430,27 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
         val l = held(ctx, kind)
         val price = unitPrice(l.w)
         ok(executor(ctx), buyTx(l.w, l.origin, l.state, fiOffer(l.w), price, l.height))
-        val cost = if (l.w.erg) price + OTerms().batcherFee else price
-        val y = maxYield(l.w.terms(0), cost, l.w.maturity - l.height)
+        val cost = costOf(l.w, fiOffer(l.w), price)
+        // The repayment and the three coupons still to be paid.
+        val y = maxYield(l.w.terms(0) + 3L * l.w.coupon, cost, l.w.maturity - l.height)
         ok(executor(ctx), buyTx(l.w, l.origin, l.state, fiOffer(l.w, OTerms(yieldBps = y)), price, l.height))
         no(executor(ctx), buyTx(l.w, l.origin, l.state, fiOffer(l.w, OTerms(yieldBps = y + 1L)), price, l.height))
       }
     }
   }
 
-  property("existing bond: after a Pay the state box is the successor and still bought; the bounds read its terms") {
+  property("existing bond: after a Pay the state box is the successor and is bought from the paid coupon's due height on, not before; the bounds read its terms") {
     withCtx { ctx =>
       val l = held(ctx, TokenBond)
       val w = l.w
       val h = w.due(0) - 10
-      val paid = spendOutput(ok(borrower(ctx), payTx(w, l.state, h, coupon = couponOut(w, asset = l.f.asset))), 0)
-      ok(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w), unitPrice(w), h + 1))
-      no(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w, bounds = tightBounds(w).copy(minCount = 4L)), unitPrice(w), h + 1))
-      no(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w, bounds = tightBounds(w).copy(maxGrace = grace - 1L)), unitPrice(w), h + 1))
+      val paid = spendOutput(ok(borrower(ctx), payTx(w, l.state, h)), 0)
+      // The coupon was paid 10 blocks ahead: the unit is not bought until it has fallen due.
+      val d = w.due(0)
+      no(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w), unitPrice(w), d - 1))
+      ok(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w), unitPrice(w), d))
+      no(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w, bounds = tightBounds(w).copy(minCount = 4L)), unitPrice(w), d))
+      no(executor(ctx), buyTx(w, l.origin, paid, fiOffer(w, bounds = tightBounds(w).copy(maxGrace = grace - 1L)), unitPrice(w), d))
     }
   }
 
@@ -459,14 +469,14 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
       // That vault box has no R6, so it is refused before the state-script check matters. A repay may write
       // FI-shaped R6..R9 on the vault box (the bond pins only its script, tokens(0), R4 and R5): then only
       // the check that the state box is under CONST_BOND_HASH refuses it, as the offer without that check shows.
-      def forgedRegs(b: InputUTXO) = repaid(w, b).registers ++ Seq(longsValue(w.terms: _*), Protocol.tokensValue(Seq.empty),
+      def forgedRegs(b: InputUTXO) = repaid(w, b, l.height).registers ++ Seq(longsValue(w.terms: _*), Protocol.tokensValue(Seq.empty),
         bytesValue(fi(ctx).payout.hashedValueBytes), longsValue(bornState(w): _*))
-      // The bond now refuses a settlement carrying R6 (round 3, C); the bond without that term writes the box.
-      no(borrower(ctx), fiRepayTx(w, l.state, l.height, settle = repaid(w, l.state).setRegs(forgedRegs(l.state): _*)))
+      // The bond refuses a settlement carrying R6; the bond without that term writes the box.
+      no(borrower(ctx), fiRepayTx(w, l.state, l.height, settle = repaid(w, l.state, l.height).setRegs(forgedRegs(l.state): _*)))
       val loose = inputAt(l.state.toUTXO.setContract(FiStandardSpecBase.bondVariant(ctx, repaymentBytes(w), fi(ctx).couponVault,
         " &&\n                    settlement.R6[Coll[Byte]].isDefined == false" -> "")), ctx, 0, "cd" * 32)
       val forged = spendOutput(ok(borrower(ctx), fiRepayTx(w, loose, l.height,
-        settle = repaid(w, loose).setRegs(forgedRegs(loose): _*))), 0)
+        settle = repaid(w, loose, l.height).setRegs(forgedRegs(loose): _*))), 0)
       no(executor(ctx), buyTx(w, l.origin, forged, offer, price, l.height + 1))
       val unchecked = offerVariant(w, "blake2b256(bond.propositionBytes) == CONST_BOND_HASH &&" -> "CONST_BOND_HASH.size >= 0 &&")
       ok(executor(ctx), buyTx(w, l.origin, forged, fiOffer(w).setContract(unchecked), price, l.height + 1))
@@ -509,7 +519,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
       val policy = fiMarket(w).policy
       def buy(price: Long): Tx = buyTx(w, l.origin, l.state, fiOffer(w, OTerms(floorBps = 15000L), policy = policy),
         unitPrice(w), l.height, policy = policy, data = Seq(oracle(ctx, price, l.height)))
-      // No reserve on this path, but the 0.5 ERG a Record can take (F-026): 150% and 0.5 ERG hold up to 0.541666
+      // No reserve on this path, but the 0.5 ERG a Record can take: 150% and 0.5 ERG hold up to 0.541666
       // ERG/USD (150% alone: 0.58333).
       ok(executor(ctx), buy(541666666L))
       no(executor(ctx), buy(541666667L))
@@ -533,8 +543,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
         no(executor(ctx), refundTx(refund, expiry - 1))
         Seq(refund.subValue(1L), refund.setContract(otherTree(ctx)), refund.withRegNum(4, bytesValue(originOrderId)))
           .foreach(bad => no(executor(ctx), refundTx(bad, expiry)))
-        def cancel(by: ErgoProver): Tx = txAt(ctx, fillHeight(w), Seq(inputAt(offer, ctx, 1), wallet(ctx, by, 9, created(w))),
-          Seq(UTXO(contractOf(by), offer.value, offer.tokens)), by.getAddress)
+        def cancel(by: ErgoProver): Tx = cancelTx(ctx, inputAt(offer, ctx, 1), by, fillHeight(w))
         ok(lender(ctx), cancel(lender(ctx)))
         no(executor(ctx), cancel(executor(ctx)))
       }
@@ -546,7 +555,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
 
   // ═══ AUDIT FIXES ══════════════════════════════════════════════════════════
 
-  property("F-001 new bond: the order at INPUTS(0) must be younger than 1051200 blocks (not open to storage rent)") {
+  property("new bond: the order at INPUTS(0) must be younger than 1051200 blocks (not open to storage rent) at the fill, and still at maturity") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val base = world(ctx, kind)
@@ -557,49 +566,62 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
           (w, fillOf(w, height = h))
         }
         def offer(w: W): UTXO = fiOffer(w, OTerms(expiry = w.start + 5000L))
-        val (young, fy) = aged(1051199)
+        val ageNow = "                    HEIGHT.toLong - order.creationInfo._1.toLong < 1051200L &&" -> "                    true &&"
+        val ageAtMaturity = "HEIGHT.toLong - order.creationInfo._1.toLong + (lender(2) - HEIGHT.toLong) < 1051200L &&" -> "true &&"
+        // The bond runs 2000 blocks from the fill: the order's age then is 1051199, and one block later 1051200.
+        val (young, fy) = aged(1049199)
+        young.maturity - created(young) shouldBe 1051199L
         fillsBy(fy, offer(young))
+        for (age <- Seq(1049200, 1051199)) {
+          val (w, f) = aged(age)
+          refusedBy(f, offer(w))
+          fillsBy(f, offer(w).setContract(offerVariant(w, ageAtMaturity)))
+        }
         val (old, fo) = aged(1051200)
         refusedBy(fo, offer(old))
-        // The order fills itself at that age (no rent rule is simulated here): the offer's term refused it.
+        // The order fills itself at that age (no rent rule is simulated here): either of the offer's two terms refuses it.
         ok(lender(ctx), fiFillTx(fo))
-        val ageFree = offerVariant(old, "HEIGHT.toLong - order.creationInfo._1.toLong < 1051200L &&" -> "true &&")
-        fillsBy(fo, offer(old).setContract(ageFree))
+        refusedBy(fo, offer(old).setContract(offerVariant(old, ageNow)))
+        refusedBy(fo, offer(old).setContract(offerVariant(old, ageAtMaturity)))
+        fillsBy(fo, offer(old).setContract(offerVariant(old, ageNow, ageAtMaturity)))
       }
     }
   }
 
-  property("F-001 existing bond: the origin order must be younger than 1051200 blocks at the purchase") {
-    withCtx { ctx =>
-      val l = held(ctx, ErgBond)
-      val w = l.w
-      val born = l.f.orderIn.input.getCreationHeight
-      // A state box made by hand, live far past the cap (every coupon paid, maturity well ahead), so that only
-      // the origin's age differs between the two purchases.
-      def stateAt(h: Int): InputUTXO = inputAt(l.state.toUTXO.withRegNum(9,
-        longsValue(bornState(w).updated(2, h + 10000L).updated(3, w.terms(8)): _*)), ctx, 0, "cd" * 32)
-      def offer(h: Int, c: Contract = null): UTXO = {
-        val o = fiOffer(w, OTerms(expiry = h + 5000L), bounds = tightBounds(w).copy(maxGap = 1000000000L))
-        if (c == null) o else o.setContract(c)
+  for (kind <- kinds) {
+    property(s"existing bond: the origin order must be younger than 1051200 blocks at the bond's maturity ($kind)") {
+      withCtx { ctx =>
+        val l = held(ctx, kind)
+        val w = l.w
+        val born = l.f.orderIn.input.getCreationHeight
+        // A state box made by hand (every coupon paid), so that only the maturity differs between the purchases.
+        def stateTo(maturity: Int): InputUTXO = inputAt(l.state.toUTXO.withRegNum(9,
+          longsValue(bornState(w).updated(2, maturity.toLong).updated(3, w.terms(8)): _*)), ctx, 0, "cd" * 32)
+        def offer(h: Int, c: Contract = null): UTXO = {
+          val o = fiOffer(w, OTerms(expiry = h + 5000L), bounds = tightBounds(w).copy(maxGap = 1000000000L))
+          if (c == null) o else o.setContract(c)
+        }
+        // The ask, open until well after the purchase.
+        def ask(h: Int): UTXO = saleBox(w, l.f.asset, unitPrice(w)).withRegNum(5, longsValue(unitPrice(w), 1L, 1L, h + 5000L))
+        def buy(h: Int, maturity: Int, c: Contract = null): Tx = buyTx(w, l.origin, stateTo(maturity), offer(h, c), unitPrice(w), h, ask = ask(h))
+        val ageFree = offerVariant(w, "lender(2) - origin.creationInfo._1.toLong < 1051200L &&" -> "true &&")
+        // Bought at one height, long before the maturity and one block before it: the age at the maturity decides.
+        for (h <- Seq(born + 1041200, born + 1051198)) withClue(s"origin ${h - born} blocks old: ") {
+          ok(executor(ctx), buy(h, born + 1051199))
+          no(executor(ctx), buy(h, born + 1051200))
+          ok(executor(ctx), buy(h, born + 1051200, ageFree))
+        }
       }
-      // The ask, open until well after the purchase.
-      def ask(h: Int): UTXO = saleBox(w, l.f.asset, unitPrice(w)).withRegNum(5, longsValue(unitPrice(w), 1L, 1L, h + 5000L))
-      val young = born + 1051199
-      val old = born + 1051200
-      ok(executor(ctx), buyTx(w, l.origin, stateAt(young), offer(young), unitPrice(w), young, ask = ask(young)))
-      no(executor(ctx), buyTx(w, l.origin, stateAt(old), offer(old), unitPrice(w), old, ask = ask(old)))
-      val ageFree = offerVariant(w, "HEIGHT.toLong - origin.creationInfo._1.toLong < 1051200L &&" -> "true &&")
-      ok(executor(ctx), buyTx(w, l.origin, stateAt(old), offer(old, ageFree), unitPrice(w), old, ask = ask(old)))
     }
   }
 
-  property("F-023 cancel: an owner box 1051200 or more blocks old (open to storage rent) releases nothing; one block younger cancels") {
+  property("cancel: an owner box 1051200 or more blocks old (open to storage rent) releases nothing; one block younger cancels") {
     withCtx { ctx =>
       val w = world(ctx)
-      val offer = fiOffer(w)
       val h = 1200000
-      def cancel(o: UTXO, boxAge: Int): Tx = txAt(ctx, h, Seq(inputAt(o, ctx, 1), wallet(ctx, lender(ctx), 9, h - boxAge)),
-        Seq(UTXO(lenderTree(ctx), o.value, o.tokens)), lender(ctx).getAddress)
+      // Not expired at h, where the same output would be the expiry refund anyone may make.
+      val offer = fiOffer(w, OTerms(expiry = h + 500L))
+      def cancel(o: UTXO, boxAge: Int): Tx = cancelTx(ctx, inputAt(o, ctx, 1), lender(ctx), h, h - boxAge)
       ok(lender(ctx), cancel(offer, 1051199))
       no(lender(ctx), cancel(offer, 1051200))
       val ageFree = offerVariant(w, "&&\n        b.creationInfo._1 > HEIGHT - 1051200" -> "")
@@ -607,7 +629,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  property("F-014: an offer whose owner hash is its market's FI share mint never fills; the same offer pinning no mint does") {
+  property("an offer whose owner hash is its market's FI share mint never fills; the same offer pinning no mint does") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)
@@ -626,12 +648,12 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  property("F-008: the delivered unit is stamped within 999 blocks of the fill, new bond or existing") {
+  property("the delivered unit is stamped within 999 blocks of the fill, new bond or existing") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val base = world(ctx, kind)
         val h = created(base) + 1010
-        val w = withTerm(startedAt(base, h), 4, h + 500L)
+        val w = withTerm(maturingAt(startedAt(base, h), h + 2000L), 4, h + 500L)
         val f = fillOf(w, height = h)
         val offer = fiOffer(w)
         fillsBy(f, offer)
@@ -657,7 +679,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  property("F-012: an offer buys only a bond of its own repayment asset; one compiled against the other market's hashes refuses") {
+  property("an offer buys only a bond of its own repayment asset; one compiled against the other market's hashes refuses") {
     withCtx { ctx =>
       // A SigUSD offer compiled with the ERG market's order and bond hashes, buying a genuine ERG bond's unit for
       // SigUSD: the yield test compares nanoERG with raw SigUSD, so without the asset term it would buy.
@@ -675,7 +697,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  property("F-012: the policy refuses an offer whose own tokens are not its repayment asset") {
+  property("the policy refuses an offer whose own tokens are not its repayment asset") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)
@@ -692,16 +714,16 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  // ═══ ROUND 2: BORN IN BREACH (F-026) AND THE RESERVE OUTSIDE COVER (F-027) ════════
+  // ═══ BORN IN BREACH, AND THE RESERVE OUTSIDE COVER ════════════════════════
 
   /**
-   * F-026 world, ERG market: repayment 1 ERG, principal 0.9 ERG (so 0.9 + the 0.1 ERG fee clears a 0 bps
-   * offer), no collateral token, first checkpoint at the start, grace 30, covenant ratio `ratio`, net
+   * Born-in-breach world, ERG market: repayment 1 ERG, principal 0.9 ERG (so 0.9 + the 0.1 ERG fee clears a 0 bps
+   * offer), no collateral token, first checkpoint at the start, grace 240, covenant ratio `ratio`, net
    * collateral `collateral` nanoERG. The order names the always-true guard by default (the borrower's choice).
    */
   private def bornInBreach(ctx: BlockchainContext, collateral: Long, ratio: Long = 30000L): W =
     withTerms(world(ctx, ErgBond, collateralErg = collateral, collateral = Seq.empty),
-      0 -> 1000000000L, 1 -> 900000000L, 2 -> 1000000000L, 9 -> 0L, 11 -> 30L, 12 -> ratio)
+      0 -> 1000000000L, 1 -> 900000000L, 2 -> 1000000000L, 9 -> 0L, 12 -> ratio)
 
   /** A new-bond fill of `w` from an offer with a 130% floor under `policy`, one fresh oracle box at the fill. */
   private def floorFill(w: W, policy: Contract, guard: Contract = null): (Tx, FiFill, UTXO) = {
@@ -711,7 +733,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
   }
 
   /**
-   * The whole F-026 attack on a new bond: the borrower (also the batcher) fills the offer, records a breach
+   * The whole born-in-breach attack on a new bond: the borrower (also the batcher) fills the offer, records a breach
    * at checkpoint 0 in the fill block keeping 0.5 ERG, and liquidates at coupon 0's miss. Returns what the
    * offer paid out and what the lender recovers (the settlement the unit claims).
    */
@@ -723,29 +745,29 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     val h = f.height
     val rec = ok(executor(ctx), recordTx(w, bond, h, 0L,
       next = recorded(w, bond, h, 0L).subValue(FiStandardSpecBase.RecordBounty)))
-    val liq = ok(executor(ctx), fiLiquidateTx(w, spendOutput(rec, 0), w.start + 30))
+    val liq = ok(executor(ctx), fiLiquidateTx(w, spendOutput(rec, 0), w.start + grace))
     val paidOut = offer.value - fill.getOutputsToSpend.get(3).getValue
     val recovered = liq.getOutputsToSpend.get(0).getValue.longValue
-    println(s"F-026|new bond|collateral=${w.collateralErg}|ratio=${w.terms(12)}|offer paid out=$paidOut|" +
+    println(s"BORNINBREACH|new bond|collateral=${w.collateralErg}|ratio=${w.terms(12)}|offer paid out=$paidOut|" +
       s"bounty=${FiStandardSpecBase.RecordBounty}|lender recovers=$recovered|lender net=${recovered + minBox - paidOut}")
     (paidOut, recovered)
   }
 
-  /** The policy with one of the round-2 cover terms taken out: `noOwnRatio` (F-026), `noReserve` (F-027). */
+  /** The policy with one of two cover terms taken out: `noOwnRatio` (the bond's own ratio), `noReserve` (the reserve). */
   private val noOwnRatio = " &&\n            collateralValue * 10000L.toBigInt >= debtValue * borrower(12).toBigInt" -> ""
   private val noReserve = "(if (getVar[Int](2).isDefined) takeable else lender(0) + takeable).toBigInt" -> "takeable.toBigInt"
   private val policies = scala.collection.mutable.Map.empty[String, Contract]
   private def policyWithout(w: W, edits: (String, String)*): Contract = policies.getOrElseUpdate(s"${w.erg}|${edits.mkString}",
     FiStandardMarketSpecBase.policyFor(w.ctx, repaymentBytes(w), edits: _*))
 
-  // Before the fix (recorded in the round-2 report) both reproductions signed every step under the real policy:
+  // Without the term, both reproductions sign every step:
   // new bond, 1.3 ERG: offer paid out 1.101 ERG, lender recovered 0.8 ERG; 1.4 ERG: 0.9 ERG.
-  property("F-026: a bond below its own covenant ratio is refused by the policy; without that term the whole attack signs") {
+  property("a bond below its own covenant ratio is refused by the policy; without that term the whole attack signs") {
     withCtx { ctx =>
       // 1.4 ERG covers the 130% floor and the 0.1 ERG reserve, so only the own-ratio term refuses it.
       val w = bornInBreach(ctx, 1400000000L)
       no(executor(ctx), floorFill(w, fiMarket(w).policy)._1)
-      // 1.3 ERG (at the floor alone) is refused by both round-2 terms.
+      // 1.3 ERG (at the floor alone) is refused by both cover terms.
       val atFloor = bornInBreach(ctx, 1300000000L)
       no(executor(ctx), floorFill(atFloor, fiMarket(atFloor).policy)._1)
       no(executor(ctx), floorFill(atFloor, policyWithout(atFloor, noOwnRatio))._1)
@@ -754,15 +776,16 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
       val (paidOut, recovered) = bornInBreachAttack(w, policyWithout(w, noOwnRatio))
       recovered should be < paidOut
       // Honest: the ratio at the floor, the standard guard, collateral covering floor x R + reserve: it fills.
-      val honest = bornInBreach(ctx, 1400000000L, ratio = 13000L)
+      // The guard asks for a first checkpoint at least 120 blocks after the fill.
+      val honest = withTerm(bornInBreach(ctx, 1400000000L, ratio = 13000L), 9, 120L)
       ok(executor(ctx), floorFill(honest, fiMarket(honest).policy, guard = fiMarket(honest).guard)._1)
       // The same honest bond one nanoERG short of the reserve is refused.
-      val short = bornInBreach(ctx, 1399999999L, ratio = 13000L)
+      val short = withTerm(bornInBreach(ctx, 1399999999L, ratio = 13000L), 9, 120L)
       no(executor(ctx), floorFill(short, fiMarket(short).policy, guard = fiMarket(short).guard)._1)
     }
   }
 
-  property("F-026, existing bond: the offer refuses a unit whose bond is below its own ratio; without the term it buys") {
+  property("existing bond: the offer refuses a unit whose bond is below its own ratio; without the term it buys") {
     withCtx { ctx =>
       val w = bornInBreach(ctx, 1400000000L)
       val f = fillOf(w)
@@ -783,12 +806,12 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  /** F-027 world, ERG market: price 0.001 ERG, repayment 0.101 ERG (price + the 0.1 ERG fee), ratio 130%. */
+  /** Reserve-outside-cover world, ERG market: price 0.001 ERG, repayment 0.101 ERG (price + the 0.1 ERG fee), ratio 130%. */
   private def smallBond(ctx: BlockchainContext, collateral: Long): W =
     withTerms(world(ctx, ErgBond, collateralErg = collateral, collateral = Seq.empty),
       0 -> 101000000L, 1 -> 1000000L, 2 -> 101000000L, 12 -> 13000L)
 
-  /** The F-027 attack: one actor fills (batcher), defaults at coupon 0's miss and liquidates, keeping the reserve. */
+  /** The reserve-outside-cover attack: one actor fills (batcher), defaults at coupon 0's miss and liquidates, keeping the reserve. */
   private def reserveAttack(w: W, policy: Contract): Long = {
     val ctx = w.ctx
     val (fillT, _, offer) = floorFill(w, policy)
@@ -797,14 +820,14 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     val paidOut = offer.value - fill.getOutputsToSpend.get(3).getValue
     val recovered = liq.getOutputsToSpend.get(0).getValue.longValue
     val net = recovered + minBox - paidOut
-    println(s"F-027|collateral=${w.collateralErg}|offer paid out=$paidOut|reserve kept by the liquidator=${r9(spendOutput(fill, 1))(0)}|" +
+    println(s"RESERVECOVER|collateral=${w.collateralErg}|offer paid out=$paidOut|reserve kept by the liquidator=${r9(spendOutput(fill, 1))(0)}|" +
       s"lender recovers=$recovered (+ the delivery box $minBox)|lender net=$net")
     net
   }
 
-  // Before the fix (recorded in the round-2 report) this signed under the real policy: offer paid out 0.202 ERG,
+  // Without the term this signs: offer paid out 0.202 ERG,
   // the liquidator kept the 0.1 ERG reserve, lender net -0.0697 ERG.
-  property("F-027: a new bond whose net collateral covers the floor but not the reserve is refused; without the term the loss signs") {
+  property("a new bond whose net collateral covers the floor but not the reserve is refused; without the term the loss signs") {
     withCtx { ctx =>
       val w = smallBond(ctx, 131300000L)
       no(executor(ctx), floorFill(w, fiMarket(w).policy)._1)
@@ -820,7 +843,7 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
   /** `u` with a 1000-byte R5 after its R4: the padding the payout rules refuse. */
   private def padR5(u: UTXO): UTXO = u.setRegs(u.registers.take(1) :+ bytesValue(Array.fill(1000)(7.toByte)): _*)
 
-  property("D offer refund: the expiry refund is stamped within 999 blocks of HEIGHT and carries no R5") {
+  property("offer refund: the expiry refund is stamped within 999 blocks of HEIGHT and carries no R5") {
     withCtx { ctx =>
       val w = world(ctx)
       val h = ctx.getHeight + 1010
@@ -838,20 +861,20 @@ class FiStandardLendOfferSpec extends AnyPropSpec with FiStandardMarketSpecBase 
     }
   }
 
-  property("D continuation: a fill's continuation is stamped within 999 blocks of HEIGHT and carries no R8") {
+  property("continuation: a fill's continuation is stamped within 999 blocks of HEIGHT and carries no R8") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val base = world(ctx, kind)
         val h = created(base) + 1010
-        val w = withTerm(startedAt(base, h), 4, h + 500L)
+        val w = withTerm(maturingAt(startedAt(base, h), h + 2000L), 4, h + 500L)
         val f = fillOf(w, height = h)
         def fill(c: Contract, g: UTXO => UTXO): Tx = {
           val offer = if (c == null) fiOffer(w) else fiOffer(w).setContract(c)
           val id = inputAt(offer, ctx, 1).id
-          val ergOut = batcherFeeOf(w, offer, priceOf(w)) + minBox + batchingFee + w.terms(1)
+          val ergOut = ergOutOf(w, offer, priceOf(w), primary = true)
           offerFillTx(f, offer, next = g(continuationOf(w, offer, id, ergOut, priceOf(w))))
         }
-        val padR8: UTXO => UTXO = u => u.setRegs(u.registers :+ bytesValue(Array.fill(1000)(7.toByte)): _*)
+        val padR8: UTXO => UTXO = u => u.setRegs(u.registers :+ bytesValue(Array.fill(900)(7.toByte)): _*)
         ok(executor(ctx), fill(null, _.setCreationHeight(h - 999)))
         no(executor(ctx), fill(null, _.setCreationHeight(h - 1000)))
         no(executor(ctx), fill(null, padR8))

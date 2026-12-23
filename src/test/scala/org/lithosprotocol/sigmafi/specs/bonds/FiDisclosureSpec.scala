@@ -14,9 +14,9 @@ import scala.collection.JavaConverters._
 import scala.util.Try
 
 /**
- * zcs1 script disclosure over the four FiLive runs: every transaction a run builds is read back from its
+ * zcs1 script disclosure over the six FiLive runs: every transaction a run builds is read back from its
  * signed JSON. Each FI box a transaction creates that names a script by hash (an order's borrower R6, a
- * bond's borrower R5, a lend offer's owner R4, a share mint request's owner R7, a ZC sale order's seller R4)
+ * bond's borrower R5, a lend offer's owner R4, a share mint request's owner R7, the seller R4 of a ZC sale order or ZC priced ask)
  * must have that script in the transaction itself: in variable 64 on INPUTS(0) or as an output's script (an
  * input's script does not count: the unconfirmed-transaction lookup omits input trees). Variable 64 holds
  * exactly the named scripts no output has, on INPUTS(0) only, and is absent when there are none.
@@ -68,8 +68,9 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
   private def kindOf(ctx: BlockchainContext, box: InputBox): String = {
     val m = mk(ctx)
     val bytes = box.getErgoTree.bytes.toSeq
-    Seq("Order" -> Seq(m.erg.order, m.token.order), "Bond" -> Seq(fi(ctx).ergBond, fi(ctx).tokenBond),
+    Seq("Order" -> Seq(m.erg.order, m.token.order), "PricedOrder" -> Seq(m.erg.pricedOrder, m.token.pricedOrder), "Bond" -> Seq(fi(ctx).ergBond, fi(ctx).tokenBond),
       "LendOffer" -> Seq(m.erg.offer, m.token.offer), "FractionalMint" -> Seq(shares(ctx).ergMint, shares(ctx).mint),
+      "PricedAsk" -> Seq(marketOf(ctx, BondSpecBase.ErgBond).pricedAsk, marketOf(ctx, BondSpecBase.TokenBond).pricedAsk),
       "SaleOrder" -> Seq(marketOf(ctx, BondSpecBase.ErgBond).saleOrder, marketOf(ctx, BondSpecBase.TokenBond).saleOrder))
       .collectFirst { case (name, cs) if cs.exists(_.ergoTree.bytes.toSeq == bytes) => name }.getOrElse("other")
   }
@@ -77,7 +78,7 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
   /** Every script this run can know: the actors', the FI and ZC contracts, and what the transaction holds. */
   private def universe(ctx: BlockchainContext, ins: Seq[ErgoTree], outs: Seq[ErgoTree]): Map[Seq[Byte], ErgoTree] = {
     val m = mk(ctx)
-    val contracts = Seq(m.erg.order, m.token.order, m.erg.offer, m.token.offer, m.swappedBond,
+    val contracts = Seq(m.erg.order, m.token.order, m.erg.pricedOrder, m.token.pricedOrder, m.erg.offer, m.token.offer, m.swappedBond,
       fi(ctx).couponVault, fi(ctx).ergBond, fi(ctx).tokenBond, shares(ctx).ergMint, shares(ctx).mint,
       shares(ctx).ergVault, shares(ctx).vault, scripts(ctx).vault,
       marketOf(ctx, BondSpecBase.ErgBond).saleOrder, marketOf(ctx, BondSpecBase.TokenBond).saleOrder)
@@ -109,7 +110,7 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
       // A transaction that spends an order or a share mint request has it at INPUTS(0) (the contracts
       // require SELF there), never a wallet box.
       val m = mk(ctx)
-      val selfFirst = Seq(m.erg.order, m.token.order, shares(ctx).ergMint, shares(ctx).mint).map(_.ergoTree.bytes.toSeq)
+      val selfFirst = Seq(m.erg.order, m.token.order, m.erg.pricedOrder, m.token.pricedOrder, shares(ctx).ergMint, shares(ctx).mint).map(_.ergoTree.bytes.toSeq)
       inTrees.zipWithIndex.foreach { case (t, i) => if (selfFirst.contains(t.bytes.toSeq)) i shouldBe 0 }
       val outs = b.tx.getOutputsToSpend.asScala.toSeq
       val outTrees = outs.map(_.getErgoTree)
@@ -156,6 +157,8 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
       report("cycle", seen)
       seen.size shouldBe 9
       seen.flatMap(_.named).toSet should contain allOf ("Order R6", "Bond R5")
+      // The one transaction of the six runs that writes variable 64: nothing in it is at Alice's script.
+      seen.filterNot(_.absent).map(_.label) shouldBe Seq("Charlie records a breach at checkpoint 0, keeping the bounty")
     }
   }
 
@@ -164,7 +167,7 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
       val h = setup(ctx)
       val seen = audit(Set("liquidate"), () => liquidateRun(h, price), ctx)
       report("liquidate", seen)
-      seen.size shouldBe 6
+      seen.size shouldBe 7
       seen.flatMap(_.named).toSet should contain allOf ("Order R6", "Bond R5", "LendOffer R4")
       // The fill from the offer names Bob's script in the continuation and Alice's in the bond; Bob's
       // delivery box and Alice's principal box are outputs of it, so nothing needs disclosing.
@@ -179,16 +182,41 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
       report("shares", seen)
       seen.size shouldBe 12
       seen.flatMap(_.named).toSet should contain allOf ("Order R6", "Bond R5", "FractionalMint R7")
+      seen.forall(_.absent) shouldBe true
     }
   }
 
-  property("sale: the ZC sale order names its seller; the match continues the offer") {
+  property("sale: the ZC priced ask names its seller; the match continues the offer") {
     withCtx { ctx =>
       val h = setup(ctx)
-      val seen = audit(Set("sale"), () => saleRun(h, price), ctx)
+      val seen = audit(Set("sale"), () => saleRun(h, price, mockOracle(ctx, h)), ctx)
       report("sale", seen)
+      seen.size shouldBe 9
+      seen.flatMap(_.named).toSet should contain allOf ("Order R6", "Bond R5", "LendOffer R4", "PricedAsk R4")
+      seen.forall(_.absent) shouldBe true
+    }
+  }
+
+  property("guard: the cancelled order and the filled one name the borrower; the refund names no script") {
+    withCtx { ctx =>
+      val h = setup(ctx)
+      val seen = audit(Set("guard"), () => guardRun(h, price, mockOracle(ctx, h)), ctx)
+      report("guard", seen)
+      seen.size shouldBe 6
+      seen.flatMap(_.named).toSet should contain allOf ("Order R6", "Bond R5")
+      seen.find(_.label.contains("cancels")).get.named shouldBe empty
+      seen.forall(_.absent) shouldBe true
+    }
+  }
+
+  property("priced: the priced order names the borrower; the fill continues the offer") {
+    withCtx { ctx =>
+      val h = setup(ctx)
+      val seen = audit(Set("priced"), () => pricedRun(h, price, mockOracle(ctx, h)), ctx)
+      report("priced", seen)
       seen.size shouldBe 8
-      seen.flatMap(_.named).toSet should contain allOf ("Order R6", "Bond R5", "LendOffer R4", "SaleOrder R4")
+      seen.flatMap(_.named).toSet should contain allOf ("PricedOrder R6", "Bond R5", "LendOffer R4")
+      seen.forall(_.absent) shouldBe true
     }
   }
 
@@ -196,7 +224,7 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
     withCtx { ctx =>
       val h = setup(ctx)
       beginRun("input only", "an offer names a script that only an input has")
-      val w = worldOf(h, h + 200L, 0L, cover150(price))
+      val w = worldOf(h, h + 200L, 0L, cover150(price, offeredRepayment), offeredRepayment)
       val bounds = Bounds(couponOf(principalUnits), Coupons, 1000L, Grace.toLong, 1000L)
       // A box anyone can spend is INPUTS(0). Its script is named by the lend offer (R4) that Charlie posts,
       // and no output of the transaction has that script: the offer, the fee and Charlie's change do not.
@@ -214,6 +242,24 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
       seen.disclosed shouldBe 1
       built.tx.getOutputsToSpend.asScala.map(_.getErgoTree.bytes.toSeq) should not contain Contract.SIGMA_TRUE.ergoTree.bytes.toSeq
       built.inputs.head.input.getErgoTree.bytes.toSeq shouldBe Contract.SIGMA_TRUE.ergoTree.bytes.toSeq
+    }
+  }
+
+  property("a ZC sale order and a ZC priced ask posted by another than their seller carry the seller's script in variable 64") {
+    withCtx { ctx =>
+      val h = setup(ctx)
+      beginRun("listed for David", "Charlie posts asks that name David")
+      val w = worldOf(h, h + 200L, 0L, cover150(price, offeredRepayment), offeredRepayment)
+      val asset = org.ergoplatform.sdk.ErgoId.create("5b" * 32)
+      val free = inputAt(UTXO(Contract.SIGMA_TRUE, 2L * minBox, Seq(org.lithosprotocol.sigmafi.mutations.Token(asset, 1L)), Seq.empty, Some(h)), ctx, 92)
+      val listing = askBox(Live(w, Array.emptyByteArray, free, None, free, h))
+      for ((name, box) <- Seq("SaleOrder" -> saleBox(w, asset, principalUnits), "PricedAsk" -> listing.setTokens(free.tokens: _*))) withClue(s"$name: ") {
+        ok(Step("-", s"Charlie posts a $name for David", charlie, h + 1, Seq(free), Seq(box.setCreationHeight(h + 1))))
+        failures shouldBe empty
+        val seen = check(signedTxs.last, ctx)
+        seen.named shouldBe Seq(s"$name R4")
+        seen.disclosed shouldBe 1
+      }
     }
   }
 
@@ -256,7 +302,9 @@ class FiDisclosureSpec extends AnyPropSpec with FiLiveFlows {
       new java.io.File("contracts/bonds/fi").listFiles().toSeq.flatMap(d => Option(d.listFiles()).toSeq.flatten)
     val ergo = files.filter(_.getName.endsWith(".ergo")).distinct
     ergo.map(_.getName) should contain allOf ("FI_Standard_Bond.ergo", "FI_Standard_LendOffer.ergo", "FI_Standard_Order.ergo",
-      "FI_Standard_FractionalMint.ergo", "FI_Standard_FractionalVault.ergo", "ZC_Standard_SaleOrder.ergo")
+      "FI_Standard_PricedOrder.ergo", "FI_Standard_AccruedAsk_Pricing.ergo", "FI_Standard_YieldOrder_Pricing.ergo",
+      "FI_Standard_FractionalMint.ergo", "FI_Standard_FractionalVault.ergo", "ZC_Standard_SaleOrder.ergo",
+      "ZC_Standard_PricedAsk.ergo")
     val call = """(getVar|executeFromVar)\s*(\[[^(]*\])?\s*\(([^)]*)\)""".r
     var calls = 0
     ergo.foreach { f =>

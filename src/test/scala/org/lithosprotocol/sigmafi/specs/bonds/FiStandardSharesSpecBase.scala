@@ -14,22 +14,28 @@ import scala.collection.JavaConverters._
  * FI_Standard_FractionalVault and the share mint that creates it. The mint is FI_Standard_FractionalMint:
  * ZC_Standard_FractionalMint with a 0.1 ERG minimum pull fee, compiled with the FI vault's hash as
  * CONST_FRACTIONAL_VAULT_HASH. `zcMintFor` is ZC's own mint bound to the FI vault, which the FI vault
- * also runs (smaller fee, no lock). The FI vault pins the coupon pool's hash (CONST_COUPON_VAULT_HASH) and
- * the repayment token (CONST_REPAYMENT_TOKEN), so there is one vault and one mint per repayment asset.
+ * also runs (smaller fee, no lock). The FI vault pins the ZC bond vault, the coupon pot, the FI bond of its market
+ * and the repayment token, so there is one vault and one mint per repayment asset.
  */
 object FiStandardSharesSpecBase {
   val VaultPath = "bonds/fi/lender-scripts/FI_Standard_FractionalVault"
   val MintPath = "bonds/fi/lender-scripts/FI_Standard_FractionalMint"
 
   /**
-   * The FI fractional vault compiled from its file with `edits` applied, pinning `pool` as the coupon pool and
-   * `token` as the repayment token (empty for ERG).
+   * The FI fractional vault of one market compiled from its file with `edits` applied. `pot` and `settled` replace the
+   * scripts it pins as the coupon pot and as the settled bond vault: with an always-true script there, only the vault's
+   * own rules are left to refuse. Compiled once per JVM for each set of arguments.
    */
-  def vaultFor(ctx: BlockchainContext, pool: Contract, token: Array[Byte], edits: (String, String)*): Contract = synchronized {
-    Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.create()
-      .item("CONST_COUPON_VAULT_HASH", Colls.fromArray(pool.hashedPropBytes))
-      .item("CONST_REPAYMENT_TOKEN", Colls.fromArray(token)).build(),
-      FiStandardSpecBase.edited(ScriptGenerator.mkScript(VaultPath), edits)))
+  def vaultFor(ctx: BlockchainContext, erg: Boolean, pot: Contract = null, settled: Contract = null,
+               edits: Seq[(String, String)] = Seq.empty): Contract = {
+    val f = FiStandardSpecBase.compiled(ctx)
+    val (p, v) = (if (pot == null) f.couponVault else pot, if (settled == null) ZcStandardSpecBase.scripts(ctx).vault else settled)
+    FiStandardSpecBase.variant(ctx, s"share vault|$erg|${p.hashedPropBytesHex}|${v.hashedPropBytesHex}",
+      FiStandardSpecBase.edited(ScriptGenerator.mkScript(VaultPath), edits),
+      "CONST_VAULT_HASH" -> Colls.fromArray(v.hashedPropBytes),
+      "CONST_COUPON_VAULT_HASH" -> Colls.fromArray(p.hashedPropBytes),
+      "CONST_BOND_HASH" -> Colls.fromArray((if (erg) f.ergBond else f.tokenBond).hashedPropBytes),
+      "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(if (erg) Array.emptyByteArray else ZcStandardSpecBase.SigUSD.getBytes))
   }
 
   /** FI_Standard_FractionalMint (or `path`), bound to `vault`. */
@@ -50,9 +56,8 @@ object FiStandardSharesSpecBase {
 
   def compiled(ctx: BlockchainContext): Shares = synchronized {
     cache.getOrElse {
-      val pool = FiStandardSpecBase.compiled(ctx).couponVault
-      val vault = vaultFor(ctx, pool, ZcStandardSpecBase.SigUSD.getBytes)
-      val ergVault = vaultFor(ctx, pool, Array.emptyByteArray)
+      val vault = vaultFor(ctx, erg = false)
+      val ergVault = vaultFor(ctx, erg = true)
       val s = Shares(vault, mintFor(ctx, vault), ergVault, mintFor(ctx, ergVault))
       specs.harness.ContractSpecBase.nameScript(s.vault, "FI FractionalVault SigUSD")
       specs.harness.ContractSpecBase.nameScript(s.mint, "FI FractionalMint SigUSD")
@@ -66,7 +71,7 @@ object FiStandardSharesSpecBase {
 
 /**
  * Builders for an FI unit fractionalized into shares: the mint request, the mint, Absorb (the vault spent
- * beside coupon pools), Pull (with or without pools), and the claims. Every expected successor is computed
+ * beside the bond's coupon pot, the bond a data input), Pull, and the claims. Every expected successor is computed
  * here from the rule the header states, so a spec compares the contract against the documented layout, not
  * against itself.
  */
@@ -129,73 +134,63 @@ trait FiStandardSharesSpecBase extends FiStandardSpecBase {
   protected def couponIdOf(c: Contract): Option[ErgoId] =
     if (c.ergoTreeHex.contains(org.bouncycastle.util.encoders.Hex.toHexString(SigUSD.getBytes))) Some(SigUSD) else None
 
-  /** The nanoERG the caller keeps out of `pools`. */
-  protected def ergCut(pools: Seq[InputUTXO]): Long = cut(pools.map(_.value).sum)
+  /** The coupon entry: (repayment token, `amount`), when above 0. */
+  protected def couponEntry(id: Option[ErgoId], amount: Long): Seq[Token] =
+    id.filter(_ => amount > 0L).map(Token(_, amount)).toSeq
+
+  /** What a claim pays out of `pot`: the nanoERG above the floor, and the repayment token. */
+  protected def payoutErg(pot: InputUTXO): Long = pot.value - math.min(pot.value, FiStandardSpecBase.PotFloor)
+  protected def payoutTok(pot: InputUTXO): Long = sigUsd(pot.tokens)
+
+  /** The absorb's successor: the vault plus everything the pot pays out. */
+  protected def absorbed(vault: InputUTXO, pot: InputUTXO): UTXO = {
+    val id = couponIdOf(vault.contract)
+    val held = id.map(sumOf(vault.tokens, _)).getOrElse(0L)
+    UTXO(vault.contract, vault.value + payoutErg(pot),
+      vault.tokens.take(2) ++ couponEntry(id, held + payoutTok(pot)), vault.registers.take(2))
+  }
 
   /**
-   * The coupon entry: (repayment token, its sum over `ts` less the cut of `pooled`, its sum over the pools), when
-   * above 0.
+   * Anyone: the vault (var 0 = output 0) and the bond's pot in, the live bond in `data`; out, the vault's successor and
+   * the pot emptied to its floor, R5 = the bond's R9(3). The caller pays the miner fee and keeps nothing. `pots`
+   * replaces the pot input and `potOuts` its successor.
    */
-  protected def couponEntry(id: Option[ErgoId], ts: Seq[Token], pooled: Seq[Token] = Seq.empty): Seq[Token] =
-    id.map(i => i -> (sumOf(ts, i) - cut(sumOf(pooled, i)))).filter(_._2 > 0L).map { case (i, n) => Token(i, n) }.toSeq
-
-  /** The reserve and the unit, then the coupon entry over the vault and the pools, less the cut of the pools. */
-  protected def absorbedTokens(own: Seq[Token], pool: Seq[Token], id: Option[ErgoId] = Some(SigUSD)): Seq[Token] =
-    own.take(2) ++ couponEntry(id, own ++ pool, pool)
-
-  /** The absorb's successor: the vault plus the pools, less the caller's cut (and less `kept` more nanoERG). */
-  protected def absorbedAll(vault: InputUTXO, pools: Seq[InputUTXO], c: Contract = null): UTXO =
-    UTXO(if (c == null) vault.contract else c, vault.value + pools.map(_.value).sum - ergCut(pools),
-      absorbedTokens(vault.tokens, pools.flatMap(_.tokens), couponIdOf(vault.contract)), vault.registers.take(2))
-
-  protected def absorbed(vault: InputUTXO, pool: InputUTXO, c: Contract = null): UTXO = absorbedAll(vault, Seq(pool), c)
-
-  /** Anyone: the vault (var 0 = output 0) and the pools in, the successor out; the caller pays the miner fee. */
-  protected def absorbTx(w: W, vault: InputUTXO, pools: Seq[InputUTXO], h: Int, next: UTXO = null,
+  protected def absorbTx(w: W, vault: InputUTXO, pot: InputUTXO, data: Seq[InputUTXO], h: Int, next: UTXO = null,
+                         pots: Seq[InputUTXO] = null, potOuts: Seq[UTXO] = null,
                          extraIns: Seq[InputUTXO] = Seq.empty, extraOuts: Seq[UTXO] = Seq.empty,
                          by: ErgoProver = null, index: Int = 0, burn: Seq[Token] = Seq.empty,
                          callerTokens: Seq[Token] = Seq.empty, walletCreated: Int = -1): Tx = {
     val p = if (by == null) executor(w.ctx) else by
-    txAt(w.ctx, h, (vault.withCtxVar(0.toByte, int(index)) +: pools) ++ extraIns :+
+    val paidNow = data.find(_.registers.size == 6).map(r9(_)(3)).getOrElse(1L)
+    txAt(w.ctx, h, (vault.withCtxVar(0.toByte, int(index)) +: (if (pots == null) Seq(pot) else pots)) ++ extraIns :+
       wallet(w.ctx, p, 7, if (walletCreated < 0) h else walletCreated, callerTokens),
-      (if (next == null) absorbedAll(vault, pools) else next) +: extraOuts, p.getAddress, burn = burn)
+      (if (next == null) absorbed(vault, pot) else next) +:
+        ((if (potOuts == null) Seq(claimedPot(pot, paidNow)) else potOuts) ++ extraOuts), p.getAddress, data, burn)
   }
 
   // ─── pull ─────────────────────────────────────────────────────────────────
 
-  /**
-   * Reserve, then the coupon entry over the vault, the proceeds and the pools (less the cut of the pools), then the
-   * proceeds' other tokens.
-   */
-  protected def pulledTokens(vault: InputUTXO, source: InputUTXO, pools: Seq[InputUTXO] = Seq.empty): Seq[Token] = {
+  /** Reserve, then the coupon entry over the vault and the proceeds, then the proceeds' other tokens. */
+  protected def pulledTokens(vault: InputUTXO, source: InputUTXO): Seq[Token] = {
     val id = couponIdOf(vault.contract)
     val proceeds = source.tokens.drop(1)
-    val pooled = pools.flatMap(_.tokens)
-    vault.tokens.head +: (couponEntry(id, vault.tokens ++ proceeds ++ pooled, pooled) ++
+    vault.tokens.head +: (couponEntry(id, id.map(sumOf(vault.tokens ++ proceeds, _)).getOrElse(0L)) ++
       proceeds.filterNot(u => id.contains(u.id)))
   }
 
-  /** The pull's successor: everything in, less `keep` (default the pull fee) and the cut of the pools. */
-  protected def pulledBox(vault: InputUTXO, source: InputUTXO, keep: Long = pullFee, pools: Seq[InputUTXO] = Seq.empty): UTXO =
-    UTXO(vault.contract, vault.value + source.value + pools.map(_.value).sum - keep - ergCut(pools),
-      pulledTokens(vault, source, pools), vault.registers.take(2) :+ source.registers(1))
+  /** The pull's successor: everything in, less `keep` (default the pull fee). */
+  protected def pulledBox(vault: InputUTXO, source: InputUTXO, keep: Long = pullFee): UTXO =
+    UTXO(vault.contract, vault.value + source.value - keep, pulledTokens(vault, source),
+      vault.registers.take(2) :+ source.registers(1))
 
-  /** The pull opens this many blocks after the settlement's creation height. */
-  protected val PullWait: Int = 720
-
-  /**
-   * The two vaults alone: the pull fee is the executor's miner fee and reward. All 3 units burn. With `pools`
-   * the successor takes them too, less the cut, and the puller still keeps the pull fee; the executor's own box
-   * pays the miner fee.
-   */
+  /** The two vaults alone: the pull fee is the executor's miner fee and reward. All 3 units burn. */
   protected def pullTx(w: W, vault: InputUTXO, source: InputUTXO, h: Int, out: UTXO = null,
-                       extraIns: Seq[InputUTXO] = Seq.empty, asset: ErgoId = bondAsset,
-                       pools: Seq[InputUTXO] = Seq.empty, by: ErgoProver = null): Tx = {
+                       extraIns: Seq[InputUTXO] = Seq.empty, extraOuts: Seq[UTXO] = Seq.empty,
+                       burn: Seq[Token] = Seq(Token(bondAsset, 3L)), data: Seq[InputUTXO] = Seq.empty,
+                       by: ErgoProver = null): Tx = {
     val p = if (by == null) executor(w.ctx) else by
-    txAt(w.ctx, h, Seq(vault.withCtxVar(0.toByte, int(0)), source) ++ pools ++ extraIns ++
-      (if (pools.nonEmpty) Seq(wallet(w.ctx, p, 7, h)) else Seq.empty),
-      Seq(if (out != null) out else pulledBox(vault, source, pools = pools)),
-      p.getAddress, burn = Seq(Token(asset, 3L)))
+    txAt(w.ctx, h, Seq(vault.withCtxVar(0.toByte, int(0)), source) ++ extraIns,
+      (if (out != null) out else pulledBox(vault, source)) +: extraOuts, p.getAddress, data, burn)
   }
 
   // ─── claims ───────────────────────────────────────────────────────────────

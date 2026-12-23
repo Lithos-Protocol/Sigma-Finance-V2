@@ -1,39 +1,38 @@
 {
-    // FI_Standard_ERG_SigUSD_Covenant.ergo - is an FI bond's collateral below its covenant ratio?
+    //////////////////////////////////////////////////////////
+    // FI_Standard_ERG_SigUSD_Covenant.ergo — collateral ratio test for an FI bond
+    //////////////////////////////////////////////////////////
     // Author: CannonQ (2026)
     //
-    // An expression, not a box script. FI_Standard_Bond keeps the blake2b256 hash of these bytes
-    // as CONST_COVENANT_HASH and runs them from its context var 8, with the bond as SELF, on its
-    // Record breach and Cure paths. It compares the bond's collateral with its debt at one
-    // oracle price:
-    //   Record breach (bond var 6 set): passes iff the bond's own collateral is below the ratio.
-    //   Cure (var 6 absent): passes iff the successor, OUTPUTS(var 7), is not below the ratio.
+    // An expression, not a box script. FI_Standard_Bond pins the blake2b256 hash of these bytes as
+    // CONST_COVENANT_HASH and runs them from its context var 8, with the bond as SELF, to test the
+    // bond's collateral against its minimum ratio at one oracle price.
     //
-    // No constants. The repayment asset is read from the bond's R7 principal: empty for ERG, or
-    // exactly one SigUSD entry. Any other asset never passes. One expression, and one hash, for
-    // both markets.
+    // Reads from SELF, the bond:
+    //   R6 Coll[Long]  (0) repayment, the debt measured, in nanoERG or raw SigUSD units;
+    //                  (12) minimum ratio in basis points (15000 = 150%); (14) maximum oracle
+    //                  age in blocks, 1 to 100000.
+    //                  (0) and (12) must be above 0.
+    //   R7 Coll[(Coll[Byte], Long)]  principal tokens, taken as the debt's asset: empty means
+    //                  ERG, exactly one SigUSD entry means SigUSD. Anything else fails.
+    //   R9 Coll[Long]  (0) lender fee reserve in nanoERG, not counted as collateral.
+    // Data input: exactly one box holding the oracle pool NFT, with R4 Long = nanoERG per USD
+    // (above 0) and R5 Int = epoch (0 or more), created at or before HEIGHT and no more than
+    // R6(14) blocks before it.
     //
-    // Reads from the bond (SELF):
-    //   R6(0)  repayment amount, the debt measured; must be above 0.
-    //   R6(12) minimum collateral ratio in bps (15000 = 150%); must be above 0.
-    //   R6(14) maximum oracle age in blocks; must be 1..100000.
-    //   R7     principal tokens: tells ERG repayment (empty) from SigUSD.
-    //   R9(0)  lender fee reserve; it is not collateral and is subtracted from the box value.
+    // Checked here, beside the bounds above:
+    //   Record breach (context var 6, an Int, is set): SELF's collateral is below the ratio.
+    //   Cure (var 6 absent): the successor, OUTPUTS(var 7), is not below the ratio.
     //
-    // Data input: exactly one box holding the oracle pool NFT (amount 1, id in the code). Its
-    // R4 Long is nanoERG per USD (above 0) and R5 Int is the epoch (0 or more). The box must
-    // have been created at or before HEIGHT and at most R6(14) blocks before it. Any failure
-    // here, or any bound above out of range, makes the expression fail on both paths, even for
-    // a bond whose test does not depend on the price (ERG repaid, no SigUSD held).
-    // Trust: the collateral is valued at that one box, with no second source or price band. If
-    // the pool were left unrefreshed for 1051200 blocks, storage rent could re-create its box
-    // with a fresh creation height and its old price, which reads here as fresh; and a pool box
-    // whose value does not cover the storage fee could be taken whole, NFT included.
+    // Valuation: SigUSD counts as $1, at 100 raw units per USD; other collateral tokens count as
+    // zero. With price P, collateral C = 100 * (box nanoERG - R9(0)) + P * box SigUSD, and debt
+    // L = 100 * repayment (in nanoERG) or P * repayment (in raw SigUSD units). Below means
+    // C * 10000 < L * ratio.
     //
-    // Rule: SigUSD counts as $1 at 100 raw units per USD; other collateral tokens count as zero.
-    // With price P, collateral C = 100 * (box nanoERG - R9(0)) + P * box SigUSD, and debt
-    // L = 100 * repayment (ERG) or P * repayment (SigUSD). "Below" means C * 10000 < L * ratio,
-    // computed in BigInt. The debt is the repayment amount, not the principal.
+    // Nuance: interest and unpaid coupons are not in the debt. A failed oracle test fails both
+    // paths even when the price would not change the answer. The price has no second source or
+    // band, and its age is measured from the pool box's creation height.
+    //////////////////////////////////////////////////////////
 
     val borrower = SELF.R6[Coll[Long]].get
     val fee = SELF.R9[Coll[Long]].get(0)
@@ -55,8 +54,10 @@
         val price = pool.R4[Long].get
         val created = pool.creationInfo._1.toLong
         val height = HEIGHT.toLong
+        // debt is L * ratio. BigInt keeps the products from overflowing a Long.
         val debt = (if (repaysERG) 100L.toBigInt else price.toBigInt) *
             repayment.toBigInt * ratio.toBigInt
+        // Applied to the bond or its successor; the fee reserve and ratio are always SELF's.
         val below = { (b: Box) =>
             val usd = b.tokens.fold(0L, { (a: Long, t: (Coll[Byte], Long)) =>
                 if (t._1 == sigUSD) a + t._2 else a

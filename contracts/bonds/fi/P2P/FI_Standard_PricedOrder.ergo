@@ -1,0 +1,349 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_PricedOrder.ergo — a loan order whose least principal is priced at the fill
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // A borrower creates this box to ask for a loan. It holds the collateral and the terms: the
+    // repayment, the coupons (interest payments on fixed dates), the maturity and an expiry. A
+    // lender who accepts pays the borrower and turns the box into a bond, FI_Standard_Bond.ergo.
+    // Until then the borrower can cancel, and after the expiry anyone can send the box back.
+    //
+    // The borrower fixes the debt and offers a yield instead of a price. At a fill this script
+    // runs FI_Standard_YieldOrder_Pricing.ergo, an expression it pins by hash, which works out
+    // from that yield and the blocks left to maturity the least principal the lender must pay.
+    // FI_Standard_Order.ergo is the same order with the principal written as a plain amount.
+    //
+    // The loan is lent and repaid in one asset, the repayment asset: ERG, or one token.
+    //
+    // Box:
+    //   value   the collateral nanoERG plus the expiry fee R4(5).
+    //   tokens  the collateral tokens, if any.
+    //   R4 Coll[Long]  the terms, 15 to 64 values to fill. A fill copies them into the bond's R6,
+    //                  with index 1 replaced by what was paid.
+    //        0  repayment, in nanoERG or raw units of the repayment token; above 0
+    //        1  least principal in nanoERG, above 0, for an ERG loan. For a token loan, the exact
+    //           nanoERG paid beside the token, at most 1000000
+    //        2  least nanoERG a repayment must bring, above 0: at most R4(0) for an ERG loan, at
+    //           most 1000000 for a token loan
+    //        3  maturity: a block height (mode 0) or a number of blocks from the start (mode 1)
+    //        4  expiry height: fills only below it, expiry refunds only from it on
+    //        5  expiry fee, at least 100000000 nanoERG
+    //        6  maturity mode, 0 or 1
+    //        7  coupon, in nanoERG or raw units of the repayment token; above 0 if there are any
+    //        8  number of coupons, 0 for none
+    //        9  blocks from the start to the first coupon's due height, at most R4(10)
+    //       10  blocks between due heights, 1 to 1000000000
+    //       11  grace: blocks after a due height until that coupon counts as missed. With coupons,
+    //           at most R4(10), and at least 30 or R4(10) if that is less; with a covenant, at
+    //           least 240
+    //       12  covenant: the least collateral ratio, in basis points of the repayment; 0 for none
+    //       13  cure window: blocks the borrower has to repair a recorded covenant breach; with a
+    //           covenant, at least 30
+    //       14  maximum age, in blocks, of the oracle price the covenant is tested with; with a
+    //           covenant, 60 to 100000
+    //       15  optional call protection: blocks from the start in which the bond refuses
+    //           repayment unless a breach is open; absent or 0 for none
+    //       16 and up  copied to the bond, not checked here
+    //   R5 Coll[(Coll[Byte], Long)]  least principal in tokens: empty for an ERG loan, else one
+    //                  entry, the repayment token and an amount above 0. The bond's R7 has the
+    //                  same shape and holds what was paid.
+    //   R6 Coll[Byte]  blake2b256 of the borrower's script; copied to the bond's R5.
+    //   R7 Coll[Byte]  blake2b256 of the liquidation expression, which must be
+    //                  FI_Standard_Liquidation.ergo; copied to the bond's R8.
+    //   R8 Coll[Coll[Byte]]  exactly two entries: (0) blake2b256 of the pricing expression, which
+    //                  must equal CONST_PRICING_HASH; (1) blake2b256 of a fill guard, an extra
+    //                  expression the borrower wants every fill to pass, or empty for none.
+    //   R9 Coll[Long]  the offered yield, read by the pricing expression as exactly 4 values:
+    //                  start height, start yield, end height, end yield. Yields are basis points
+    //                  of simple interest per 262800 blocks. The yield moves in a straight line
+    //                  between the two heights and is flat outside them.
+    //
+    // Fill (anyone who pays the principal):
+    //   inputs       INPUTS(0) is this box, so one order fills per transaction; then whatever
+    //                funds the loan, for example a FI_Standard_LendOffer.ergo box.
+    //   outputs      OUTPUTS(0) the lender's box, at any script: tokens(0) is 1 unit of the bond
+    //                asset, a new token whose id is this box's id. R4 and R5 are its name and
+    //                description, R6 its decimals, "0".
+    //                OUTPUTS(1) the bond: 2 units of the bond asset, then this box's tokens in
+    //                order. Its value is at least the collateral nanoERG plus a fee reserve of
+    //                100000000 nanoERG or more that the lender adds. R4 is this box's id,
+    //                R5 to R8 come from this box as listed above, and R9 Coll[Long] is (fee
+    //                reserve, start height, maturity height, 0 coupons paid, -1 no breach, 0 no
+    //                cure deadline, start height again).
+    //                OUTPUTS(2) the principal plus the unused expiry fee, at the borrower's
+    //                script, with R4 = this box's id and no R5.
+    //   data inputs  none read here; a fill guard may read some. The guard
+    //                FI_Standard_ERG_SigUSD_FillGuard.ergo reads an oracle price box when the
+    //                order has a covenant.
+    //   context vars 2 Coll[Byte] the pricing expression; 1 Coll[Byte] the guard, if R8(1) names
+    //                one. Both run with this box as SELF; the pricing expression reads the bond in
+    //                OUTPUTS(1).
+    //   Checked here: exactly 3 units of the bond asset are minted; the bond repeats the terms;
+    //   the borrower receives exactly the principal the bond records, which is no less than the
+    //   minimum in R4(1) or R5 and no more than the repayment R4(0); every term is in range and
+    //   the coupon dates fit before maturity; the pricing expression and any guard pass. An order
+    //   with a covenant must name a guard and have at least one coupon.
+    //
+    // Cancel (owner), at any height:
+    //   inputs       this box, and another box at the borrower's script, less than 1051200
+    //                blocks old.
+    //   outputs      one box at the borrower's script with the same tokens, at least this box's
+    //                whole value, R4 = this box's id and no R5, created at most 999 blocks ago.
+    //   data inputs  none.
+    //   context vars 0 Int the index of that output.
+    //   No term is read, so an order with unusable terms can still be cancelled.
+    //
+    // Expiry refund (anyone), from height R4(4) on:
+    //   inputs       this box, and no such box at the borrower's script: with one, the
+    //                rules of Cancel apply instead.
+    //   outputs      the same box as in Cancel, but its value may be lower by up to the expiry
+    //                fee R4(5), which pays whoever sends the refund.
+    //   data inputs  none.
+    //   context vars 0 Int the index of that output.
+    //
+    // Nuance: the least principal depends on the height at which the fill is included; at a
+    // constant yield above 0 it rises as maturity nears, so a fill that pays exactly the least
+    // can fail a block later.
+    // R6 is read on every path: if it is not a Coll[Byte], or no known script has that hash,
+    // the order can never be filled, cancelled or refunded. Any box at the borrower's script
+    // less than 1051200 blocks old is enough to cancel, and the payouts carry only the R4 tag,
+    // so that script should be one that only the borrower can spend and that needs no registers
+    // of its own.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constants:
+    //   CONST_BOND_HASH: Coll[Byte] — blake2b256 of the FI_Standard_Bond.ergo script, compiled for
+    //     the same repayment asset as this order
+    //   CONST_REPAYMENT_TOKEN: Coll[Byte] — the repayment token's id, empty for ERG; the same
+    //     value as in that bond and in the pricing expression
+    //   CONST_LIQUIDATION_HASH: Coll[Byte] — blake2b256 of FI_Standard_Liquidation.ergo's bytes
+    //   CONST_PRICING_HASH: Coll[Byte] — blake2b256 of FI_Standard_YieldOrder_Pricing.ergo's
+    //     bytes, compiled for the same repayment token
+
+    // Units of a token across all outputs.
+    def numTokenInOutputs(tokenId: Coll[Byte]): Long = {
+        OUTPUTS.fold(0L, { (a: Long, b: Box) =>
+            val count = b.tokens.fold(0L, { (z: Long, t: (Coll[Byte], Long)) =>
+                if (t._1 == tokenId) z + t._2 else z
+            })
+            a + count
+        })
+    }
+
+    val borrowerHash = SELF.R6[Coll[Byte]].get
+    // A new token takes the id of the first input, so units with this box's id appear only when
+    // the order is being filled.
+    val minted = numTokenInOutputs(SELF.id)
+
+    if (minted > 0L) {
+        // Fill
+        val borrower = SELF.R4[Coll[Long]].get
+        if (borrower.size < 15 || borrower.size > 64 || OUTPUTS.size < 3) {
+            sigmaProp(false)
+        } else {
+            val lenderOut = OUTPUTS(0)
+            val bond = OUTPUTS(1)
+            val principal = OUTPUTS(2)
+            val lender = bond.R9[Coll[Long]].get
+            if (lender.size != 7) {
+                sigmaProp(false)
+            } else {
+                val expiryFee = borrower(5)
+                val mode = borrower(6)
+                val collateralERG = SELF.value - expiryFee
+                val fee = lender(0)
+                val start = lender(1)
+                val maturity = lender(2)
+                // quotedTokens is the borrower's minimum; principalTokens and resolved are what
+                // the bond records as paid.
+                val quotedTokens = SELF.R5[Coll[(Coll[Byte], Long)]].get
+                val principalTokens = bond.R7[Coll[(Coll[Byte], Long)]].get
+                val resolved = bond.R6[Coll[Long]].get
+                val decimals = fromBase16("30")
+
+                // Lent and repaid in one asset, the repayment asset: the principal is that asset
+                // alone, and the repayment needs nothing beside it but a box minimum. The empty
+                // collection is taken from the box so the compiler cannot fold the constant.
+                val noToken = SELF.id.slice(0, 0)
+                val singleAsset = if (CONST_REPAYMENT_TOKEN == noToken) {
+                    principalTokens.size == 0 && borrower(1) > 0L && borrower(2) <= borrower(0)
+                } else {
+                    principalTokens.size == 1 && principalTokens(0)._1 == CONST_REPAYMENT_TOKEN &&
+                    principalTokens(0)._2 > 0L &&
+                    borrower(1) <= 1000000L && borrower(2) <= 1000000L
+                }
+
+                // The principal is never more than the repayment: without call protection the
+                // borrower could repay that, plus the interest to date, at once.
+                val principalCapped = if (CONST_REPAYMENT_TOKEN == noToken) {
+                    resolved(1) <= borrower(0)
+                } else {
+                    principalTokens.forall { (t: (Coll[Byte], Long)) => t._2 <= borrower(0) }
+                }
+
+                val borrowerValid =
+                    singleAsset &&
+                    principalCapped &&
+                    borrower(0) > 0L && borrower(1) >= 0L && borrower(2) > 0L &&
+                    (mode == 0L || mode == 1L) &&
+                    expiryFee >= 100000000L && expiryFee <= SELF.value - 1000000L &&
+                    HEIGHT.toLong < borrower(4)
+
+                val mintValid =
+                    SELF.id == INPUTS(0).id && minted == 3L &&
+                    lenderOut.creationInfo._1 > HEIGHT - 1000 &&
+                    lenderOut.tokens.size > 0 &&
+                    lenderOut.tokens(0)._1 == SELF.id && lenderOut.tokens(0)._2 == 1L &&
+                    lenderOut.R4[Coll[Byte]].isDefined &&
+                    lenderOut.R5[Coll[Byte]].isDefined &&
+                    lenderOut.R6[Coll[Byte]].get == decimals
+
+                // The bond carries the collateral and the terms unchanged, except the principal,
+                // which may be above the borrower's minimum. The 4040-byte limit leaves the bond
+                // room to grow under the 4096 bytes a box may have.
+                val bondValid =
+                    blake2b256(bond.propositionBytes) == CONST_BOND_HASH &&
+                    bond.tokens.size > 0 &&
+                    bond.tokens(0)._1 == SELF.id && bond.tokens(0)._2 == 2L &&
+                    bond.tokens.slice(1, bond.tokens.size) == SELF.tokens &&
+                    fee >= 100000000L && bond.value >= collateralERG && bond.value - collateralERG >= fee &&
+                    bond.value - fee >= 1000000L && bond.bytesWithoutRef.size <= 4040 &&
+                    bond.R4[Coll[Byte]].get == SELF.id &&
+                    bond.R5[Coll[Byte]].get == borrowerHash &&
+                    resolved.size == borrower.size && resolved(0) == borrower(0) &&
+                    resolved.slice(2, resolved.size) == borrower.slice(2, borrower.size) &&
+                    (if (CONST_REPAYMENT_TOKEN == noToken) {
+                        quotedTokens.size == 0 && resolved(1) >= borrower(1)
+                    } else {
+                        resolved(1) == borrower(1) && quotedTokens.size == 1 &&
+                        quotedTokens(0)._1 == CONST_REPAYMENT_TOKEN && quotedTokens(0)._2 > 0L &&
+                        principalTokens(0)._2 >= quotedTokens(0)._2
+                    }) &&
+                    bond.R8[Coll[Byte]].get == SELF.R7[Coll[Byte]].get &&
+                    SELF.R7[Coll[Byte]].get == CONST_LIQUIDATION_HASH &&
+                    // No coupon paid, no breach, no cure deadline; the recollateralize clock is
+                    // the start.
+                    lender.slice(3, 7) == Coll(0L, -1L, 0L, start)
+
+                // The start may lie up to 8 blocks back, so a fill need not land in one exact
+                // block. The bond box is stamped with it, because the bond reads its own age
+                // from its creation height.
+                val startValid = start <= HEIGHT.toLong && start >= HEIGHT.toLong - 8L &&
+                    bond.creationInfo._1.toLong == start
+                // At most 788400 blocks from the start (three years of 262800). At least 30:
+                // from the fill for a fixed maturity height, from the start for a loan length.
+                val maturityValid = maturity <= start + 788400L && (
+                    if (mode == 0L) maturity == borrower(3) && maturity >= HEIGHT.toLong + 30L
+                    else borrower(3) >= 30L && maturity == start + borrower(3) && maturity > HEIGHT.toLong + 1L
+                )
+
+                // The coupon and covenant terms, each held to its range.
+                val coupon = borrower(7)
+                val count = borrower(8)
+                val firstOffset = borrower(9)
+                val period = borrower(10)
+                val grace = borrower(11)
+                val ratio = borrower(12)
+                // The call protection, if there is one, ends at least 720 blocks before maturity.
+                val protection = borrower.getOrElse(15, 0L)
+                val termsValid =
+                    coupon >= 0L && count >= 0L && (count == 0L || coupon > 0L) &&
+                    firstOffset >= 0L && firstOffset <= period &&
+                    period >= 1L && period <= 1000000000L &&
+                    grace >= 0L && grace <= 1000000000L &&
+                    protection >= 0L && (protection == 0L || protection <= maturity - start - 720L) &&
+                    // A late coupon can still be paid for 30 blocks, or a whole period if shorter.
+                    (count == 0L || grace >= min(30L, period)) &&
+                    // With a covenant: a breach can be recorded only from a due height until its
+                    // grace ends, and the borrower needs time to cure it.
+                    ratio >= 0L && (ratio == 0L || (
+                        borrower(11) >= 240L &&
+                        borrower(13) >= 30L && borrower(13) <= 1000000000L &&
+                        borrower(14) >= 60L && borrower(14) <= 100000L))
+                // With coupons: the first due height is not before the fill, the grace is no
+                // longer than the period, and every coupon would be missed at least 30 blocks
+                // after the fill and before maturity. The last line of that block is
+                // (count - 1) * period <= maturity - 1 - firstMissed, by integer division.
+                // With a covenant: at least one coupon, and the first due height's grace ends
+                // before maturity - 720, from where the bond records no more breaches.
+                val scheduleValid = termsValid && (count == 0L || {
+                    val firstMissed = start + firstOffset + grace
+                    start + firstOffset >= HEIGHT.toLong && grace <= period &&
+                    firstMissed >= HEIGHT.toLong + 30L && firstMissed < maturity &&
+                    count - 1L <= (maturity - 1L - firstMissed) / period
+                }) && (ratio == 0L || (count >= 1L && start + firstOffset + grace + 720L < maturity))
+
+                // The R4 tag keeps any other payment to the borrower from counting as this one.
+                val principalPaid =
+                    blake2b256(principal.propositionBytes) == borrowerHash &&
+                    principal.creationInfo._1 > HEIGHT - 1000 &&
+                    principal.value >= expiryFee && principal.value - expiryFee == resolved(1) &&
+                    principal.tokens == principalTokens &&
+                    principal.R4[Coll[Byte]].get == SELF.id &&
+                    principal.R5[Coll[Byte]].isDefined == false
+
+                val core = borrowerValid && mintValid && bondValid && startValid && maturityValid &&
+                    scheduleValid && principalPaid
+
+                // The pricing expression (var 2), and the fill guard (var 1) when R8 names one.
+                // R8 and R9 are read only here, so an order with either malformed can still be
+                // cancelled or refunded.
+                val policies = SELF.R8[Coll[Coll[Byte]]].get
+                if (policies.size != 2 || SELF.R9[Coll[Long]].get.size > 64) {
+                    sigmaProp(false)
+                } else {
+                    val pricing = policies(0)
+                    val guard = policies(1)
+                    sigmaProp(core && pricing.size == 32 && pricing == CONST_PRICING_HASH &&
+                        blake2b256(getVar[Coll[Byte]](2).get) == pricing &&
+                        (guard.size == 32 || (guard.size == 0 && borrower(12) == 0L))) &&
+                        executeFromVar[SigmaProp](2) &&
+                        (if (guard.size == 0) sigmaProp(true)
+                         else sigmaProp(blake2b256(getVar[Coll[Byte]](1).get) == guard) && executeFromVar[SigmaProp](1))
+                }
+            }
+        }
+    } else {
+        // Cancel: another input at the borrower's script stands for the borrower's consent. It
+        // must be younger than 1051200 blocks, because an older box can be spent under the node's
+        // storage-rent rule without its script running.
+        val borrowerAuth = INPUTS.exists { (b: Box) =>
+            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash &&
+            b.creationInfo._1 > HEIGHT - 1051200
+        }
+        if (borrowerAuth) {
+            // All of this box goes back to the borrower's script. The output is read through the
+            // lambda's argument, so no read of it is shared with, or moved above, another branch.
+            val cancelIndex = getVar[Int](0).get
+            sigmaProp(OUTPUTS.slice(cancelIndex, cancelIndex + 1).exists { (back: Box) =>
+                blake2b256(back.propositionBytes) == borrowerHash &&
+                back.R4[Coll[Byte]].get == SELF.id &&
+                back.creationInfo._1 > HEIGHT - 1000 &&
+                back.R5[Coll[Byte]].isDefined == false &&
+                back.value >= SELF.value &&
+                back.tokens == SELF.tokens
+            })
+        } else {
+            // Expiry refund, by anyone: only R4(4) and R4(5) are read, so 7 terms are enough here.
+            val borrower = SELF.R4[Coll[Long]].get
+            val refundIndex = getVar[Int](0).get
+            if (borrower.size < 7 || borrower.size > 64 || refundIndex < 0 || refundIndex >= OUTPUTS.size) {
+                sigmaProp(false)
+            } else {
+                val fee = borrower(5)
+                val refund = OUTPUTS(refundIndex)
+                sigmaProp(
+                    HEIGHT.toLong >= borrower(4) &&
+                    fee >= 100000000L && fee <= SELF.value - 1000000L &&
+                    blake2b256(refund.propositionBytes) == borrowerHash &&
+                    refund.R4[Coll[Byte]].get == SELF.id &&
+                    refund.creationInfo._1 > HEIGHT - 1000 &&
+                    refund.R5[Coll[Byte]].isDefined == false &&
+                    refund.value >= SELF.value - fee &&
+                    refund.tokens == SELF.tokens
+                )
+            }
+        }
+    }
+}

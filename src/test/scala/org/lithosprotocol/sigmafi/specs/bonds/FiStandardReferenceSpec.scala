@@ -21,8 +21,8 @@ class FiStandardReferenceSpec extends AnyPropSpec with ContractSpecBase {
   property("the registry lists every FI contract once, per market where it is compiled per asset") {
     withCtx { ctx =>
       val labels = FiStandardReference.compiled(ctx).entries.map(_.label)
-      labels.size shouldBe 18
-      labels.distinct.size shouldBe 18
+      labels.size shouldBe 24
+      labels.distinct.size shouldBe 24
     }
   }
 
@@ -48,16 +48,18 @@ class FiStandardReferenceSpec extends AnyPropSpec with ContractSpecBase {
       val erg = r.market(Market.Erg)
       val tok = r.market(Market.SigUsd)
       withClue("ERG: ") {
-        same(erg.bond, f.ergBond); same(erg.order, m.erg.order); same(erg.offer, m.erg.offer)
+        same(erg.bond, f.ergBond); same(erg.order, m.erg.order); same(erg.pricedOrder, m.erg.pricedOrder); same(erg.offer, m.erg.offer)
         same(erg.fractionalVault, s.ergVault); same(erg.fractionalMint, s.ergMint)
         sameExpression(erg.covenant, f.ergCovenant); sameExpression(erg.fillGuard, m.erg.guard)
-        sameExpression(erg.policy, m.erg.policy)
+        sameExpression(erg.policy, m.erg.policy); sameExpression(erg.accruedAsk, m.erg.accruedAsk)
+        sameExpression(erg.yieldOrder, m.erg.yieldOrder)
       }
       withClue("SigUSD: ") {
-        same(tok.bond, f.tokenBond); same(tok.order, m.token.order); same(tok.offer, m.token.offer)
+        same(tok.bond, f.tokenBond); same(tok.order, m.token.order); same(tok.pricedOrder, m.token.pricedOrder); same(tok.offer, m.token.offer)
         same(tok.fractionalVault, s.vault); same(tok.fractionalMint, s.mint)
         sameExpression(tok.covenant, f.tokenCovenant); sameExpression(tok.fillGuard, m.token.guard)
-        sameExpression(tok.policy, m.token.policy)
+        sameExpression(tok.policy, m.token.policy); sameExpression(tok.accruedAsk, m.token.accruedAsk)
+        sameExpression(tok.yieldOrder, m.token.yieldOrder)
       }
     }
   }
@@ -84,7 +86,7 @@ class FiStandardReferenceSpec extends AnyPropSpec with ContractSpecBase {
     withCtx { ctx =>
       val r = FiStandardReference.compiled(ctx)
       val (e, t) = (r.market(Market.Erg), r.market(Market.SigUsd))
-      Seq("Bond" -> (e.bond, t.bond), "Order" -> (e.order, t.order), "LendOffer" -> (e.offer, t.offer),
+      Seq("Bond" -> (e.bond, t.bond), "Order" -> (e.order, t.order), "PricedOrder" -> (e.pricedOrder, t.pricedOrder), "LendOffer" -> (e.offer, t.offer),
         "FractionalVault" -> (e.fractionalVault, t.fractionalVault),
         "FractionalMint" -> (e.fractionalMint, t.fractionalMint)).foreach { case (name, (a, b)) =>
         withClue(s"$name: ") { a.ergoTree.template.toSeq shouldBe b.ergoTree.template.toSeq }
@@ -92,7 +94,7 @@ class FiStandardReferenceSpec extends AnyPropSpec with ContractSpecBase {
     }
   }
 
-  property("the pinned FI bond commits to the ZC bond vault, the coupon pool and the covenant") {
+  property("the pinned FI bond commits to the ZC bond vault, the coupon pot and the covenant; the pot to the bond vault; the share vault to the bond vault, the pot and the bond; the offer to both orders, not to the pot; the ask pricing to the bond and the pot; the priced order to its yield expression") {
     withCtx { ctx =>
       import sigma.Coll
       import sigma.ast.SCollection.SByteArray
@@ -101,9 +103,12 @@ class FiStandardReferenceSpec extends AnyPropSpec with ContractSpecBase {
       def pins(holder: Contract, hash: Array[Byte]): Boolean = holder.ergoTree.constants.exists { c =>
         c.tpe == SByteArray && c.value.asInstanceOf[Coll[Byte]].toArray.sameElements(hash)
       }
+      pins(r.couponVault, zcVault.hashedPropBytes) shouldBe true
       Market.all.foreach { m =>
         val c = r.market(m)
         withClue(s"$m: ") {
+          pins(c.fractionalVault, zcVault.hashedPropBytes) shouldBe true
+          pins(c.fractionalVault, c.bond.hashedPropBytes) shouldBe true
           pins(c.bond, zcVault.hashedPropBytes) shouldBe true
           pins(c.bond, r.couponVault.hashedPropBytes) shouldBe true
           pins(c.bond, c.covenant.hashedValueBytes) shouldBe true
@@ -111,6 +116,14 @@ class FiStandardReferenceSpec extends AnyPropSpec with ContractSpecBase {
           pins(c.order, r.liquidation.hashedValueBytes) shouldBe true
           pins(c.offer, c.order.hashedPropBytes) shouldBe true
           pins(c.offer, c.bond.hashedPropBytes) shouldBe true
+          pins(c.offer, c.pricedOrder.hashedPropBytes) shouldBe true
+          pins(c.offer, r.couponVault.hashedPropBytes) shouldBe false
+          pins(c.pricedOrder, c.bond.hashedPropBytes) shouldBe true
+          pins(c.pricedOrder, r.liquidation.hashedValueBytes) shouldBe true
+          pins(c.pricedOrder, c.yieldOrder.hashedValueBytes) shouldBe true
+          pins(c.order, c.yieldOrder.hashedValueBytes) shouldBe false
+          pins(c.accruedAsk, c.bond.hashedPropBytes) shouldBe true
+          pins(c.accruedAsk, r.couponVault.hashedPropBytes) shouldBe true
           pins(c.offer, c.fractionalMint.hashedPropBytes) shouldBe true
           pins(c.fractionalMint, c.fractionalVault.hashedPropBytes) shouldBe true
           pins(c.fractionalVault, r.couponVault.hashedPropBytes) shouldBe true

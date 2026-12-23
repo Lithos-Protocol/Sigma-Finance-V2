@@ -6,13 +6,13 @@ import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.scalatest.propspec.AnyPropSpec
-import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
 import scala.collection.JavaConverters._
 
 /**
- * FI_Standard_Bond, FI_Standard_ERG_SigUSD_Covenant and FI_Standard_CouponVault. The FI order does not
- * exist yet, so every bond here is built directly (FiStandardSpecBase.fiBox) with the registers an order
+ * FI_Standard_Bond and FI_Standard_ERG_SigUSD_Covenant, and the coupon pot (FI_Standard_CouponVault) as the bond's Pay
+ * creates and fills it; the pot's own rules are in FiStandardPotSpec. Every bond here is built directly (FiStandardSpecBase.fiBox) with the registers an order
  * would write, and every later state is the output of a signed transaction or a box built in that state.
  *
  * Heights in the default world: start s, coupon k due at s + 200 + 200k (k = 0, 1, 2), grace 30, so
@@ -52,7 +52,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
 
   // ═══ COMPILATION AND SIZE ═════════════════════════════════════════════════
 
-  property("compile: ErgoTree v3; ERG and token bonds share a template and pin the vault, coupon vault and covenant") {
+  property("compile: ErgoTree v3; ERG and token bonds share a template and pin the vault, coupon pot and covenant") {
     withCtx { ctx =>
       val f = fi(ctx)
       Seq(f.couponVault, f.ergBond, f.tokenBond, f.ergCovenant, f.tokenCovenant).foreach(_.ergoTree.version shouldBe 3)
@@ -67,47 +67,57 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       println(s"FISIZE|tree|FI ERG bond=${f.ergBond.propBytes.length}|FI SigUSD bond=${f.tokenBond.propBytes.length}|" +
         s"ZC ERG bond=${scripts(ctx).ergBond.propBytes.length}|ZC SigUSD bond=${scripts(ctx).tokenBond.propBytes.length}|" +
         s"covenant ERG=${f.ergCovenant.valueBytes.length}|covenant SigUSD=${f.tokenCovenant.valueBytes.length}|" +
-        s"coupon vault=${f.couponVault.propBytes.length}|FI liquidation=${f.payout.valueBytes.length}")
+        s"coupon pot=${f.couponVault.propBytes.length}|FI liquidation=${f.payout.valueBytes.length}")
       println(s"FIHASH|ERG bond=${f.ergBond.hashedPropBytesHex}|SigUSD bond=${f.tokenBond.hashedPropBytesHex}|" +
         s"covenant ERG=${Hex.toHexString(f.ergCovenant.hashedValueBytes)}|covenant SigUSD=${Hex.toHexString(f.tokenCovenant.hashedValueBytes)}|" +
-        s"coupon vault=${f.couponVault.hashedPropBytesHex}")
-      f.tokenBond.propBytes.length should be <= 2300
+        s"coupon pot=${f.couponVault.hashedPropBytesHex}")
+      f.tokenBond.propBytes.length should be <= 2700
     }
   }
 
-  property("size: realistic and worst-case bond boxes; the most collateral tokens that fit sign every path") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val realistic = at(w).bytes.length
-      val ergRealistic = at(world(ctx, ErgBond)).bytes.length
-      // Worst case: R6 at 64 Longs, the payload all Long.MaxValue (10-byte VLQ), every R9 value wide,
-      // every token amount Long.MaxValue.
-      val wideR6 = w.terms ++ Seq.fill(64 - w.terms.size)(Long.MaxValue)
-      def tokens(n: Int, amount: Long): Seq[Token] =
-        Token(bondAsset, 2L) +: (1 to n).map(i => Token(ErgoId.create("%064x".format(1000 + i)), amount))
-      def worst(n: Int): Int = fiIn(w, fiBox(w, tokens = tokens(n, Long.MaxValue), terms = wideR6,
-        r9 = Seq(Long.MaxValue, Int.MaxValue.toLong, Long.MaxValue, 1000L, 999L, Long.MaxValue, Int.MaxValue.toLong))).bytes.length
-      val fits = Iterator.from(0).takeWhile(n => worst(n) <= MaxBox).toSeq.last
-      println(s"FISIZE|box|realistic SigUSD bond=$realistic|realistic ERG bond=$ergRealistic|" +
-        s"worst, 0 collateral tokens=${worst(0)}|worst fits $fits collateral tokens (${worst(fits)} bytes)|${fits + 1} tokens=${worst(fits + 1)}")
-      realistic should be < MaxBox
-      // Every path at the heaviest shape that fits (amounts below Long.MaxValue so the top-up can add).
-      val heavy = fiIn(w, fiBox(w, tokens = tokens(fits, 1000000L), terms = wideR6))
-      val hr = w.due(0) + 5
-      val b1 = spendOutput(ok(borrower(ctx), payTx(w, heavy, hr - 10)), 0)
-      val b2 = spendOutput(ok(executor(ctx), recordTx(w, b1, hr, 0L)), 0)
-      val b3 = spendOutput(ok(borrower(ctx), cureTx(w, b2, hr + 1)), 0)
-      val b4 = spendOutput(ok(borrower(ctx), recollatTx(w, b3, hr + 2)), 0)
-      ok(executor(ctx), fiLiquidateTx(w, b4, w.due(1) + grace))
-      ok(borrower(ctx), fiRepayTx(w, b4, hr + 3))
-      println(s"FISIZE|heavy|$fits collateral tokens, R6 64 Longs: bond=${heavy.bytes.length}, after four moves=${b4.bytes.length}")
+  for ((kind, least) <- Seq[(Kind, Int)](TokenBond -> 16, ErgBond -> 17)) {
+    property(s"size ($kind): at the widest terms a bond holds at least $least collateral tokens within the orders' 4040 bytes, and that box signs every path") {
+      withCtx { ctx =>
+        val w = world(ctx, kind)
+        val realistic = at(w, paid = 1L).bytes.length
+        // Widest: R6 at 64 Longs, no call protection and the payload after it all Long.MaxValue (10-byte VLQ), every
+        // token amount Long.MaxValue. Measured as the orders measure it, at the fill, without the box's transaction id
+        // and index; what the bond's R4 and R9 grow by later is inside the 4096 bytes the node allows.
+        val wideR6 = (w.terms :+ 0L) ++ Seq.fill(63 - w.terms.size)(Long.MaxValue)
+        // The ERG bond's covenant needs its SigUSD, so that entry is one of the tokens counted.
+        def tokens(n: Int, amount: Long): Seq[Token] = Token(bondAsset, 2L) +: (1 to n).map(i =>
+          if (w.erg && i == 1) Token(SigUSD, if (amount == Long.MaxValue) amount else 1000L)
+          else Token(ErgoId.create("%064x".format(1000 + i)), amount))
+        def widest(n: Int): Int = bareBytes(ctx, fiBox(w, tokens = tokens(n, Long.MaxValue), terms = wideR6))
+        val fits = Iterator.from(0).takeWhile(n => widest(n) <= FiStandardPricing.MaxFillBytes).toSeq.last
+        println(s"FISIZE|bond $kind|tree=${w.bond.propBytes.length}|realistic=$realistic|widest, 0 collateral tokens=${widest(0)}|" +
+          s"widest fits $fits collateral tokens (${widest(fits)} bytes)|${fits + 1} tokens=${widest(fits + 1)}")
+        realistic should be < MaxBox
+        fits should be >= least
+        // Every path at the heaviest shape that fits (amounts below Long.MaxValue so the top-up can add).
+        val heavy = fiIn(w, fiBox(w, tokens = tokens(fits, 1000000L), terms = wideR6))
+        val hr = w.due(0) + 5
+        val firstPay = ok(borrower(ctx), payTx(w, heavy, hr - 10))
+        val (b1, pot) = (spendOutput(firstPay, 0), spendOutput(firstPay, 1))
+        val b2 = spendOutput(ok(executor(ctx), recordTx(w, b1, hr, 0L)), 0)
+        val b3 = spendOutput(ok(borrower(ctx), cureTx(w, b2, hr + 1)), 0)
+        val b4 = spendOutput(ok(borrower(ctx), recollatTx(w, b3, hr + 2)), 0)
+        println(s"FISIZE|heavy $kind|$fits collateral tokens, R6 64 Longs: bond=${heavy.bytes.length}, after four moves=${b4.bytes.length}")
+        // Settled with its pot, and before a first Pay with none.
+        val liquidated = ok(executor(ctx), fiLiquidateTx(w, b4, w.due(1) + grace, pots = Seq(pot)))
+        val repaid = ok(borrower(ctx), fiRepayTx(w, b4, hr + 3, pots = Seq(pot)))
+        println(s"FISIZE|heavy $kind|settlement box, liquidated with the pot=${outBytes(liquidated, 0)}|return box=${outBytes(repaid, 1)}")
+        println(s"FICOST|heavy $kind|liquidation with sweep=${liquidated.getCost}|repayment with sweep=${repaid.getCost}")
+        ok(executor(ctx), fiLiquidateTx(w, heavy, w.due(0) + grace))
+        ok(borrower(ctx), fiRepayTx(w, heavy, hr + 3))
+      }
     }
   }
 
   // ═══ PAY ══════════════════════════════════════════════════════════════════
 
   for (kind <- kinds) {
-    property(s"pay ($kind): the borrower pays coupon 0 into a coupon vault; the successor differs only in R9(3)") {
+    property(s"pay ($kind): the first Pay creates the coupon pot and names its NFT in R4; the next Pay adds a coupon to that pot") {
       withCtx { ctx =>
         val w = world(ctx, kind)
         val b = at(w)
@@ -115,16 +125,24 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         val signed = ok(borrower(ctx), payTx(w, b, h))
         val next = spendOutput(signed, 0)
         r9(next) shouldBe r9(b).updated(3, 1L)
-        next.registers.take(5) shouldBe b.registers.take(5)
+        next.registers.head shouldBe bytesValue(b.id.getBytes)
+        next.registers.slice(1, 5) shouldBe b.registers.slice(1, 5)
         next.tokens shouldBe b.tokens
         next.value shouldBe b.value
-        val vault = spendOutput(signed, 1)
-        vault.contract shouldBe fi(ctx).couponVault
-        if (w.erg) vault.value shouldBe w.coupon else vault.tokens shouldBe Seq(Token(SigUSD, w.coupon))
-        // The coupon the bond created is the one its unit holder collects.
-        ok(lender(ctx), collectTx(w, Seq(vault), Seq(unit(ctx, h)), h + 1))
-        // The next coupon, from the successor.
-        ok(borrower(ctx), payTx(w, next, w.due(1) - 10))
+        val pot = spendOutput(signed, 1)
+        pot.contract shouldBe fi(ctx).couponVault
+        pot.tokens shouldBe Token(b.id, 1L) +: (if (w.erg) Nil else Seq(Token(SigUSD, w.coupon)))
+        pot.value shouldBe FiStandardSpecBase.PotFloor + (if (w.erg) w.coupon else 0L)
+        pot.registers shouldBe potRegs(w)
+        // The next coupon: R4 stays, the pot is spent and re-created with one coupon more.
+        val second = ok(borrower(ctx), payTx(w, next, w.due(1) - 10, pots = Seq(pot)))
+        val after = spendOutput(second, 0)
+        after.registers.take(5) shouldBe next.registers.take(5)
+        r9(after) shouldBe r9(b).updated(3, 2L)
+        uncollected(w, spendOutput(second, 1)) shouldBe 2L * w.coupon
+        spendOutput(second, 1).tokens.head shouldBe pot.tokens.head
+        // The coupon the first Pay put there is the unit holder's to claim.
+        ok(lender(ctx), potClaimTx(w, pot, Seq(next), claimableAt(pot)))
       }
     }
   }
@@ -181,6 +199,12 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         val next = paid(w, b, h)
         ok(borrower(ctx), payTx(w, b, h, next = next.addValue(1L)))
         immutables(w, next).foreach { case (name, bad) => withClue(name)(no(borrower(ctx), payTx(w, b, h, next = bad))) }
+        // The first Pay must move R4 to the pot's NFT; a later Pay must keep it.
+        no(borrower(ctx), payTx(w, b, h, next = next.withRegNum(4, bytesValue(bondAsset.getBytes))))
+        val one = at(w, paid = 1L)
+        val later = w.due(0) + 5
+        ok(borrower(ctx), payTx(w, one, later))
+        Seq(bondAsset, one.id).foreach(id => no(borrower(ctx), payTx(w, one, later, next = paid(w, one, later).withRegNum(4, bytesValue(id.getBytes)))))
         Seq(4, 5, 6).foreach(i => withClue(s"R9($i)")(no(borrower(ctx), payTx(w, b, h, next = withR9(next, i, _ + 1L)))))
         no(borrower(ctx), payTx(w, b, h, next = next.subValue(1L)))
         val (lower, burn) = lowerCollateral(next)
@@ -190,49 +214,158 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
     }
   }
 
-  private val regsFree = scala.collection.mutable.Map.empty[Boolean, org.lithosprotocol.sigmafi.mutations.Contract]
+  // One rule, one test: the bond refuses `bad`, accepts `good`, which differs from it in one thing, and the bond
+  // compiled without the rule accepts `bad`. `anyPot` bonds pin an always-true script as their pot's, so only the
+  // bond's own rules are left to refuse.
 
-  /** The bond without "the coupon output has no R5". */
-  private def anyRegs(w: W): org.lithosprotocol.sigmafi.mutations.Contract = regsFree.getOrElseUpdate(w.erg,
-    FiStandardSpecBase.bondVariant(w.ctx, repaymentBytes(w), fi(w.ctx).couponVault,
-      "couponBox.R5[Coll[Byte]].isDefined == false &&" -> "true &&"))
+  private type Build = (W, InputUTXO) => Tx
 
-  property("pay: the coupon vault output: script, amount, tag, index, R4 alone, one per asset") {
+  private def payRule(title: String, kind: Kind, edits: Seq[(String, String)], paidBefore: Long = 0L, anyPot: Boolean = false)
+                     (good: Build)(bad: Build): Unit =
+    property(title) {
+      withCtx { ctx =>
+        val w = world(ctx, kind)
+        val pot = if (anyPot) Contract.SIGMA_TRUE else fi(ctx).couponVault
+        def b(es: Seq[(String, String)]): InputUTXO =
+          fiIn(w, fiBox(w, paid = paidBefore).setContract(FiStandardSpecBase.bondVariant(ctx, repaymentBytes(w), pot, es: _*)))
+        no(borrower(ctx), bad(w, b(Nil)))
+        ok(borrower(ctx), good(w, b(Nil)))
+        ok(borrower(ctx), bad(w, b(edits)))
+      }
+    }
+
+  private def firstPot(w: W, b: InputUTXO): UTXO = potBox(w, nft = b.id)
+  private def h0(w: W): Int = w.due(0) - 10
+  private val plainPay: Build = (w, b) => payTx(w, b, h0(w), payerCreated = h0(w) - 100)
+  private def withPot(f: (W, UTXO) => UTXO, burn: Seq[Token] = Nil, outs: InputUTXO => Seq[UTXO] = _ => Nil): Build =
+    (w, b) => payTx(w, b, h0(w), pot = f(w, firstPot(w, b)), payerCreated = h0(w) - 100, burn = burn, extraOuts = outs(b))
+  private def reg(u: UTXO, i: Int, v: ErgoValue[_]): UTXO = u.setRegs(u.registers.updated(i - 4, v): _*)
+
+  payRule("pay, first pot: R4 is the bond asset", TokenBond, Seq("p.R4[Coll[Byte]].get == asset && p.R5" -> "p.R5"))(plainPay)(
+    withPot((_, u) => reg(u, 4, bytesValue(otherBondAsset.getBytes))))
+  payRule("pay, first pot: R5 counts no coupon claimed", TokenBond, Seq(" && p.R5[Long].get == 0L" -> ""))(plainPay)(
+    withPot((_, u) => reg(u, 5, ErgoValue.of(1L))))
+  payRule("pay, first pot of a token bond: R6 is the repayment token", TokenBond, Seq("p.R6[Coll[Byte]].get == repaymentToken && " -> ""))(plainPay)(
+    withPot((_, u) => reg(u, 6, bytesValue(Array.emptyByteArray))))
+  payRule("pay, first pot of an ERG bond: R6 is empty", ErgBond, Seq("p.R6[Coll[Byte]].get == repaymentToken && " -> ""))(plainPay)(
+    withPot((_, u) => reg(u, 6, bytesValue(SigUSD.getBytes))))
+  payRule("pay, first pot: no R7", TokenBond, Seq(" && p.R7[Coll[Byte]].isDefined == false" -> ""))(plainPay)(
+    withPot((w, u) => u.setRegs(u.registers :+ bytesValue(hashOf(borrowerTree(w.ctx))): _*)))
+  payRule("pay, first pot: stamped at HEIGHT - 15 or later", TokenBond, Seq("p.creationInfo._1 >= HEIGHT - 15 &&" -> "true &&"))(
+    withPot((w, u) => u.setCreationHeight(h0(w) - 15)))(withPot((w, u) => u.setCreationHeight(h0(w) - 16)))
+  payRule("pay, first pot of a token bond: the NFT and the coupon token, no third token", TokenBond, Seq("p.tokens.size == 2 && " -> ""))(plainPay)(
+    withPot((_, u) => u.setTokens(u.tokens :+ Token(secondCollateral, 1L): _*)))
+  payRule("pay, first pot of an ERG bond: no token but the NFT", ErgBond, Seq("p.tokens.size == 1 && " -> ""))(plainPay)(
+    withPot((_, u) => u.setTokens(u.tokens :+ Token(secondCollateral, 1L): _*)))
+  payRule("pay, first pot of a token bond: at least 1000000 nanoERG", TokenBond,
+    Seq("p.tokens(1)._1 == repaymentToken && p.value >= 1000000L" -> "p.tokens(1)._1 == repaymentToken"))(plainPay)(
+    withPot((_, u) => u.subValue(1L)))
+  payRule("pay, first pot of an ERG bond: 1000000 nanoERG besides the coupon", ErgBond, Seq(" && p.value >= 1000000L + coupon" -> ""))(plainPay)(
+    withPot((_, u) => u.subValue(1L)))
+  payRule("pay, first pot of a token bond: the coupon, not one raw unit less", TokenBond, Seq(">= before + coupon" -> ">= before"))(plainPay)(
+    withPot((w, u) => u.setTokens(u.tokens.head, Token(SigUSD, w.coupon - 1L))))
+  payRule("pay, first pot: at the pot script", TokenBond, Seq(" &&\n            blake2b256(b.propositionBytes) == CONST_COUPON_VAULT_HASH" -> ""))(plainPay)(
+    withPot((w, u) => u.setContract(borrowerTree(w.ctx))))
+  payRule("pay: the pot is the box that holds the NFT, not a box at the pot script beside it", TokenBond,
+    Seq("b.tokens(0)._1 == potId &&" -> ""))(plainPay)(
+    withPot((_, u) => u.setTokens(Token(secondCollateral, 1L), u.tokens(1)), outs = b => Seq(UTXO(Contract.SIGMA_TRUE, minBox, Seq(Token(b.id, 1L))))))
+  payRule("pay: the first Pay mints one unit of the NFT, none beside the pot's", TokenBond, Seq("minted == 1L &&" -> ""))(plainPay)(
+    withPot((_, u) => u, outs = b => Seq(UTXO(Contract.SIGMA_TRUE, minBox, Seq(Token(b.id, 1L))))))
+  payRule("pay: the first Pay mints one unit of the NFT, not two in the pot", TokenBond, Seq("minted == 1L &&" -> ""))(plainPay)(
+    withPot((_, u) => u.setTokens(Token(u.tokens.head.id, 2L), u.tokens(1))))
+  payRule("pay: the first Pay names the pot's NFT in R4", TokenBond, Seq("next.R4[Coll[Byte]].get == (if (pay && paid == 0L) SELF.id else SELF.R4[Coll[Byte]].get) &&" -> "true &&"))(
+    plainPay)((w, b) => payTx(w, b, h0(w), next = paid(w, b, h0(w)).withRegNum(4, bytesValue(bondAsset.getBytes))))
+
+  property("pay: boxes holding no token, the miner fee's among them, are passed over in the search for the pot") {
+    withCtx { ctx =>
+      for (kind <- kinds) {
+        val w = world(ctx, kind)
+        val bare = UTXO(Contract.SIGMA_TRUE, minBox)
+        ok(borrower(ctx), payTx(w, at(w), h0(w), extraOuts = Seq(bare)))
+        ok(borrower(ctx), payTx(w, at(w, paid = 1L), h1(w), extraOuts = Seq(bare), extraIns = Seq(wallet(ctx, borrower(ctx), 12, w.start))))
+      }
+    }
+  }
+
+  private def h1(w: W): Int = w.due(1) - 10
+  for (kind <- kinds) {
+    payRule(s"pay ($kind): the coupon goes on top of what the pot held, so the pot's own coupons never pay it", kind,
+      Seq(">= before + coupon" -> ">= coupon"), paidBefore = 1L)(
+      (w, b) => payTx(w, b, h1(w)))((w, b) => payTx(w, b, h1(w), pot = potNext(w, standingPot(w, b).get)))
+    payRule(s"pay ($kind): a later Pay adds the whole coupon, not one less", kind, Seq(">= before + coupon" -> ">= before"), paidBefore = 1L)(
+      (w, b) => payTx(w, b, h1(w)))((w, b) => payTx(w, b, h1(w), pot = potNext(w, standingPot(w, b).get, w.coupon - 1L)))
+  }
+
+  property("pay: any amount over the coupon may be added; no more is asked when the pot is empty") {
+    withCtx { ctx =>
+      for (kind <- kinds) {
+        val w = world(ctx, kind)
+        val b = at(w, paid = 1L)
+        val empty = potIn(w, potBox(w, claimed = 1L, coupons = 0L), w.start)
+        ok(borrower(ctx), payTx(w, at(w), h0(w), pot = potBox(w, nft = at(w).id, coupons = w.coupon + 1L)))
+        ok(borrower(ctx), payTx(w, b, h1(w), pot = potNext(w, standingPot(w, b).get, w.coupon + 1L)))
+        ok(borrower(ctx), payTx(w, b, h1(w), pots = Seq(empty)))
+        no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(empty), pot = potNext(w, empty, w.coupon - 1L)))
+      }
+    }
+  }
+
+  property("pay: only the bond's own first input position mints the NFT, so a first Pay behind another input is refused") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)
         val b = at(w)
-        val h = w.due(0) - 10
-        val coupon = couponOut(w)
-        ok(borrower(ctx), payTx(w, b, h, coupon = coupon))
-        ok(borrower(ctx), payTx(w, b, h, coupon = couponOut(w, amount = w.coupon + 1L)))
-        Seq("script" -> coupon.setContract(lenderTree(ctx)),
-          "amount" -> couponOut(w, amount = w.coupon - 1L),
-          "R4 asset" -> couponOut(w, asset = otherBondAsset)
-        ).foreach { case (name, bad) => withClue(name)(no(borrower(ctx), payTx(w, b, h, coupon = bad))) }
-        // The pool names no borrower and no height: any register after R4 is refused, and the bond without
-        // its "no R5" rule signs the same Pay, so that rule refused it.
-        val borrowerNamed = coupon.setRegs(poolRegs() :+ bytesValue(hashOf(borrowerTree(ctx))): _*)
-        Seq("R5 borrower hash" -> borrowerNamed,
-          "R5 borrower hash, R6 maturity" -> borrowerNamed.setRegs(borrowerNamed.registers :+ ErgoValue.of(w.maturity): _*),
-          "R5 Long" -> coupon.setRegs(poolRegs() :+ ErgoValue.of(w.maturity): _*)
-        ).foreach { case (name, bad) =>
-          withClue(name) {
-            no(borrower(ctx), payTx(w, b, h, coupon = bad))
-            ok(borrower(ctx), payTx(w, fiIn(w, fiBox(w).setContract(anyRegs(w))), h, coupon = bad))
+        ok(borrower(ctx), payTx(w, b, h0(w)))
+        // The payer's box first: the token that transaction mints has the payer's box id. Neither as the bond's R4 nor
+        // beside a right R4 does it make a pot.
+        val payerId = wallet(ctx, borrower(ctx), 6, h0(w), borrowerFunds).id
+        Seq(b.id, payerId).foreach(id => no(borrower(ctx), payTx(w, b, h0(w), payerFirst = true, pot = potBox(w, nft = payerId),
+          next = paid(w, b, h0(w)).withRegNum(4, bytesValue(id.getBytes)))))
+      }
+    }
+  }
+
+  for (kind <- kinds) {
+    property(s"pay ($kind): a later Pay fills its own pot; no other box takes its place, spent or created") {
+      withCtx { ctx =>
+        val w = world(ctx, kind)
+        // The bond pins an always-true script as its pot's: every refusal here is the bond's.
+        val open = Contract.SIGMA_TRUE
+        val pinned = FiStandardSpecBase.bondVariant(ctx, repaymentBytes(w), open)
+        val b = fiIn(w, fiBox(w, paid = 1L).setContract(pinned))
+        val own = potIn(w, potBox(w, contract = open), w.start)
+        ok(borrower(ctx), payTx(w, b, h1(w), pots = Seq(own)))
+        notThePot(w, open).foreach { case (name, box) =>
+          withClue(s"$name: ") {
+            val filled = if (w.erg) box.toUTXO.addValue(w.coupon) else potNext(w, box, w.coupon)
+            no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(box), pot = filled))
+            no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(box), pot = filled.setContract(open)))
+            // Beside the pot it adds nothing to the count and takes nothing from the coupon.
+            ok(borrower(ctx), payTx(w, b, h1(w), pots = Seq(own, box), extraOuts = Seq(box.toUTXO)))
+            no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(own, box), pot = potNext(w, own), extraOuts = Seq(filled)))
           }
         }
-        if (!w.erg) no(borrower(ctx), payTx(w, b, h, coupon = coupon.setTokens(coupon.tokens :+ Token(secondCollateral, 1L): _*)))
-        // Var 5 must name it: the successor, an index past the outputs, or no var 5 at all fail.
-        Seq(Seq(4 -> int(0), 5 -> int(0)), Seq(4 -> int(0), 5 -> int(7)), Seq(4 -> int(0)))
-          .foreach(vs => no(borrower(ctx), payTx(w, b, h, vs = vs)))
-        // The only output at the coupon vault script tagged with this asset; another bond's is no matter.
-        no(borrower(ctx), payTx(w, b, h, extraOuts = Seq(couponOut(w))))
-        ok(borrower(ctx), payTx(w, b, h, extraOuts = Seq(couponOut(w, asset = otherBondAsset))))
-        // Var 5 must name the tagged box itself: a coupon tagged for another bond at var 5, beside an
-        // empty box tagged for this one, pays this bond's holder nothing.
-        no(borrower(ctx), payTx(w, b, h, coupon = couponOut(w, asset = otherBondAsset),
-          extraOuts = Seq(couponOut(w, amount = if (w.erg) minBox else 1L))))
+        // The pot moved to another script, or left out.
+        no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(own), pot = potNext(w, own, w.coupon).setContract(borrowerTree(ctx))))
+        no(borrower(ctx), payTx(w, b, h1(w), pots = Seq.empty, pot = UTXO(open, own.value + w.coupon, if (w.erg) Nil else Seq(Token(SigUSD, 2L * w.coupon)), potRegs(w))))
+        no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(own), pot = UTXO(open, own.value + w.coupon,
+          Token(otherNft, 1L) +: (if (w.erg) Nil else Seq(Token(SigUSD, 2L * w.coupon))), potRegs(w)), burn = Seq(own.tokens.head),
+          extraIns = Seq(wallet(ctx, borrower(ctx), 12, w.start, Seq(Token(otherNft, 1L))))))
+      }
+    }
+  }
+
+  property("pay: the real pot spent and burned, or paid beside, does not take a second pot in its place") {
+    withCtx { ctx =>
+      for (kind <- kinds) {
+        val w = world(ctx, kind)
+        val b = at(w, paid = 1L)
+        val own = standingPot(w, b).get
+        val second = potIn(w, potBox(w, nft = otherNft), w.start, index = 14)
+        ok(borrower(ctx), payTx(w, b, h1(w)))
+        no(borrower(ctx), payTx(w, b, h1(w), pots = Seq(own, second), pot = potNext(w, second, 2L * w.coupon), burn = Seq(own.tokens.head)))
+        // A later Pay cannot mint a new pot instead of filling its own.
+        no(borrower(ctx), payTx(w, b, h1(w), pots = Seq.empty, pot = potBox(w, nft = b.id, coupons = 2L * w.coupon)))
       }
     }
   }
@@ -406,7 +539,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
   /** The least value any path accepts: R9(0) + 1000000. */
   private val Floor: Long = batchingFee + 1000000L
 
-  /** The bond pinning the real pool, with `edits` to its source: one clause changed, to show which one refuses. */
+  /** The bond pinning the real pot script, with `edits` to its source: one clause changed, to show which one refuses. */
   private val variants = scala.collection.mutable.Map.empty[String, org.lithosprotocol.sigmafi.mutations.Contract]
   private def bondEdit(w: W, edits: (String, String)*): org.lithosprotocol.sigmafi.mutations.Contract =
     variants.getOrElseUpdate(s"${w.erg}|$edits",
@@ -507,7 +640,8 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       ok(executor(ctx), recordTx(w, b, h, 0L))
       Seq(Seq(6 -> int(0)), Seq(6 -> int(0), 8 -> covVar(alwaysTrue(ctx))), Seq(6 -> int(0), 8 -> covVar(w.otherCovenant)),
         Seq(6 -> int(0), 8 -> covVar(fi(ctx).payout))).foreach(vs => no(executor(ctx), recordTx(w, b, h, 0L, vs = vs)))
-      val breached = at(w, last = 0L, deadline = h + 100L)
+      // A cure signs from the block after the breach is recorded: `h` is past the deadline less the cure window.
+      val breached = at(w, last = 0L, deadline = h + cureBlocks - 1L)
       ok(borrower(ctx), cureTx(w, breached, h))
       Seq(Seq(7 -> int(0)), Seq(7 -> int(0), 8 -> covVar(alwaysTrue(ctx))), Seq(7 -> int(0), 8 -> covVar(w.otherCovenant)))
         .foreach(vs => no(borrower(ctx), cureTx(w, breached, h, vs = vs)))
@@ -614,8 +748,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         vault.tokens shouldBe b.tokens
         vault.registers.head shouldBe bytesValue(b.id.getBytes)
         vault.registers(1) shouldBe ErgoValue.of(1.toByte)
-        ok(lender(ctx), collectTx(w, Seq(vault), Seq(unit(ctx, missed)), missed + 1,
-          outs = Seq(UTXO(lenderTree(ctx), minBox)), burn = Seq(Token(bondAsset, 3L))))
+        ok(lender(ctx), burnUnitsTx(w, vault, missed + 1, missed))
       }
     }
   }
@@ -956,20 +1089,21 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
   // ═══ REPAY ════════════════════════════════════════════════════════════════
 
   for (kind <- kinds) {
-    property(s"repay ($kind): as ZC, before maturity; coupons not yet paid are not owed; paid ones stay collectable") {
+    property(s"repay ($kind): as ZC, before maturity; the interest accrued so far is owed with the repayment, the rest of the coming coupons is not") {
       withCtx { ctx =>
         val w = world(ctx, kind)
         val h = w.due(0) - 10
-        val paidTx = ok(borrower(ctx), payTx(w, at(w), h))
-        val b = spendOutput(paidTx, 0)
+        val b = at(w)
         val settledTx = ok(borrower(ctx), fiRepayTx(w, b, h + 1))
+        // 191 of the first coupon's 200 blocks have passed: that part of the coupon is owed, rounded up.
+        val accrued = (w.coupon * 191L + 199L) / 200L
+        owedAt(b, h + 1) shouldBe w.repayment + accrued
+        no(borrower(ctx), fiRepayTx(w, b, h + 1, settle = paying(w, b, w.repayment + accrued - 1L)))
+        ok(borrower(ctx), fiRepayTx(w, b, h + 1, settle = paying(w, b, w.repayment + accrued)))
         val vault = spendOutput(settledTx, 0)
         vault.registers(1) shouldBe ErgoValue.of(0.toByte)
         spendOutput(settledTx, 1).value shouldBe w.collateralErg
-        // Coupon 0 was paid before the repayment: its holder still collects it, then claims the vault.
-        ok(lender(ctx), collectTx(w, Seq(spendOutput(paidTx, 1)), Seq(unit(ctx, h)), h + 2))
-        ok(lender(ctx), collectTx(w, Seq(vault, spendOutput(paidTx, 1)), Seq(unit(ctx, h)), h + 2,
-          outs = Seq(UTXO(lenderTree(ctx), minBox)), burn = Seq(Token(bondAsset, 3L))))
+        ok(lender(ctx), burnUnitsTx(w, vault, h + 2, h))
         // A default is final: repayment is shut from the block the bond becomes liquidatable.
         // A coupon missed: open through the last block of its grace, shut from the miss height.
         ok(borrower(ctx), fiRepayTx(w, at(w), w.due(0) + grace - 1))
@@ -984,8 +1118,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         no(borrower(ctx), fiRepayTx(w, at(w, paid = 3L), w.maturity.toInt))
         // The clause is what refuses: the bond with ZC's maturity test in its place repays after a miss.
         val zcRule = FiStandardSpecBase.bondVariant(ctx, if (w.erg) Array.emptyByteArray else SigUSD.getBytes,
-          fi(ctx).couponVault, "!liquidatable &&\n                            toVault" ->
-            "height < maturity &&\n                            toVault")
+          fi(ctx).couponVault, "!liquidatable && swept &&" -> "height < maturity && swept &&")
         val zb = fiIn(w, fiBox(w).setContract(zcRule))
         ok(borrower(ctx), fiRepayTx(w, zb, w.due(0) + grace))
       }
@@ -997,7 +1130,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       val w = world(ctx)
       val b = at(w)
       val h = w.due(0)
-      val settle = repaid(w, b)
+      val settle = repaid(w, b, h)
       ok(other(ctx), fiRepayTx(w, b, h, payer = other(ctx)))
       Seq(settle.setTokens(Token(bondAsset, 2L), Token(SigUSD, w.repayment - 1L)), settle.setContract(otherTree(ctx)),
         settle.withRegNum(4, bytesValue(originOrderId)), settle.withRegNum(5, ErgoValue.of(1.toByte)))
@@ -1011,15 +1144,15 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
   // ═══ SETTLEMENT STAMP ═════════════════════════════════════════════════════
 
   for (kind <- kinds) {
-    property(s"settlement stamp ($kind): repay and liquidate need the settlement created at HEIGHT - 15 or later, so the share vault's 720-block wait cannot be shortened") {
+    property(s"settlement stamp ($kind): repay and liquidate need the settlement created at HEIGHT - 15 or later") {
       withCtx { ctx =>
         val w = world(ctx, kind)
         val h = w.due(0) + 100
         // Repayment, the borrower's box created 20 blocks back so an earlier stamp passes the node's monotonic rule.
         val b = at(w, paid = 1L)
-        def repay(stamp: Int): Tx = txAt(ctx, h, Seq(vars(b, Seq(1 -> int(0), 2 -> int(1))),
-          wallet(ctx, borrower(ctx), 6, h - 20, borrowerFunds)),
-          Seq(repaid(w, b).setCreationHeight(stamp), returned(w, b)), borrower(ctx).getAddress)
+        def repayOf(x: InputUTXO, stamp: Int): Tx = fiRepayTx(w, x, h, payerCreated = h - 20,
+          settle = onTop(repaid(w, x, h), standingPot(w, x).toSeq).setCreationHeight(stamp))
+        def repay(stamp: Int): Tx = repayOf(b, stamp)
         Seq(h, h - 15).foreach(t => withClue(s"repay stamped $t: ")(ok(borrower(ctx), repay(t))))
         Seq(h - 16, h - 720, w.start).foreach(t => withClue(s"repay stamped $t: ")(no(borrower(ctx), repay(t))))
         // Liquidation (a coupon missed), with the agreed expression and with an always-true one the bond pins: the
@@ -1035,9 +1168,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         val unpinned = FiStandardSpecBase.bondVariant(ctx, if (w.erg) Array.emptyByteArray else SigUSD.getBytes,
           fi(ctx).couponVault, " &&\n                    settlement.creationInfo._1 >= HEIGHT - 15" -> "")
         val ub = fiIn(w, fiBox(w, paid = 1L).setContract(unpinned))
-        ok(borrower(ctx), txAt(ctx, h, Seq(vars(ub, Seq(1 -> int(0), 2 -> int(1))),
-          wallet(ctx, borrower(ctx), 6, h - 20, borrowerFunds)),
-          Seq(repaid(w, ub).setCreationHeight(h - 16), returned(w, ub)), borrower(ctx).getAddress))
+        ok(borrower(ctx), repayOf(ub, h - 16))
       }
     }
   }
@@ -1114,7 +1245,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       ok(executor(ctx), refreshTx(w, b, h))
       no(executor(ctx), refreshTx(w, b, h - 1))
       no(executor(ctx), refreshTx(w, b, h, next = refreshed(b, h).subValue(1L)))
-      // Before maturity the 0.01 ERG bounty is refused (round 4: it could tip a bond at its ratio into a breach).
+      // Before maturity the 0.01 ERG bounty is refused (it could tip a bond at its ratio into a breach).
       no(executor(ctx), refreshTx(w, b, h, next = refreshed(b, h).subValue(Bounty)))
       (0 until 7).foreach(i => withClue(s"R9($i)")(no(executor(ctx), refreshTx(w, b, h, next = withR9(refreshed(b, h), i, _ + 1L)))))
       immutables(w, refreshed(b, h)).foreach { case (name, bad) => withClue(name)(no(executor(ctx), refreshTx(w, b, h, next = bad))) }
@@ -1164,7 +1295,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       val liq = 0 -> liqVar(fi(ctx).payout)
       ok(borrower(ctx), payTx(w, b, h))
       Seq(6 -> int(0), 7 -> int(0), 3 -> int(0), 9 -> int(0), liq).foreach { extra =>
-        withClue(s"pay + var ${extra._1}")(no(borrower(ctx), payTx(w, b, h, vs = Seq(4 -> int(0), 5 -> int(1), extra))))
+        withClue(s"pay + var ${extra._1}")(no(borrower(ctx), payTx(w, b, h, vs = Seq(4 -> int(0), extra))))
       }
       ok(executor(ctx), recordTx(w, b, h, 0L))
       Seq(7 -> int(0), 4 -> int(0), 3 -> int(0), liq).foreach { extra =>
@@ -1191,7 +1322,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         withClue(s"refresh + var ${extra._1}")(no(executor(ctx), refreshTx(lw, lb, rh, vs = Seq(9 -> int(0), extra))))
       }
       // Vars 1 and 2 beside Pay are not read: the transaction is a Pay and nothing else.
-      ok(borrower(ctx), payTx(w, b, h, vs = Seq(1 -> int(1), 2 -> int(0), 4 -> int(0), 5 -> int(1))))
+      ok(borrower(ctx), payTx(w, b, h, vs = Seq(1 -> int(1), 2 -> int(0), 4 -> int(0))))
     }
   }
 
@@ -1201,7 +1332,6 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       val b = at(w)
       val h = w.due(0) + 5
       no(borrower(ctx), payTx(w, b, h, vs = Seq.empty))
-      no(borrower(ctx), payTx(w, b, h, vs = Seq(5 -> int(1))))
       no(executor(ctx), recordTx(w, b, h, 0L, vs = Seq(8 -> covVar(w.covenant))))
       no(borrower(ctx), recollatTx(w, b, h, vs = Seq(1 -> int(0), 2 -> int(0))))
     }
@@ -1212,12 +1342,12 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
   property("absent-case: each path signs with only its own variables, outputs and data inputs") {
     withCtx { ctx =>
       // Each spend carries no variable, output or data input of any other path. A shared expression
-      // hoisted above its guard (getVar(5).get, getVar(7).get, the coupon vault output, the oracle) would
+      // hoisted above its guard (getVar(7).get, the first pot's registers, the oracle) would
       // throw here even though the path is valid.
       for (kind <- kinds) {
         val w = world(ctx, kind)
         val h = w.due(0) + 5
-        ok(borrower(ctx), payTx(w, at(w), h))                                        // 4, 5; no data input
+        ok(borrower(ctx), payTx(w, at(w), h))                                        // 4 only; no data input
         ok(executor(ctx), recordTx(w, at(w), h, 0L))                                 // 6, 8; no var 7, one output
         ok(borrower(ctx), cureTx(w, at(w, last = 0L, deadline = h + 50L), h))        // 7, 8; no var 6
         ok(borrower(ctx), recollatTx(w, at(w), h))                                   // 3 only
@@ -1228,8 +1358,29 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
         // Another path's variable left over and pointing nowhere is not read either.
         ok(executor(ctx), recordTx(w, at(w), h, 0L, vs = Seq(1 -> int(9), 5 -> int(9), 6 -> int(0), 8 -> covVar(w.covenant))))
         ok(borrower(ctx), cureTx(w, at(w, last = 0L, deadline = h + 50L), h, vs = Seq(2 -> int(9), 5 -> int(9), 7 -> int(0), 8 -> covVar(w.covenant))))
-        ok(borrower(ctx), payTx(w, at(w), h, vs = Seq(4 -> int(0), 5 -> int(1), 8 -> covVar(w.covenant))))
+        ok(borrower(ctx), payTx(w, at(w), h, vs = Seq(4 -> int(0), 5 -> int(9), 8 -> covVar(w.covenant))))
         ok(executor(ctx), fiLiquidateTx(w, at(w), w.due(0) + grace, vs = Seq(0 -> liqVar(fi(ctx).payout), 1 -> int(0), 5 -> int(9), 8 -> covVar(w.covenant))))
+      }
+    }
+  }
+
+  property("absent-case: a bond whose first coupon is paid moves on every path but Pay with its pot left out") {
+    withCtx { ctx =>
+      for (kind <- kinds) {
+        val w = world(ctx, kind)
+        val h = w.due(0) + 5
+        ok(executor(ctx), recordTx(w, at(w, paid = 1L), h, 0L))
+        ok(borrower(ctx), cureTx(w, at(w, paid = 1L, last = 0L, deadline = h + 50L), h))
+        ok(borrower(ctx), recollatTx(w, at(w, paid = 1L), h))
+        val lw = world(ctx, kind, life = 700000L)
+        ok(executor(ctx), refreshTx(lw, at(lw, paid = 3L), lw.start + RefreshAge + 1))
+        // Before the first Pay there is no pot to leave out: it settles both ways.
+        ok(borrower(ctx), fiRepayTx(w, at(w), h))
+        ok(executor(ctx), fiLiquidateTx(w, at(w), w.due(0) + grace))
+        // Pay needs it.
+        ok(borrower(ctx), payTx(w, at(w, paid = 1L), h))
+        no(borrower(ctx), payTx(w, at(w, paid = 1L), h, pots = Seq.empty, pot = potBox(w, nft = otherNft, coupons = 2L * w.coupon),
+          extraIns = Seq(wallet(ctx, borrower(ctx), 12, w.start, Seq(Token(otherNft, 1L))))))
       }
     }
   }
@@ -1240,7 +1391,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       val h = w.due(0) + 5
       val breached = at(w, last = 0L, deadline = h + 50L)
       Seq(-1, 5).foreach { i =>
-        no(borrower(ctx), payTx(w, at(w), h, vs = Seq(4 -> int(i), 5 -> int(1))))
+        no(borrower(ctx), payTx(w, at(w), h, vs = Seq(4 -> int(i))))
         no(executor(ctx), recordTx(w, at(w), h, 0L, vs = Seq(6 -> int(i), 8 -> covVar(w.covenant))))
         no(borrower(ctx), cureTx(w, breached, h, vs = Seq(7 -> int(i), 8 -> covVar(w.covenant))))
         no(borrower(ctx), recollatTx(w, at(w), h, vs = Seq(3 -> int(i))))
@@ -1338,25 +1489,43 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
     inputAt(fiBox(w, tokens = Token(otherBondAsset, 2L) +: w.collateral)
       .withRegNum(4, bytesValue(otherBondAsset.getBytes)), w.ctx, index)
 
-  property("two bonds in one transaction: a shared coupon vault or a shared successor is refused; one each signs") {
+  property("two bonds in one transaction: each fills its own pot; one pot or one successor for both is refused") {
     withCtx { ctx =>
       val w = world(ctx)
-      val h = w.due(0) - 10
+      val h = w.due(0) + 5
+      // A makes its first Pay (it is the first input); B pays coupon 1, its pot the box holding `otherNft`.
       val a = at(w)
-      val b = secondBond(w)
+      val b = inputAt(fiBox(w, paid = 1L, tokens = Token(otherBondAsset, 2L) +: w.collateral, nft = otherNft), ctx, 1)
+      val pb = potIn(w, potBox(w, nft = otherNft, asset = otherBondAsset), w.start, index = 2)
       val payer = wallet(ctx, borrower(ctx), 6, h, borrowerFunds)
-      def tx(bVars: Seq[(Int, ErgoValue[_])], outs: Seq[UTXO], aVars: Seq[(Int, ErgoValue[_])] = Seq(4 -> int(0), 5 -> int(2))): Tx =
-        txAt(ctx, h, Seq(vars(a, aVars), vars(b, bVars), payer), outs, borrower(ctx).getAddress)
-      val sa = paid(w, a, h)
-      val sb = paid(w, b, h)
-      val ca = couponOut(w)
-      val cb = couponOut(w, asset = otherBondAsset)
-      // One each.
-      ok(borrower(ctx), tx(Seq(4 -> int(1), 5 -> int(3)), Seq(sa, sb, ca, cb)))
-      // One coupon vault (tagged A) named by both.
-      no(borrower(ctx), tx(Seq(4 -> int(1), 5 -> int(2)), Seq(sa, sb, ca)))
-      // One successor (A's) named by both, each with its own coupon vault.
-      no(borrower(ctx), tx(Seq(4 -> int(0), 5 -> int(2)), Seq(sa, ca, cb), aVars = Seq(4 -> int(0), 5 -> int(1))))
+      def tx(ib: Int, outs: Seq[UTXO], ins: Seq[InputUTXO] = Seq(pb), second: InputUTXO = b, burn: Seq[Token] = Nil): Tx =
+        txAt(ctx, h, Seq(vars(a, Seq(4 -> int(0))), vars(second, Seq(4 -> int(ib)))) ++ ins :+ payer, outs, borrower(ctx).getAddress, burn = burn)
+      val (sa, sb) = (paid(w, a, h), paid(w, b, h))
+      val pa = potBox(w, nft = a.id)
+      ok(borrower(ctx), tx(1, Seq(sa, sb, pa, potNext(w, pb, w.coupon))))
+      // Both coupons in A's pot, B's pot as it was, or burned.
+      no(borrower(ctx), tx(1, Seq(sa, sb, potBox(w, nft = a.id, coupons = 2L * w.coupon), potNext(w, pb))))
+      no(borrower(ctx), tx(1, Seq(sa, sb, potBox(w, nft = a.id, coupons = 3L * w.coupon)), burn = Seq(pb.tokens.head)))
+      // One successor named by both.
+      no(borrower(ctx), tx(0, Seq(sa, pa, potNext(w, pb, w.coupon)), burn = b.tokens))
+      // Two first Pays cannot share a transaction: only the first input's id can be minted.
+      val b0 = secondBond(w)
+      no(borrower(ctx), tx(1, Seq(sa, paid(w, b0, h), pa, potBox(w, nft = a.id, asset = otherBondAsset)), ins = Nil, second = b0))
+    }
+  }
+
+  property("two bonds in one transaction: one records a breach while the other cures, on one oracle box; a cure naming the other bond's successor is refused") {
+    withCtx { ctx =>
+      val w = world(ctx)
+      val h = w.due(0) + 5
+      val a = at(w)
+      val b = inputAt(fiBox(w, last = 0L, deadline = h + 50L, tokens = Token(otherBondAsset, 2L) +: w.collateral), ctx, 1)
+      val cov = 8 -> covVar(w.covenant)
+      def tx(cureAt: Int): Tx = txAt(ctx, h, Seq(vars(a, Seq(6 -> int(0), cov)), vars(b, Seq(7 -> int(cureAt), cov)),
+        wallet(ctx, borrower(ctx), 6, h, borrowerFunds)), Seq(recorded(w, a, h, 0L), cured(w, b, h)), borrower(ctx).getAddress,
+        Seq(oracle(ctx, w.slump, h - 5)))
+      ok(borrower(ctx), tx(1))
+      no(borrower(ctx), tx(0))
     }
   }
 
@@ -1370,185 +1539,9 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
     }
   }
 
-  // ═══ COUPON VAULT ═════════════════════════════════════════════════════════
+  // ═══ BORROWER BOX AGE, COVENANT ASSET, RETURN BOX ═════════════════════════
 
-  property("coupon vault: the unit holder collects and keeps the unit; one transaction takes several coupons of one bond") {
-    withCtx { ctx =>
-      for (kind <- kinds) {
-        val w = world(ctx, kind)
-        val h = w.due(1)
-        val v0 = vaultIn(w, h - 10)
-        val v1 = vaultIn(w, h - 5, index = 2)
-        ok(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h)), h))
-        val both = ok(lender(ctx), collectTx(w, Seq(v0, v1), Seq(unit(ctx, h)), h))
-        both.getOutputsToSpend.get(0).getTokens.get(0).getId shouldBe bondAsset
-        println(s"FICOST|collect $kind, 2 coupons, key-held unit=${both.getCost}")
-        // A coupon of another bond does not ride along on this unit.
-        no(lender(ctx), collectTx(w, Seq(v0, vaultIn(w, h - 5, asset = otherBondAsset, index = 3)), Seq(unit(ctx, h)), h))
-      }
-    }
-  }
-
-  property("coupon vault: a 2-unit spend never collects, so a borrower spending the bond cannot take coupons back") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val h = w.due(1) - 10
-      val b = at(w, paid = 1L)
-      val v0 = vaultIn(w, h - 100)
-      ok(borrower(ctx), payTx(w, b, h))
-      // The same Pay, with the pool spent beside the bond: it must carry the pool forward, coupon on top.
-      no(borrower(ctx), payTx(w, b, h, extraIns = Seq(v0)))
-      ok(borrower(ctx), payTx(w, b, h, extraIns = Seq(v0), coupon = toppedPool(w, Seq(v0))))
-      // Isolated from the bond: a key box holding 2 units takes nothing; holding the 1 unit, it collects.
-      no(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h, amount = 2L)), h))
-      ok(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h)), h))
-      // A 2-unit spend the settlement vault itself accepts, its refresh (var 9, a box older than
-      // 525600 blocks), takes nothing from a pool: refused beside one that it does not re-create,
-      // accepted alone, beside one it re-creates whole, and beside one when the lender's key-held
-      // unit makes 3.
-      val rh = ctx.getHeight + 600000
-      val bv = inputAt(UTXO(scripts(ctx).vault, 5L * minBox, Seq(Token(bondAsset, 2L), Token(SigUSD, 800L)),
-        Seq(bytesValue(ErgoId.create("77" * 32).getBytes), ErgoValue.of(0.toByte)), Some(ctx.getHeight)), ctx, 31)
-        .withCtxVar(9.toByte, int(0))
-      val bvNext = bv.toUTXO.setCreationHeight(rh)
-      val old = vaultIn(w, rh - 50)
-      val fees = wallet(ctx, executor(ctx), 7, rh - 60)
-      no(executor(ctx), txAt(ctx, rh, Seq(bv, old, fees), Seq(bvNext), executor(ctx).getAddress))
-      ok(executor(ctx), txAt(ctx, rh, Seq(bv, fees), Seq(bvNext), executor(ctx).getAddress))
-      ok(executor(ctx), txAt(ctx, rh, Seq(bv, old, fees), Seq(bvNext, old.toUTXO.setCreationHeight(rh)), executor(ctx).getAddress))
-      ok(lender(ctx), txAt(ctx, rh, Seq(bv, old, unit(ctx, rh - 60)),
-        Seq(bvNext, UTXO(lenderTree(ctx), minBox, Seq(Token(bondAsset, 1L)))), lender(ctx).getAddress))
-    }
-  }
-
-  property("coupon vault: the unit may not burn alone; at the vault's claim all 3 burn and the coupon goes too") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val h = w.due(0) + grace
-      val v0 = vaultIn(w, h - 100)
-      no(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h)), h, outs = Seq(UTXO(lenderTree(ctx), minBox)),
-        burn = Seq(Token(bondAsset, 1L))))
-      val vault = spendOutput(ok(executor(ctx), fiLiquidateTx(w, at(w), h)), 0)
-      ok(lender(ctx), collectTx(w, Seq(vault, v0), Seq(unit(ctx, h)), h + 1, outs = Seq(UTXO(lenderTree(ctx), minBox)),
-        burn = Seq(Token(bondAsset, 3L))))
-    }
-  }
-
-  property("coupon vault: 3 units in and out (the borrower holds the unit and spends the bond) collects; burning the unit does not") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val h = w.due(1) - 10
-      val b = at(w, paid = 1L)
-      val v0 = vaultIn(w, h - 100)
-      val own = unit(ctx, h, holder = borrower(ctx))
-      // The borrower holding the unit collects the pool outright...
-      ok(borrower(ctx), collectTx(w, Seq(v0), Seq(own), h, by = borrower(ctx)))
-      // ...but a Pay that spends the pool must still carry it forward under the new coupon: the bond counts
-      // every pool input, whatever path the pool itself takes.
-      ok(borrower(ctx), payTx(w, b, h, extraIns = Seq(v0, own), coupon = toppedPool(w, Seq(v0))))
-      no(borrower(ctx), payTx(w, b, h, extraIns = Seq(v0, own)))
-      no(borrower(ctx), payTx(w, b, h, extraIns = Seq(v0, own), coupon = toppedPool(w, Seq(v0)),
-        burn = Seq(Token(bondAsset, 1L))))
-    }
-  }
-
-  property("coupon vault: another bond's unit, or another token, collects nothing") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val h = w.due(1)
-      val v0 = vaultIn(w, h - 10)
-      ok(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h)), h))
-      no(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h, asset = otherBondAsset)), h))
-      no(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h, asset = collateralToken)), h))
-      no(lender(ctx), collectTx(w, Seq(v0), Seq(wallet(ctx, lender(ctx), 8, h)), h, outs = Seq(UTXO(lenderTree(ctx), minBox))))
-      // A unit shown as a data input is not spent, so it counts for nothing.
-      no(lender(ctx), txAt(ctx, h, Seq(v0, wallet(ctx, lender(ctx), 8, h)), Seq(UTXO(lenderTree(ctx), minBox)),
-        lender(ctx).getAddress, data = Seq(unit(ctx, h))))
-    }
-  }
-
-  for (kind <- kinds) {
-    property(s"coupon vault ($kind): a paid coupon is never the borrower's; long after maturity only the unit holder collects it") {
-      withCtx { ctx =>
-        val w = world(ctx, kind)
-        val signed = ok(borrower(ctx), payTx(w, at(w), w.due(0) - 10))
-        val v0 = spendOutput(signed, 1)
-        v0.registers shouldBe poolRegs()
-        (0 +: LongAfter).map(w.maturity.toInt + _).foreach { h =>
-          withClue(s"height maturity + ${h - w.maturity}: ") {
-            // The borrower, spending an input at the borrower's script, cannot take it; nor can anyone else.
-            poolRefuses(borrower(ctx), w, v0)(p => takeTx(w, p, h))
-            poolRefuses(other(ctx), w, v0)(p => takeTx(w, p, h, by = other(ctx)))
-            // The holder of the unit still collects it.
-            ok(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h)), h))
-          }
-        }
-      }
-    }
-  }
-
-  property("coupon vault: a contract holding the unit is no key: anyone refunding an expired sale order takes no coupon") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val h = w.due(1)
-      val v0 = vaultIn(w, h - 10)
-      // The lender listed the unit on ZC_Standard_SaleOrder; it expired. Anyone may refund it.
-      val ask = inputAt(UTXO(exchange(ctx).token.saleOrder, 3000000L, Seq(Token(bondAsset, 1L)),
-        Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(1L, 1L, 1L, (h - 1).toLong)), Some(h - 100)), ctx, 9)
-        .withCtxVar(0.toByte, int(0))
-      val refund = UTXO(lenderTree(ctx), minBox, Seq(Token(bondAsset, 1L)), Seq(bytesValue(ask.id.getBytes)))
-      // The refund alone signs; with the coupon vault beside it, the coupon vault refuses: the unit's
-      // home is the sale order, and no output at that script carries the unit and the coupon.
-      ok(executor(ctx), txAt(ctx, h, Seq(ask, wallet(ctx, executor(ctx), 7, h)), Seq(refund), executor(ctx).getAddress))
-      no(executor(ctx), txAt(ctx, h, Seq(ask, v0, wallet(ctx, executor(ctx), 7, h)), Seq(refund), executor(ctx).getAddress))
-      // The cut opens nothing here: the refund pays the seller's script, and no output at the home's script holds
-      // the unit. The same refund signs beside the pool moved to the open pool (its contents to change): the pool
-      // refused it.
-      poolRefuses(executor(ctx), w, v0)(q => txAt(ctx, h, Seq(ask, q, wallet(ctx, executor(ctx), 7, h)), Seq(refund),
-        executor(ctx).getAddress))
-      // Back in the lender's key box, the unit collects the coupon.
-      ok(lender(ctx), collectTx(w, Seq(v0), Seq(unit(ctx, h)), h))
-    }
-  }
-
-  property("coupon vault: a unit held by a ZC fractional vault collects no token coupon; after the pull the coupon is stuck in its pool") {
-    withCtx { ctx =>
-      val w = world(ctx)
-      val n = 1000L
-      val pullFee = 2000000L
-      val share = ErgoId.create("cc" * 32)
-      val frac = inputAt(UTXO(scripts(ctx).fractionalVault, minBox + pullFee,
-        Seq(Token(share, n + 1L), Token(bondAsset, 1L)),
-        Seq(bytesValue(bondAsset.getBytes), longsValue(n, n, pullFee)), Some(ctx.getHeight)), ctx, 3)
-        .withCtxVar(0.toByte, int(0))
-      val missed = w.due(1) + grace
-      // The bond paid coupon 0, then missed coupon 1 and was liquidated.
-      val paidTx = ok(borrower(ctx), payTx(w, at(w), w.due(0) - 10))
-      val coupon0 = spendOutput(paidTx, 1)
-      val vault = spendOutput(ok(executor(ctx), fiLiquidateTx(w, spendOutput(paidTx, 0), missed)), 0)
-      val pulled = UTXO(scripts(ctx).fractionalVault, frac.value + vault.value - pullFee,
-        Token(share, n + 1L) +: vault.tokens.drop(1),
-        Seq(bytesValue(bondAsset.getBytes), longsValue(n, n, pullFee), vault.registers(1)))
-      // The pull with the coupon vault beside it is refused; without it, it signs.
-      no(executor(ctx), txAt(ctx, missed + 1, Seq(frac, vault, coupon0), Seq(pulled), executor(ctx).getAddress,
-        burn = Seq(Token(bondAsset, 3L))))
-      ok(executor(ctx), txAt(ctx, missed + 1, Seq(frac, vault), Seq(pulled), executor(ctx).getAddress,
-        burn = Seq(Token(bondAsset, 3L))))
-      // After the pull no unit exists: the pool has no collector. The borrower, the puller (the executor here)
-      // and the lender cannot take it, then or long after maturity.
-      (Seq(missed + 2) ++ LongAfter.map(w.maturity.toInt + _)).foreach { h =>
-        withClue(s"height $h: ") {
-          poolRefuses(borrower(ctx), w, coupon0)(p => takeTx(w, p, h))
-          poolRefuses(executor(ctx), w, coupon0)(p => takeTx(w, p, h, by = executor(ctx)))
-          poolRefuses(lender(ctx), w, coupon0)(p => takeTx(w, p, h, by = lender(ctx)))
-        }
-      }
-    }
-  }
-
-  // ═══ AUDIT FIXES ══════════════════════════════════════════════════════════
-
-  property("F-023: a borrower box 1051200 or more blocks old (open to storage rent) authorizes no Pay; one block younger pays") {
+  property("pay: a borrower box 1051200 or more blocks old (open to storage rent) authorizes no Pay; one block younger pays") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val base = world(ctx, kind)
@@ -1565,7 +1558,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
     }
   }
 
-  property("F-012: the covenant reads the repayment asset from the bond's R7: empty is ERG, SigUSD alone is SigUSD, anything else fails") {
+  property("covenant: it reads the repayment asset from the bond's R7: empty is ERG, SigUSD alone is SigUSD, anything else fails") {
     withCtx { ctx =>
       val w = world(ctx, TokenBond)
       val h = w.due(0) + 5
@@ -1576,16 +1569,16 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       no(executor(ctx), recordTx(w, withR7(Seq.empty), h, 0L))
       // R7 naming another asset: neither market, so the covenant fails on both paths.
       no(executor(ctx), recordTx(w, withR7(Seq(Token(collateralToken, 600L))), h, 0L))
-      val breached = fiIn(w, fiBox(w, last = 0L, deadline = h + 100L).withRegNum(7, Protocol.tokensValue(Seq(Token(collateralToken, 600L)))))
+      val breached = fiIn(w, fiBox(w, last = 0L, deadline = h + cureBlocks - 1L).withRegNum(7, Protocol.tokensValue(Seq(Token(collateralToken, 600L)))))
       no(borrower(ctx), cureTx(w, breached, h))
-      ok(borrower(ctx), cureTx(w, at(w, last = 0L, deadline = h + 100L), h))
+      ok(borrower(ctx), cureTx(w, at(w, last = 0L, deadline = h + cureBlocks - 1L), h))
     }
   }
 
   /** `u` with a 1000-byte R5 after its R4: the padding the payout rules refuse. */
   private def padR5(u: UTXO): UTXO = u.setRegs(u.registers.take(1) :+ bytesValue(Array.fill(1000)(7.toByte)): _*)
 
-  property("D return box: the repayment's collateral return is stamped within 999 blocks of HEIGHT and carries no R5") {
+  property("repay, return box: the repayment's collateral return is stamped within 999 blocks of HEIGHT and carries no R5") {
     withCtx { ctx =>
       for (kind <- kinds) {
         val w = world(ctx, kind)

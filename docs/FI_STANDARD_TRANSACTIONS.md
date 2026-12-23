@@ -1,186 +1,354 @@
-# FI Standard: mainnet transaction ledger
+# FI Standard transactions
 
-Every row is a real mainnet transaction, witnessed by the chain: a transaction counts
-as settled only when the node shows its distinguished input box spent by that
-transaction's id (not a tx-index lookup, not the runner's own output). Amounts are human units: ERG, and SigUSD where 100 raw units = 1.00 SigUSD.
+Every transaction the FI contracts accept: who sends it, what it does, and the boxes it needs.
+[FI_STANDARD.md](./FI_STANDARD.md) explains the design,
+[FI_STANDARD_PRICING.md](./FI_STANDARD_PRICING.md) has the price formulas, and
+[FI_STANDARD_OFFCHAIN.md](./FI_STANDARD_OFFCHAIN.md) has the timing rules and the checks to make before
+posting. Exact conditions are in the contracts under `contracts/bonds/fi/`. Posting an order, an offer or
+a share mint request is an ordinary payment to its script, so no contract checks it.
 
-- **Contracts:** the ten FI Standard contracts in `contracts/bonds/fi`, as committed with this file.
-- **Runner:** `src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/FiLive.scala`, one run per lifecycle (cycle, sale, shares, liquidate).
-  The recorded transactions were built by the runner as first published with these contracts, before it wrote
-  context variable 64 (script disclosure), so the recorded Record-breach transaction does not carry it.
-- **Node:** mainnet, appVersion `6.1.5-…-9f7482dd`. Storage fee 1,250,000 nanoERG/byte,
-  block version 4.
-- **Oracle (ERG/USD pool) at planning:** ~5.71e9 nanoERG per USD (1 ERG ≈ 0.175 USD).
+## How to read the tables
 
-## Wallets
+- **Inputs** are spent. **Read** lists data inputs: they are shown to the contracts and never spent.
+- **Outputs** are numbered. In a fill and in a share mint the contracts fix the positions. Elsewhere a
+  context variable names the output's index, or the contract searches for the box, and the order shown
+  is the one the builders use.
+- **Variables** are context variables, written `number: type, meaning`. "Index" means an output index
+  unless it says otherwise. Paths are chosen by which variables are present, so leave out the others.
+- The miner fee output, change, and the sender's own inputs are left out unless a contract depends on
+  them.
+- `X` is the bond asset: 3 units, whose id is the id of the order box the fill spent. `H` is `HEIGHT`.
+  "The coupon" and "the repayment" are nanoERG on an ERG bond and raw SigUSD on a SigUSD bond.
+- "The borrower's input" is any box at the borrower's script, created fewer than 1,051,200 blocks
+  before `H`. The same goes for an owner's input.
+- "Stamped" is an output's creation height, and the row gives the oldest one accepted. Stamp every output at
+  `H` unless a row says otherwise.
+- The oracle box is the ERG/USD oracle box holding the oracle NFT. Exactly one may be read.
 
-| Actor | Role | Address |
-|---|---|---|
-| Alice | Borrower | `9hgvrC28ALL1NYn2wpfoxLa96PK5ZWQE6uAqfnS8GifA3UfAh8s` |
-| Bob | Lender | `9h5TPn6PwtAD281KQ3MYNBB1xZGWNpz3hHt5m4cnAtBi8oAbtUw` |
-| Charlie | Keeper | `9gmqK6SXQ7j9K5B1QUMyrZntLD7uSVtx1MEuZL3NmDiKy19Dteo` |
-| David | Share holder | `9hSQnAxeDTnL52kSWLncsDdKSyxusL1MfyZXA1KHHtZ9detXJbP` |
-| Erin | Share holder / buyer | `9f6SPJRxkvzNXYbdzgH5AbxissSYJnHKr9eHBJ6kgsE9VVcEn3h` |
+The transactions are built in the test tree (`src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/`), in
+the `...SpecBase.scala` file named under each group. The current contracts have not been run on a node.
 
-SigUSD token id: `03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04`.
+## Making a loan
 
----
+Builders: `FiStandardMarketSpecBase.scala`, and `FiStandardPricingSpecBase.scala` for the priced order.
 
-## Part 1 — Funding transfers
+### Fill an order by hand
 
-Plain wallet-to-wallet sends to rebalance the five wallets so each covers the biggest
-single run. Built, signed, and inspected before sending; each spends only clean boxes
-(token-free for ERG, SigUSD-only for the SigUSD sends); change returns to the sender.
+A lender sends the principal to the borrower and receives the one circulating unit of `X`. The
+borrower's collateral moves into the bond with a fee reserve R9(0) of at least 100,000,000 nanoERG,
+paid by the lender. The expiry fee the borrower put in the order comes back with the principal.
 
-### F-1 · Bob → Alice, 8.000 ERG
+| | |
+|---|---|
+| Inputs | 0 `FI_Standard_Order`; the lender's box |
+| Read | The oracle box, if the order's fill guard reads one |
+| Outputs | 0 `(X, 1)` at the lender's script, R4 name, R5 description, R6 "0", stamped `H - 999` or later · 1 `FI_Standard_Bond` with `(X, 2)` and the collateral, stamped at its start R9(1), which is `H - 8` or later · 2 principal plus the expiry fee R4(5) at the borrower's script, R4 = order id, stamped `H - 999` or later |
+| Variables | Order: `1: Coll[Byte]`, fill guard bytes, when R8 names a guard |
 
-- **What was sent:** 8.000 ERG, to top Alice up for the ~11.2 ERG collateral peak.
-- **Transaction id:** `ea5b5b5b130e1e1b229786b7d099ef538291f7899ae9f945b68c532845380734`
-- **Distinguished input:** `a0965666…4525b8` (Bob) → **witness: SETTLED**, block 1,922,093.
-- **Inputs:** 2 boxes of Bob's, 7.9356 ERG + 1.4890 ERG = 9.4246 ERG, no tokens.
-- **Outputs:**
-  - `66d0b920…` → **Alice** 8.000 ERG
-  - `1c6bf28c…` → miner fee 0.001 ERG
-  - `4c8f63a0…` → **Bob** (change) 1.4236 ERG
+### Fill a priced order
 
-### F-2 · Alice → Bob, 0.15 SigUSD
+The same transaction for an `FI_Standard_PricedOrder`. The borrower fixed the debt and a yield, so the
+lender chooses the principal, and the pricing expression refuses less than that yield allows at `H`.
+The principal actually lent is written in the bond: R6(1) on an ERG bond, R7 on a SigUSD bond.
 
-- **What was sent:** 15 raw SigUSD units (0.15 SigUSD), toward Bob's 1.00 principal.
-- **Transaction id:** `1f651130c5dbdb32ab1f20e2514d58213980e3705b0bfd417f8fd39389210f16`
-- **Distinguished input:** `9f2a413a…6869f` (Alice) → **witness: SETTLED**, block 1,922,093.
-- **Inputs:** 1 box of Alice's, 0.101 ERG + 100 SigUSD units.
-- **Outputs:**
-  - `effe2490…` → **Bob** 0.001 ERG + 15 SigUSD units
-  - `ff24c09a…` → miner fee 0.001 ERG
-  - `7db8a285…` → **Alice** (change) 0.099 ERG + 85 SigUSD units
+| | |
+|---|---|
+| Inputs | 0 `FI_Standard_PricedOrder`; the lender's box |
+| Read | As above |
+| Outputs | As above |
+| Variables | Order: `1: Coll[Byte]`, fill guard bytes, when R8(1) names a guard · `2: Coll[Byte]`, pricing expression bytes |
 
-### F-3 · Alice → Bob, 0.50 SigUSD
+### Fill an order from a lend offer
 
-- **What was sent:** 50 raw SigUSD units (0.50 SigUSD), margin so Bob stays above the
-  1.00 principal through the shares run (which pays ~0.47 SigUSD out to David and Erin).
-- **Transaction id:** `03b913a50663daf8fe2b98a09c9de9b099353811875626b4fef29d21067e5889`
-- **Distinguished input:** `7db8a285…ae813` (Alice, the F-2 change box) → **witness: SETTLED**, block 1,922,095.
-- **Outputs (as signed):**
-  - → **Bob** 0.001 ERG + 50 SigUSD units
-  - → miner fee 0.001 ERG
-  - → **Alice** (change) 0.097 ERG + 35 SigUSD units
+A batcher matches either kind of order with an `FI_Standard_LendOffer`. The offer pays the principal,
+the new bond's fee reserve (exactly its R5(4)) and the batcher's fee; the rest stays in its
+continuation. The unit goes to the offer owner's script. On a SigUSD offer the fee is raw SigUSD, so
+the batcher adds a box with nanoERG for the miner fee.
 
-### F-4 · Erin → Bob, 0.40 SigUSD
+| | |
+|---|---|
+| Inputs | 0 the order; 1 the offer; on a SigUSD offer, the batcher's box |
+| Read | The oracle box, if the offer's policy or the order's guard reads one |
+| Outputs | 0 delivery: `(X, 1)` alone at the owner's script, R4 to R6 as in a fill by hand, R7 = offer id · 1 the bond · 2 principal plus the expiry fee, at the borrower's script · 3 the offer's continuation, R6 = policy hash followed by the spent offer's id, stamped `H - 999` or later. Outputs 0 to 2 are stamped as in a fill by hand |
+| Variables | Order: as in a fill by hand · Offer: `0: Int`, continuation index; `1: Coll[Byte]`, policy bytes; neither 2 nor 3 |
 
-- **What was sent:** 40 raw SigUSD units (0.40 SigUSD), so Bob stays above the 1.00
-  principal through the shares run even with liquidate pulled forward to today. Erin
-  keeps ~1.01 SigUSD, enough for her buyer role in the sale run.
-- **Transaction id:** `1a1c7b52453d070ec18cf7eb9df6739c263a4fb58b0012f78243ce5edcb63df5`
-- **Distinguished input:** `3a81d1f5…04daa` (Erin) → **witness: SETTLED**, block 1,922,121.
-- **Outputs:** Bob 0.001 ERG + 40 SigUSD · fee 0.001 ERG · Erin (change) 0.0196 ERG + 81 SigUSD.
+## Coupons
 
-**Funding result (after F-1 to F-3):** Alice ≈ 12.01 ERG / 0.38 SigUSD,
-Bob ≈ 3.12 ERG / 1.53 SigUSD; F-4 then added 0.40 SigUSD to Bob. Charlie, David, Erin already funded. Every wallet then
-covers the peak of each run.
+Builders: `payTx` and `potClaimTx` in `FiStandardSpecBase.scala`.
 
----
+### First Pay
 
-## Part 2 — Lifecycle runs
+The borrower pays the first coupon. This creates the bond's coupon pot, an `FI_Standard_CouponVault`
+box, and mints its NFT; from then on the bond's R4 holds the NFT id. The id is the id of the bond box
+being spent, so the bond must be the first input.
 
-Four runs, submitted one at a time: cycle, sale, shares, liquidate. The last four
-shares transactions (the pull and three claims) can only land 720 blocks after the
-settlement box's creation height, about a day after the rest.
+| | |
+|---|---|
+| Inputs | 0 the bond; the borrower's input |
+| Read | None |
+| Outputs | 0 the bond: R4 = pot NFT id, R9(3) = 1 · 1 the pot: `(NFT, 1)`, 1,000,000 nanoERG, and the coupon; R4 = `X`, R5 = 0, R6 = coupon token id, empty for ERG; stamped `H - 15` or later |
+| Variables | Bond: `4: Int`, bond successor index |
 
-Wherever a run needed a collateral policy (the lend offers of the sale and liquidate runs)
-or a fill guard (the covenant order of the cycle run), the runner supplied an always-true
-expression. FI_Standard_ERG_SigUSD_CollateralPolicy and FI_Standard_ERG_SigUSD_FillGuard
-have therefore not been run on mainnet; the offline suite covers them.
+### Later Pay
 
+The borrower adds the next coupon to the same pot. Coupons are paid in order, one per transaction.
+Whatever the lender has not collected stays in the pot.
 
-### Run order and what each proves
+| | |
+|---|---|
+| Inputs | 0 the bond; 1 the pot; the borrower's input |
+| Read | None |
+| Outputs | 0 the bond: R9(3) one higher · 1 the pot, one coupon larger, stamped `H - 15` or later |
+| Variables | Bond: `4: Int`, bond successor index |
 
-1. **cycle** — Alice posts an order and Bob fills it into a bond. Alice pays two coupons
-   (two Pays, the second topping up the first pool), Bob collects the pool, Charlie
-   records a breach, Alice cures it, Alice repays early and Bob burns the 3 units for the
-   settlement. Proves post / fill / pay / collect / record / cure / repay / burn.
-2. **shares** — Bob's unit is fractionalised into 1000 shares (300 sent to David, 200 to
-   Erin), the one coupon Alice pays is absorbed into the share vault, Alice repays early,
-   then after a ~720-block wait the settlement is pulled and David, Erin and Bob each
-   claim their share. Proves mint / absorb / pull / claim.
-3. **sale** — a bond unit is listed and bought through the lend offer's existing-bond
-   path. Proves the sale/ask route.
-4. **liquidate** — a bond misses a coupon, becomes liquidatable, Charlie liquidates it
-   and the 3 units are burned for the settlement. Proves default / liquidate / burn.
+### Claim
 
-### cycle — COMPLETE (9 tx, blocks 1,922,099–1,922,119)
+The holder of the circulating unit collects everything in the pot, at least 16 blocks after the pot was
+last spent. If the unit is in a public-key box, that key signs and the payout goes wherever the holder
+sends it. If the unit is at any other script, anyone may send the claim: the unit returns to the same
+script with the same R4 and the whole payout added, and the sender pays the miner fee.
 
-| # | Card | Actor | What the transaction did | Transaction id | Block | Witness |
-|---|---|---|---|---|---|---|
-| 1 | 1 | Alice | posts the FI order (collateral + expiry fee) | `978aca36b2240bd55bb1025c0fc0844370c83f6b0e0a2e88fd0c7117841729ac` | 1922099 | SETTLED |
-| 2 | 2a | Bob | fills the order directly: mints 3 units, creates the bond | `561edfabd61de97ecfad6e405cad9b920e292fbf25ea09cd89181903a23ab90a` | 1922100 | SETTLED |
-| 3 | 3a | Alice | pays coupon 0 into a pool | `da1756f538aefef535e8a33f381e69b74d264426e60e56c7dc3a76c43b14ea46` | 1922102 | SETTLED |
-| 4 | 3b | Alice | pays coupon 1, topping up the same pool | `cd3db57949dd0eed73906eaac4afb51d2590f75d2793f9144b14cb29018cdfa9` | 1922109 | SETTLED |
-| 5 | 4 | Bob | collects the coupon pool with the bond unit (10 raw SigUSD) | `29777dbb80dcc8b3b1fbffb8d859214c364db4019aa62201933188879891004d` | 1922111 | SETTLED |
-| 6 | 5 | Charlie | records a breach at checkpoint 0, keeping the record bounty | `9c06cccda408c53ac956171a7d10907da38ab1f2623441feb6a81c3230e15a89` | 1922113 | SETTLED |
-| 7 | 6 | Alice | cures the breach, adding 5.4743 ERG of collateral | `4ceb6118a0a305a8ea7fdf5da87551a8d172240d731a5cdfbeb02a7f88433de5` | 1922116 | SETTLED |
-| 8 | 8 | Alice | repays early; the bond settles | `c700c71608db1861c8ce2ebf911337a13549afddf7cf8e4abe398d1338f27dc0` | 1922117 | SETTLED |
-| 9 | 9 | Bob | burns the 3 units for the settlement | `0d5cf9eaeedc76b72a99d03ff2c99fab60377fe9f56c780ed91ca308a7bf1163` | 1922119 | SETTLED |
+| | |
+|---|---|
+| Inputs | 0 the pot; 1 the box holding `(X, 1)` |
+| Read | The bond |
+| Outputs | 0 the pot: its NFT alone and 1,000,000 nanoERG, R5 = the bond's R9(3), stamped `H - 15` or later · 1 the unit, with or beside the payout |
+| Variables | Pot: none. The unit's box: whatever its own script needs |
 
-All 9 witnessed SETTLED by spent-input. This run exercised the covenant breach, the
-Record bounty and the Cure on mainnet.
+## Covenant and collateral
 
+Builders: `recordTx`, `cureTx` and `recollatTx` in `FiStandardSpecBase.scala`. If a transaction in this
+group also spends the pot, it must re-create the pot whole, stamped `H - 15` or later.
 
-### shares — COMPLETE (12 tx, blocks 1,922,136–1,922,873)
+### Record breach
 
-| # | Card | Actor | What the transaction did | Transaction id | Block | Witness |
-|---|---|---|---|---|---|---|
-| 1 | 1 | Alice | posts the FI order | `5a637e43e226f2d4506c213d361ff6e9581328cf5d20e8274e90e93fcc09e95b` | 1922136 | SETTLED |
-| 2 | 2a | Bob | fills the order directly | `aba5b4642be1167e2918eb373e0e3f867eca182a04ee9a3c9305a5e4588a1c19` | 1922137 | SETTLED |
-| 3 | 12 | Bob | requests the FI share mint (1000 shares) | `b79352a1cc180f1636556f8a662597b41626daac32758a9a83570b955b2abf5e` | 1922139 | SETTLED |
-| 4 | 12 | Charlie | runs the share mint | `bb027abaa0e033894ccd0fbdb1d513596cf1b7f151396677f4127a9a5018272b` | 1922140 | SETTLED |
-| 5 | - | Bob | sends 300 shares to David and 200 to Erin | `8277e45d19d4e95232d004c8aa477ce96a9786ecd0b36e07c2374a93c272f925` | 1922141 | SETTLED |
-| 6 | 3a | Alice | pays coupon 0 (5 raw SigUSD) | `34f991791c2c31db0fe0aab58f29215002be06490891435adb2e4a890b2a48b5` | 1922143 | SETTLED |
-| 7 | 13 | Charlie | absorbs the coupon box into the share vault, keeping 1/200 (0 raw SigUSD, 5000 nanoERG) | `8f465db38331cd180b1085db340afc3792daff65d0ca2c47650f0ca460a9b4ae` | 1922145 | SETTLED |
-| 8 | 8 | Alice | repays early; the bond settles | `8134c16ce02bc3fd11b6994ee82b6521f91824fbff22027478e91dfe1187fee9` | 1922147 | SETTLED |
-| 9 | 14 | Charlie | pulls the settlement into the share vault, keeping the pull fee | `7ae1c6dd619d49b6b1872feccc163a1829f2e9e3815565d6a8faa6a9b813b85e` | 1922866 | SETTLED |
-| 10 | 15 | David | claims with 300 shares | `dc237bd5efeed11d600334784877c1d19bd9874097edf3d5e5b55706330b9885` | 1922867 | SETTLED |
-| 11 | 15 | Erin | claims with 200 shares | `e1396ec44417d9f107d6060bc3f05d4e490be69427166eda1fb39fb57b102588` | 1922869 | SETTLED |
-| 12 | 15 | Bob | claims the rest with his 500 shares, burning the reserve | `8681c9d38be7560d67d102262ef474e32ee4f13bcd641d90c4bd008d705e60ad` | 1922873 | SETTLED |
+Anyone shows, at a coupon checkpoint, that the collateral is below the covenant ratio at the oracle
+price. The bond records the checkpoint and a cure deadline. The sender may keep up to 500,000,000
+nanoERG of the bond's collateral, and the bond must keep R9(0) + 1,000,000 nanoERG.
 
-All 12 witnessed SETTLED by spent-input. The settlement box carries creation height
-1,922,145, so the pull opened 720 blocks later, at height 1,922,865; the pull and the
-three claims landed in the blocks after it. This run exercised the share mint, the
-coupon absorb, the pull and the pro-rata claims on mainnet.
+| | |
+|---|---|
+| Inputs | 0 the bond; the sender's box |
+| Read | The oracle box |
+| Outputs | 0 the bond: R9(4) = checkpoint, R9(5) = deadline, from `H + R6(13)` to `H + R6(13) + 15` |
+| Variables | Bond: `6: Int`, bond successor index; `8: Coll[Byte]`, covenant bytes |
 
-### sale — COMPLETE (8 tx, blocks 1,922,122–1,922,134)
+### Cure
 
-| # | Card | Actor | What the transaction did | Transaction id | Block | Witness |
-|---|---|---|---|---|---|---|
-| 1 | 1 | Alice | posts the FI order | `c89222987dcec228359a520c02cf766f83b66560f2a61b1e7c45ce081ba95afb` | 1922122 | SETTLED |
-| 2 | 2a | Erin | fills the order directly: a bond, and Erin holds the unit | `5b9fe22ec54b3813249817ef6eda10aa701000d5e5e2dd931ad16472b31f8f49` | 1922124 | SETTLED |
-| 3 | - | Erin | lists her unit in a ZC sale order at the principal | `cc1a39b665290946211a56d8a7d8063d798ed1044dde60c48fff6b25f02bc4ca` | 1922125 | SETTLED |
-| 4 | - | Bob | posts an FI lend offer for the principal | `dca428e52030fd5ad3f37ba0bc612ae4c91df918b70f49bb92f616a306327b3b` | 1922127 | SETTLED |
-| 5 | 16 | Charlie | matches Bob's offer against Erin's sale order (existing-bond buy) | `493bf2aa96f1bd7804b90a4fd36a5b13bdc00614246df0a5a70903db97976f3b` | 1922129 | SETTLED |
-| 6 | 8 | Alice | repays early; the bond settles | `3c3b8c1ff6ec630448dac565516fee60138fa8103445dde55e6b51db993e9fa7` | 1922130 | SETTLED |
-| 7 | 9 | Bob | burns the 3 units for the settlement | `d347e982b6dd98baf19be14d30d9a5c8838214c0019b6b74a7760b34812349b8` | 1922132 | SETTLED |
-| 8 | - | Bob | cancels the unfilled remainder of his offer | `129ca086740f5882475a2eff590688f079b56e071264250ef91b09e7d35c5a2e` | 1922134 | SETTLED |
+The borrower adds enough collateral to meet the ratio again, before the deadline and no earlier than
+the block after the record. The breach is cleared: R9(5) goes back to 0.
 
-All 8 witnessed SETTLED by spent-input. This run exercised the existing-bond purchase
-through the lend offer and the offer cancel path on mainnet.
+| | |
+|---|---|
+| Inputs | 0 the bond; the borrower's input |
+| Read | The oracle box |
+| Outputs | 0 the bond with more collateral, R9(5) = 0 |
+| Variables | Bond: `7: Int`, bond successor index; `8: Coll[Byte]`, covenant bytes |
 
+### Recollateralize
 
-### liquidate — COMPLETE (6 tx, blocks 1,922,148–1,922,196)
+The borrower adds collateral while the bond cannot be liquidated, at least 60 blocks after the start or
+the last such top-up. No price is read, and an open breach stays open. The amounts already held may grow;
+the only new token allowed is the repayment token.
 
-| # | Card | Actor | What the transaction did | Transaction id | Block | Witness |
-|---|---|---|---|---|---|---|
-| 1 | - | Bob | posts an FI lend offer for the principal | `54c375afce84ee2c1c6419476ca5948b81f2a71ba083d811be543e55759f6989` | 1922148 | SETTLED |
-| 2 | 1 | Alice | posts the FI order | `215c5ddb6842b38297358219d5730932e6f33f07b8eb29274be6fceb1b3fba45` | 1922151 | SETTLED |
-| 3 | 2b | Charlie | fills the order from Bob's lend offer, keeping the fill fee | `f33fb3daf4428999f60decff9302ebdb645270cf87a07438ae8e8c01bb7c5356` | 1922152 | SETTLED |
-| 4 | 7 | Charlie | liquidates from coupon 0's miss height (1,922,190), keeping the reserve | `414e6f4b99888b6da2f16b57280e4d9f7e44b0de5308f7bf855efa02705fd96f` | 1922192 | SETTLED |
-| 5 | 9 | Bob | burns the 3 units for the settlement | `2d951d613c2997adb2a8729a3f2ace7f717e0134a13f0dfe7ba0cb5e9c0fd5d0` | 1922194 | SETTLED |
-| 6 | - | Bob | cancels what is left of his offer | `698303f80e1b380d044763d16c7ea203bea33b54fbcd734822e79ff6e38a68cb` | 1922196 | SETTLED |
+| | |
+|---|---|
+| Inputs | 0 the bond; the borrower's input |
+| Read | None |
+| Outputs | 0 the bond with more collateral, R9(6) = a height in `[H - 15, H]` |
+| Variables | Bond: `3: Int`, bond successor index |
 
-All 6 witnessed SETTLED by spent-input. Alice paid no coupon; the runner waited to
-the miss height and Charlie liquidated. This run exercised a bond filled from a lend
-offer, the default and the liquidation on mainnet.
+## Ending a bond
 
----
+Builders: `fiRepayTx`, `fiLiquidateTx` and `burnUnitsTx` in `FiStandardSpecBase.scala`.
 
-*Witness method: `GET /blockchain/box/byId/{inputBoxId}` → `spentTransactionId` equals our
-txid = SETTLED; another id = SUPERSEDED; `null` + absent from mempool + node refuses
-rebroadcast = DEAD. A bare 404 is "unknown", never "unspent".*
+A bond that has paid a coupon settles together with its pot: the pot's content goes into the settlement
+and its NFT is burned. This is required while `H < start + 1,000,000`; from there on the bond can settle
+without the pot, but builders should always bring it.
+
+### Repayment
+
+Anyone repays the debt R6(0) and the interest accrued since the last paid coupon. The settlement holds
+that, the fee reserve and the pot's content; the collateral returns to the borrower. With the borrower's
+input present, the repayment may be taken out of collateral held in the repayment asset. A bond with
+call protection refuses this until `start + R6(15)`.
+
+| | |
+|---|---|
+| Inputs | 0 the bond; 1 the pot, once a coupon has been paid; the payer's box |
+| Read | None |
+| Outputs | 0 settlement at `ZC_Standard_BondVault`: `(X, 2)`, R6(0) and the accrued interest, R9(0) nanoERG, on a SigUSD bond at least R6(2) nanoERG more, and the pot's content; R4 = bond id, R5: Byte = 0, stamped `H - 15` or later · 1 the collateral at the borrower's script, R4 = bond id, stamped `H - 999` or later |
+| Variables | Bond: `1: Int`, settlement index; `2: Int`, return index; no 0 |
+
+### Breach exit under call protection
+
+While call protection runs and a breach is open, the bond can be repaid until the cure deadline. The
+price is then R6(0) plus every unpaid coupon in full. No oracle is read. The boxes and variables are
+those of a repayment.
+
+### Liquidation
+
+Anyone settles a bond that has matured, missed a coupon, or reached a cure deadline. All the collateral
+goes to the unit holder's settlement. The sender keeps the fee reserve R9(0), at least 100,000,000
+nanoERG, and pays the miner fee from it.
+
+| | |
+|---|---|
+| Inputs | 0 the bond; 1 the pot, once a coupon has been paid |
+| Read | None |
+| Outputs | 0 settlement at `ZC_Standard_BondVault`: `(X, 2)`, the collateral, the bond's nanoERG less R9(0), and the pot's content; R4 = bond id, R5: Byte = 1, stamped `H - 15` or later |
+| Variables | Bond: `0: Coll[Byte]`, liquidation expression bytes; `1: Int`, settlement index |
+
+### Settlement payout
+
+The unit holder burns all 3 units of `X` and takes everything in the settlement, including coupons that
+were never collected. It opens in the block the settlement is created.
+
+| | |
+|---|---|
+| Inputs | 0 the settlement; 1 the box holding `(X, 1)` |
+| Read | None |
+| Outputs | Free; no output holds `X` |
+| Variables | None |
+
+## Resale
+
+Builders: `askBox`, `buy` and `offerBuys` in `FiStandardPricingSpecBase.scala`; `saleBox` and `buyTx` in
+`FiStandardMarketSpecBase.scala`.
+
+### List a unit
+
+The seller sends the unit to an ask. `ZC_Standard_SaleOrder` asks a fixed price.
+`ZC_Standard_PricedAsk` with `FI_Standard_AccruedAsk_Pricing` asks a clean price, and adds the accrued
+coupon and the uncollected coupons when it sells. No contract runs, so everything depends on the box
+being written correctly.
+
+| | |
+|---|---|
+| Inputs | The seller's box holding `(X, 1)` |
+| Read | None |
+| Outputs | 0 the ask with `(X, 1)`. R4 = seller's script hash. Sale order: R5 = (price, 1, 1, expiry). Priced ask: R5 = (clean price, 1, 1, expiry, bond maturity), R6 = pricing hash, R7 = empty `Coll[Byte]` |
+| Variables | None |
+
+### Buy from an ask
+
+Anyone pays the seller and takes the unit. Uncollected coupons stay in the pot and now belong to the
+buyer. The priced ask refuses to sell while a breach is open or the bond can be liquidated.
+
+| | |
+|---|---|
+| Inputs | 0 the ask; the buyer's box |
+| Read | Sale order: none. Priced ask: the bond, and the pot once a coupon has been paid |
+| Outputs | 0 payment at the seller's script, R4 = ask id, R5: Long = 1, stamped `H - 999` or later for `FI_Standard_AccruedAsk_Pricing` · 1 the unit, wherever the buyer wants it |
+| Variables | Ask: `0: Int`, payment index; no 1, since the whole unit is sold · Priced ask also `2: Coll[Byte]`, pricing expression bytes |
+
+### Buy with a lend offer
+
+A batcher uses an offer to buy the unit of an existing bond from an ask. The offer checks the bond and
+the order box it came from, whose serialized bytes the batcher supplies. The owner of the offer cannot
+be the seller.
+
+| | |
+|---|---|
+| Inputs | 0 the ask; 1 the offer; on a SigUSD offer, the batcher's box |
+| Read | The bond; the oracle box, if the policy reads one; the pot, if a priced ask needs it |
+| Outputs | 0 payment, as in a purchase by hand · 1 delivery: `(X, 1)` alone at the owner's script, R4 = empty `Coll[Byte]`, R7 = offer id, stamped `H - 999` or later · 2 the offer's continuation, R6 = policy hash followed by the spent offer's id, stamped `H - 999` or later |
+| Variables | Ask: as in a purchase by hand · Offer: `0: Int`, continuation index; `1: Coll[Byte]`, policy bytes; `2: Int`, **input** index of the ask; `3: Int`, **data-input** index of the bond; `4: Coll[Byte]`, serialized order box; `5: Int`, delivery index; `7: Int`, payment index |
+
+## Shares
+
+Builders: `FiStandardSharesSpecBase.scala`. `S` is the share token; its id is the id of the mint request
+box.
+
+### Request and mint
+
+The unit holder posts a request naming the share count `N` and two fees, and anyone completes it. The
+sender keeps the mint fee R8(2), at least 2,000,000 nanoERG, and pays the miner fee from it. The vault
+starts with 1,000,000 nanoERG and the pull fee.
+
+| | |
+|---|---|
+| Inputs | 0 the `FI_Standard_FractionalMint` request: `(X, 1)`, R7 = owner's script hash, R8 = (`N`, pull fee, mint fee), R9 = the share's name, description and decimals |
+| Read | None |
+| Outputs | 0 `(S, N)` at the owner's script, R4 to R6 = the three items of R9 · 1 `FI_Standard_FractionalVault`: `(S, N + 1)`, `(X, 1)`; R4 = `X`, R5 = (`N`, `N`, pull fee). Both are stamped `H - 1000` or later |
+| Variables | None |
+
+### Absorb
+
+Anyone moves the pot's coupons into the share vault while the bond is live. It follows the timing of a
+claim. The sender pays the miner fee and keeps nothing.
+
+| | |
+|---|---|
+| Inputs | 0 the share vault; 1 the pot; the sender's box |
+| Read | The bond |
+| Outputs | 0 the share vault with the coupons added, stamped `H - 999` or later · 1 the pot: its NFT alone and 1,000,000 nanoERG, R5 = the bond's R9(3), stamped `H - 15` or later |
+| Variables | Share vault: `0: Int`, vault successor index |
+
+### Pull
+
+Once the bond has settled, anyone burns the 3 units of `X` and moves the settlement into the share
+vault. The sender keeps the pull fee R5(2), at least 100,000,000 nanoERG, and pays the miner fee from it.
+
+| | |
+|---|---|
+| Inputs | 0 the share vault; 1 the settlement |
+| Read | None |
+| Outputs | 0 the share vault with the proceeds: `(S, N + 1)`, then the repayment token (coupons and proceeds in one entry), then the other tokens in the settlement's order; R6: Byte = the settlement's R5; stamped `H - 999` or later |
+| Variables | Share vault: `0: Int`, vault successor index |
+
+### Claim with shares
+
+After the pull, a holder burns shares and takes that part of every asset in the vault, rounded down.
+Whoever burns all the shares still outstanding takes everything left. That last form also works before
+the pull, and then returns the unit of `X` and the coupons absorbed so far.
+
+| | |
+|---|---|
+| Inputs | 0 the share vault; 1 the holder's box with `S`; the holder's box for the miner fee |
+| Read | None |
+| Outputs | 0 the payout, R4 = vault id · 1 the share vault, R5(1) lower by the shares burned, stamped `H - 999` or later; absent in the last claim, which also burns the vault's `N + 1` |
+| Variables | Share vault: `1: Int`, payout index; and `0: Int`, vault successor index, unless it is the last claim |
+
+## Cancel, expiry refund, refresh
+
+### Cancel
+
+The owner takes an unfilled box back at any height by spending one of their own boxes beside it. For an
+order, an offer and a share mint request, `cancelTx` in `FiStandardSpecBase.scala` builds it.
+
+| Box | Inputs | Outputs | Variables |
+|---|---|---|---|
+| Order, priced order, lend offer, share mint request | 0 the box; 1 the owner's input, which pays the miner fee | 0 the whole box, value and tokens, at the owner's script, R4 = box id, no R5, stamped `H - 999` or later | `0: Int`, refund index |
+| Sale order, priced ask | 0 the ask; 1 the seller's input | The unit, back to the seller | None |
+
+### Expiry refund
+
+From the expiry height on, anyone may send the box back to its owner and keep the fee. A share mint
+request has no expiry; only its owner can take it back. These are built inside
+`FiStandardOrderSpec.scala`, `FiStandardPricedOrderTermsSpec.scala`, `FiStandardLendOfferSpec.scala` and
+`FiStandardAccruedAskSpec.scala`.
+
+| Box | Opens at | Output 0 | Sender keeps |
+|---|---|---|---|
+| Order, priced order | R4(4) | All tokens at the borrower's script, R4 = box id, no R5, stamped `H - 999` or later | At most R4(5) nanoERG |
+| Lend offer | R5(6) | All tokens at the owner's script, R4 = box id, no R5, stamped `H - 999` or later | At most R5(3) nanoERG; nothing if that would leave less than 1,000,000 nanoERG |
+| Sale order, priced ask | R5(3) | The unit at the seller's script, R4 = ask id | What is above 1,000,000 nanoERG |
+
+The box is input 0 and carries `0: Int`, the refund index. Nothing is read.
+
+### Refresh
+
+A box more than 525,600 blocks old can be re-created unchanged by anyone, so that it never reaches the
+storage-rent age. `refreshTx` in `FiStandardSpecBase.scala` builds the bond's; the others are built inside
+`FiStandardSharesSpec.scala` and `FiStandardPotHomeSpec.scala`. The coupon pot has no refresh of its own:
+every spend gives it a new creation height, and a bond's refresh can carry it along.
+
+| Box | Sender keeps at most | Value never taken below | Successor's creation height |
+|---|---|---|---|
+| Bond | 0 nanoERG before maturity, 10,000,000 nanoERG from maturity on | R9(0) + 1,000,000 nanoERG | `H - 999` to `H - 60` |
+| Share vault | 10,000,000 nanoERG | 1,000,000 nanoERG, plus the pull fee while it holds the unit | `H - 999` to `H` |
+| Settlement (`ZC_Standard_BondVault`) | 10,000,000 nanoERG | 1,000,000 nanoERG | `H - 999` to `H` |
+
+Input 0 is the box, carrying `9: Int`, the successor index. Another box of the sender pays the miner fee.
+Output 0 is the successor. Nothing is read.

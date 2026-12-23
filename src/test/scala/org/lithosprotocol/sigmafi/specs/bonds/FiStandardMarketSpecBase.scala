@@ -9,18 +9,23 @@ import sigma.Colls
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
 /**
- * FI_Standard_Order, FI_Standard_LendOffer, FI_Standard_ERG_SigUSD_CollateralPolicy and
- * FI_Standard_ERG_SigUSD_FillGuard, compiled from their files per repayment asset against the FI bonds of
- * [[FiStandardSpecBase]]: the order pins its market's FI bond tree, the offer that order and bond, the
- * policy FI_Standard_Liquidation; the guard pins only its asset.
+ * FI_Standard_Order, FI_Standard_PricedOrder, FI_Standard_LendOffer, FI_Standard_ERG_SigUSD_CollateralPolicy,
+ * FI_Standard_ERG_SigUSD_FillGuard and the two pricing expressions, compiled from their files per repayment
+ * asset against the FI bonds of [[FiStandardSpecBase]]: the orders pin their market's FI bond tree, the offer
+ * both orders and the bond, the policy FI_Standard_Liquidation, the ask's pricing the bond and the coupon pot;
+ * the priced order also pins its market's yield expression, which itself pins only its asset. The guard pins nothing.
  */
 object FiStandardMarketSpecBase {
   val OrderPath = "bonds/fi/P2P/FI_Standard_Order"
+  val PricedOrderPath = "bonds/fi/P2P/FI_Standard_PricedOrder"
+  val AccruedAskPath = "bonds/fi/policies/FI_Standard_AccruedAsk_Pricing"
+  val YieldOrderPath = "bonds/fi/policies/FI_Standard_YieldOrder_Pricing"
   val OfferPath = "bonds/fi/P2P/FI_Standard_LendOffer"
   val PolicyPath = "bonds/fi/policies/FI_Standard_ERG_SigUSD_CollateralPolicy"
   val GuardPath = "bonds/fi/policies/FI_Standard_ERG_SigUSD_FillGuard"
 
-  case class Market(order: Contract, offer: Contract, policy: Contract, guard: Contract)
+  case class Market(order: Contract, offer: Contract, policy: Contract, guard: Contract,
+                    pricedOrder: Contract, accruedAsk: Contract, yieldOrder: Contract)
 
   /** `swappedBond`: the ERG FI bond tree compiled with another covenant expression, which no order pins. */
   case class Markets(erg: Market, token: Market, swappedBond: Contract)
@@ -32,13 +37,27 @@ object FiStandardMarketSpecBase {
    * FI_Standard_Liquidation as the only liquidation expression an order may name.
    */
   def orderFor(ctx: BlockchainContext, bond: Contract, token: Array[Byte], edits: (String, String)*): Contract =
+    orderAt(ctx, OrderPath, bond, token, edits)
+
+  /** The priced FI order, as `orderFor`, pinning the yield expression of the same repayment asset. */
+  def pricedOrderFor(ctx: BlockchainContext, bond: Contract, token: Array[Byte], edits: (String, String)*): Contract =
+    orderAt(ctx, PricedOrderPath, bond, token, edits, "CONST_PRICING_HASH" -> Colls.fromArray(yieldOrderFor(ctx, token).hashedValueBytes))
+
+  private def orderAt(ctx: BlockchainContext, path: String, bond: Contract, token: Array[Byte],
+                      edits: Seq[(String, String)], more: (String, Any)*): Contract =
     FiStandardSpecBase.synchronized {
-      Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.create()
+      val constants = more.foldLeft(ConstantsBuilder.create()
         .item("CONST_BOND_HASH", Colls.fromArray(bond.hashedPropBytes))
         .item("CONST_REPAYMENT_TOKEN", Colls.fromArray(token))
-        .item("CONST_LIQUIDATION_HASH", Colls.fromArray(FiStandardSpecBase.compiled(ctx).payout.hashedValueBytes)).build(),
-        FiStandardSpecBase.edited(ScriptGenerator.mkScript(OrderPath), edits)))
+        .item("CONST_LIQUIDATION_HASH", Colls.fromArray(FiStandardSpecBase.compiled(ctx).payout.hashedValueBytes))) {
+        case (b, (k, v)) => b.item(k, v) }.build()
+      Contract.fromErgoContract(ctx.compileContract(constants, FiStandardSpecBase.edited(ScriptGenerator.mkScript(path), edits)))
     }
+
+  /** The yield expression of a priced order for the repayment asset `token`, compiled from its file with `edits` applied. */
+  def yieldOrderFor(ctx: BlockchainContext, token: Array[Byte], edits: (String, String)*): Contract =
+    FiStandardSpecBase.variant(ctx, s"yield order|${token.isEmpty}",
+      FiStandardSpecBase.edited(ScriptGenerator.mkScript(YieldOrderPath), edits), "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(token))
 
   /** The FI collateral policy for the repayment asset `token`, compiled from its file with `edits` applied. */
   def policyFor(ctx: BlockchainContext, token: Array[Byte], edits: (String, String)*): Contract =
@@ -55,14 +74,16 @@ object FiStandardMarketSpecBase {
     if (token.isEmpty) s.ergMint else s.mint
   }
 
-  /** The FI lend offer compiled from its file with `edits` applied, pinning `order`, `bond` and its market's share mint. */
+  /** The FI lend offer compiled from its file with `edits` applied, pinning `order`, the priced order of `bond`, `bond` and its market's share mint. */
   def offerFor(ctx: BlockchainContext, token: Array[Byte], order: Contract, bond: Contract,
                edits: (String, String)*): Contract = {
     val mint = mintOf(ctx, token)
+    val priced = pricedOrderFor(ctx, bond, token)
     FiStandardSpecBase.synchronized {
       Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.create()
         .item("CONST_REPAYMENT_TOKEN", Colls.fromArray(token))
         .item("CONST_ORDER_HASH", Colls.fromArray(order.hashedPropBytes))
+        .item("CONST_PRICED_ORDER_HASH", Colls.fromArray(priced.hashedPropBytes))
         .item("CONST_BOND_HASH", Colls.fromArray(bond.hashedPropBytes))
         .item("CONST_MINT_HASH", Colls.fromArray(mint.hashedPropBytes)).build(),
         FiStandardSpecBase.edited(ScriptGenerator.mkScript(OfferPath), edits)))
@@ -86,7 +107,11 @@ object FiStandardMarketSpecBase {
           build(PolicyPath, "CONST_REPAYMENT_TOKEN" -> asset,
             "CONST_LIQUIDATION_HASH" -> Colls.fromArray(f.payout.hashedValueBytes)),
           // The guard reads the repayment asset from the new bond's R7: no constant, one guard for both markets.
-          build(GuardPath))
+          build(GuardPath),
+          pricedOrderFor(ctx, bond, token),
+          build(AccruedAskPath, "CONST_REPAYMENT_TOKEN" -> asset, "CONST_BOND_HASH" -> hash(bond),
+            "CONST_COUPON_VAULT_HASH" -> hash(f.couponVault)),
+          yieldOrderFor(ctx, token))
       }
       val swapped = build(FiStandardSpecBase.BondPath,
         "CONST_VAULT_HASH" -> Colls.fromArray(ZcStandardSpecBase.scripts(ctx).vault.hashedPropBytes),
@@ -96,6 +121,7 @@ object FiStandardMarketSpecBase {
         "CONST_RECORD_BOUNTY" -> FiStandardSpecBase.RecordBounty)
       val m = Markets(market(Array.emptyByteArray, f.ergBond), market(ZcStandardSpecBase.SigUSD.getBytes, f.tokenBond), swapped)
       Seq(m.erg.order -> "FI Order ERG", m.token.order -> "FI Order SigUSD",
+        m.erg.pricedOrder -> "FI PricedOrder ERG", m.token.pricedOrder -> "FI PricedOrder SigUSD",
         m.erg.offer -> "FI LendOffer ERG", m.token.offer -> "FI LendOffer SigUSD")
         .foreach { case (c, n) => specs.harness.ContractSpecBase.nameScript(c, n) }
       cache = Some(m)
@@ -113,6 +139,12 @@ object FiStandardMarketSpecBase {
 trait FiStandardMarketSpecBase extends FiStandardSpecBase {
   import BondSpecBase._
   import ZcStandardSpecBase._
+
+  // The least terms a covenant order fills with: a grace of 240 blocks, so a period of 240, and an oracle age of 60.
+  override protected val firstOffset: Int = 240
+  override protected val period: Int = 240
+  override protected val grace: Int = 240
+  override protected val maxAge: Int = 60
 
   protected def mk(ctx: BlockchainContext): FiStandardMarketSpecBase.Markets = FiStandardMarketSpecBase.compiled(ctx)
   protected def fiMarket(w: W): FiStandardMarketSpecBase.Market = if (w.erg) mk(w.ctx).erg else mk(w.ctx).token
@@ -209,6 +241,9 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
       if (height < 0) fillHeight(w) else height, named)
   }
 
+  /** A priced order's R9 whose yield is so high that any principal meets it: what is refused is refused by the order itself. */
+  protected val anyPrice: Seq[Long] = Seq(0L, 1000000000000000L, 1L, 1000000000000000L)
+
   /** The order input, carrying the fill guard in var 1 when its R8 names one (or `ran` when given). */
   protected def orderInput(f: FiFill, ran: Contract = null): InputUTXO =
     if (ran != null) f.orderIn.withCtxVar(1.toByte, liqVar(ran))
@@ -229,12 +264,16 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
   protected val ergCapital: Long = 20L * Parameters.OneErg
   protected val tokenCapital: Long = 1000L
 
-  /** The offer's R5, the ZC layout. `expiry` < 0 means 5000 blocks above the mocked height. */
+  /**
+   * The offer's R5. `expiry` < 0 means 5000 blocks above the mocked height. `rewardBudget` is raw SigUSD out of a token
+   * offer's capital: 2 in 1000 pays the batcher 1 raw SigUSD on every loan of 500 to 999. `batcherFee` is the ERG offer's
+   * fee and either market's refund fee, nanoERG. `discount` is R5(9), `protection` R5(10).
+   */
   protected case class OTerms(yieldBps: Long = 0L, minBlocks: Long = 1L, maxBlocks: Long = 100000L,
                               batcherFee: Long = 100000000L, reserve: Long = batchingFee, floorBps: Long = 13000L,
                               expiry: Long = -1L, minFill: Long = 1L, maxAge: Long = 30L,
-                              minFillBps: Long = 100L, rewardBudget: Long = 400000000L,
-                              curve: Seq[(Long, Long)] = Seq.empty)
+                              minFillBps: Long = 100L, rewardBudget: Long = 2L,
+                              curve: Seq[(Long, Long)] = Seq.empty, discount: Long = 0L, protection: Long = 0L)
 
   /** The offer's R7. */
   protected case class Bounds(minCoupon: Long, minCount: Long, maxGap: Long, maxGrace: Long, maxCure: Long) {
@@ -261,7 +300,7 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
     val budget = if (kind == ErgBond) Seq.empty else
       Seq(tokenCapital, Parameters.OneErg - minBox - t.batcherFee, t.minFillBps, t.rewardBudget)
     Seq(t.yieldBps, t.minBlocks, t.maxBlocks, t.batcherFee, t.reserve, t.floorBps, expiry, t.minFill,
-      t.maxAge, 0L, 0L) ++ budget ++ t.curve.flatMap { case (y, d) => Seq(y, d) }
+      t.maxAge, t.discount, t.protection) ++ budget ++ t.curve.flatMap { case (y, d) => Seq(y, d) }
   }
 
   protected def fiOffer(w: W, t: OTerms = OTerms(), bounds: Bounds = null, policy: Contract = null,
@@ -279,17 +318,29 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
   /** What the offer pays for a new bond of `w`: the principal, nanoERG or raw SigUSD. */
   protected def priceOf(w: W): Long = if (w.erg) w.terms(1) else loanTokens(w).head.amount
 
+  /** The batcher's fee: nanoERG on an ERG offer, raw SigUSD on a token offer. */
   protected def batcherFeeOf(w: W, offer: UTXO, price: Long): Long = {
     val t = offerTermsOf(offer)
-    if (w.erg) t(3) else (BigInt(t(14)) * price / t(11)).toLong
+    if (w.erg) t(3) else FiStandardPricing.tokenFee(t, price)
   }
 
-  /** The continuation after `ergOut` nanoERG and `price` raw repayment units left the box. */
+  /** What the offer spends on a fill at `price`, in the repayment asset: the price and the batcher's fee. */
+  protected def costOf(w: W, offer: UTXO, price: Long): Long = price + batcherFeeOf(w, offer, price)
+
+  /** The nanoERG a fill at `price` lets out: a new bond's (`primary`) or an existing unit's. */
+  protected def ergOutOf(w: W, offer: UTXO, price: Long, primary: Boolean): Long =
+    (if (w.erg) batcherFeeOf(w, offer, price) else 0L) + minBox + (if (primary) batchingFee + w.terms(1) else if (w.erg) price else minBox)
+
+  /** What a token offer's batcher brings: the nanoERG for the miner fee and for the box its raw SigUSD goes into. */
+  protected def gas(w: W): Seq[InputUTXO] =
+    if (w.erg) Seq.empty else Seq(inputAt(UTXO(Contract.SIGMA_TRUE, slack, Seq.empty, Seq.empty, Some(created(w))), w.ctx, 22, "ce" * 32))
+
+  /** The continuation after `ergOut` nanoERG left the box, and on a token offer `price` raw SigUSD and the batcher's fee. */
   protected def continuationOf(w: W, offer: UTXO, offerId: ErgoId, ergOut: Long, price: Long): UTXO = {
     val next = offerSuccessor(offer.setValue(offer.value - ergOut), offerId)
     if (w.erg) next
     else {
-      val left = offer.tokens.head.amount - price
+      val left = offer.tokens.head.amount - costOf(w, offer, price)
       if (left == 0L) next.setTokens() else next.setTokens(Token(SigUSD, left))
     }
   }
@@ -306,15 +357,15 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
     val w = f.w
     val in = offerIn(offer, f.ctx, policy, 3)
     val price = priceOf(w)
-    val ergOut = batcherFeeOf(w, offer, price) + minBox + batchingFee + w.terms(1)
-    txAt(f.ctx, if (height < 0) f.height else height, Seq(if (order == null) orderInput(f) else order, in) ++ extra,
+    val ergOut = ergOutOf(w, offer, price, primary = true)
+    txAt(f.ctx, if (height < 0) f.height else height, Seq(if (order == null) orderInput(f) else order, in) ++ extra ++ gas(w),
       Seq(offerDelivery(if (delivery == null) f.unit else delivery, in.id), if (bond == null) f.bond else bond,
         if (principal == null) f.principal else principal,
         if (next != null) next else continuationOf(w, offer, in.id, ergOut, price)),
       executor(f.ctx).getAddress, data)
   }
 
-  /** The highest yield the offer can demand and still pay `cost` for repayment `repayment` with `blocks` left. */
+  /** The highest yield the offer can demand and still pay `cost` for `repayment` (the unpaid coupons included) with `blocks` left. */
   protected def maxYield(repayment: Long, cost: Long, blocks: Long): Long = {
     val year = BigInt(2628000000L)
     ((BigInt(repayment) * year - BigInt(cost) * year) / (BigInt(cost) * blocks)).toLong
@@ -332,7 +383,7 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
     else UTXO(otherTree(w.ctx), minBox, Seq(Token(SigUSD, paid)), regs)
   }
 
-  /** A price that clears a 0 bps offer: under the repayment, less the ERG fee. */
+  /** A price that clears a 0 bps offer: under the repayment, less the batcher's fee. */
   protected def unitPrice(w: W): Long = if (w.erg) 3500000000L else 650L
 
   /**
@@ -350,8 +401,8 @@ trait FiStandardMarketSpecBase extends FiStandardSpecBase {
       .withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(3.toByte, ErgoValue.of(0))
       .withCtxVar(4.toByte, bytesValue(origin))
       .withCtxVar(5.toByte, ErgoValue.of(1)).withCtxVar(7.toByte, ErgoValue.of(0))
-    val ergOut = batcherFeeOf(w, offer, paid) + minBox + (if (w.erg) paid else minBox)
-    txAt(ctx, h, Seq(askIn, in),
+    val ergOut = ergOutOf(w, offer, paid, primary = false)
+    txAt(ctx, h, Seq(askIn, in) ++ gas(w),
       Seq(if (payout != null) payout else payoutBox(w, askIn.id, paid),
         offerDelivery(if (delivery != null) delivery else UTXO(lenderTree(ctx), minBox, Seq(Token(sale.tokens.head.id, 1L))), in.id),
         if (offerNext != null) offerNext else continuationOf(w, offer, in.id, ergOut, paid)),

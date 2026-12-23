@@ -1,231 +1,233 @@
 # FI Standard off-chain rules
 
-The contracts fix what must be true for a box to move. Everything else is decided off-chain: what a
-client writes into the boxes it creates, how a batcher finds and serves work, and how a wallet shows
-bonds, coupons and shares. This document is that part of the FI Standard. [FI_STANDARD.md](./FI_STANDARD.md)
-describes the contracts; [ZC_STANDARD_OFFCHAIN.md](./ZC_STANDARD_OFFCHAIN.md) is the ZC profile this
-one follows where it says "as ZC".
+The contracts decide whether a box may move. This document covers what they leave to wallets, front ends,
+batchers and deployers: what to check before posting a box, when to send each transaction, and what to
+show a user. [FI_STANDARD.md](./FI_STANDARD.md) explains the design,
+[FI_STANDARD_TRANSACTIONS.md](./FI_STANDARD_TRANSACTIONS.md) gives the boxes of every transaction, and
+[FI_STANDARD_PRICING.md](./FI_STANDARD_PRICING.md) has the price formulas.
+[ZC_STANDARD_OFFCHAIN.md](./ZC_STANDARD_OFFCHAIN.md) is the ZC counterpart.
 
-There is no CLI or client command for FI in this repo; the lifecycle runner (`FiLive.scala`) follows
-the script-disclosure rule below. The rules are what an FI client and batcher must or should do,
-taken from the contract headers and code. Where a rule is only a client's choice it is listed under
-"Open items".
+**There is no FI client yet.** The transaction builders and the checks named here exist only in the test
+tree, `src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/`. `src/main` holds the compiler and the
+pinned scripts, `FiStandardContracts.scala`, and nothing that builds or checks an FI transaction. A client
+has to port them.
 
-## What the contracts leave off-chain
+Heights are in blocks and `H` is `HEIGHT`, the height of the block that includes the transaction. In the
+check tables a register is that of the box in the heading. Elsewhere R6 and R9 without a box name are the
+bond's: R6 its terms, R9 its state.
 
-| Area | Fixed on-chain | Left off-chain |
+## Check before posting
+
+No contract runs when a box is created. A box with wrong terms is accepted, and then never fills or, with a
+wrong owner hash, can never be spent. The helpers are in `FiStandardPricing.scala`; each returns the
+problems it finds as text.
+
+### Order and priced order
+
+| Rule | Helper |
+|---|---|
+| R6 is the 32-byte hash of the borrower's own script | `orderProblems` |
+| With coupons, the period R4(10) is at least 15 | `orderProblems` |
+| With a covenant and the standard fill guard, the first coupon offset R4(9) is at least 128 | `orderProblems` |
+| The box that returns the order, and the one that returns the bond's collateral, are at most 4,096 bytes | `orderProblems` |
+| The value is at least the expiry fee R4(5) plus 1,000,000 nanoERG, and the repayment floor R4(2) is above 0 nanoERG | None |
+| Priced order: R8(0) is the hash of the yield expression for its own market, and R9 is a line of four values: start height, start yield, a later end height, end yield | `orderProblems` |
+| Warn when the first coupon is so close that a fill has fewer than 8 blocks to be mined | `orderWarnings` |
+| Priced order quoted exactly at the repayment: show the last height at which it can fill | `parWarnings` |
+
+The contract also limits the schedule at the fill, so choose the expiry R4(4) such that the terms still
+hold at the last height you want a fill. The ranges are in the header of `FI_Standard_Order.ergo`. The
+bond may be at most 4,040 bytes, without its transaction id and index.
+
+### Lend offer
+
+| Rule | Helper |
+|---|---|
+| R4 is the 32-byte hash of the owner's own script | `offerOwnerProblems` |
+| With the standard collateral policy, the terms can be met by some bond (see below) | `leastTermProblems` |
+| SigUSD offer: ranges, batcher fee, minimum fill and nanoERG budget allow at least one fill | `tokenOfferProblems` |
+| The offer never pays more for a bond than the same owner's ask for that bond asks | `crossingProblems` |
+
+**Least terms that can fill.** Under `FI_Standard_ERG_SigUSD_CollateralPolicy` an offer needs at least:
+
+| Offer term | Least value, in blocks |
+|---|---|
+| R5(8), oracle age | 6 |
+| R7(2), longest gap between covenant checks | 961 |
+| R7(3), grace | 240 |
+| R7(4), cure window | 30 |
+| R5(10), call protection left | Any value from 0 to R5(2) − 720 |
+| R5(2), most blocks left, for new bonds whose order names the standard fill guard | 1,081, and 361 + 240 × (n − 1) when R7(1) asks for n coupons; write 1,089 or more, since orders put the first coupon at 128 |
+
+An offer meant only for existing bonds has no least R5(2).
+
+**Minimum price.** A Record breach may take 500,000,000 nanoERG out of the collateral. A lender whose
+policy has a floor of `F` should set the minimum price R5(7) above the value of 0.5 ERG / (`F` − 100%), so
+that the collateral left still covers the price at the fill's oracle price. To cover the fee reserve too, use
+(0.5 ERG + R5(4)) / (`F` − 100%).
+On a SigUSD offer, convert at the highest ERG price expected before the offer expires.
+
+### Share mint request and ask
+
+| Rule | Helper |
+|---|---|
+| Request: R7 is the hash of the owner's own script; the pull fee is at least 100,000,000 nanoERG and the mint fee at least 2,000,000 nanoERG; the value covers both fees and 2,000,000 nanoERG more | `mintRequestProblems` |
+| Request: warn when the owner is not a public key. A plain multisig is fine; any other script may be unable to spend a cancel's refund | `ownerWarnings` |
+| Priced ask: collect first, then list, stamped 16 or more blocks below the current height, so that a later Pay cannot hold it up. While coupons are uncollected, the ask sells only if it was stamped below the pot | None |
+| Priced ask: R5(4) equals the bond's maturity, and R7 is an empty `Coll[Byte]` | None |
+
+A creation height cannot be below that of any input, so list a unit from inputs at least 16 blocks old and
+stamp the listing as low as they allow.
+
+### Any box that names an owner
+
+- Name only a script that its owner alone can spend: a public key, a multisig, or a contract with its keys
+  compiled in. For a share mint request, use a key or a multisig only. Never name one of the FI share
+  scripts, which anyone can create a box for.
+- Never send a bond unit to the coupon pot's script. It could not be spent.
+- Keep the box holding a bond unit out of automatic coin selection. The outputs of a claim from a key are
+  free, so any transaction that spends the unit could include the pot.
+- Do not claim into a listing. Claim before listing or after cancelling.
+
+## Timing
+
+`due(k)` is the height coupon `k` falls due: `start + R6(9) + k × R6(10)`, counted from 0. Its miss height
+is `due(k)` plus the grace R6(11). From the miss height of the next unpaid coupon, from an open breach's
+deadline, or from maturity, the bond can be liquidated and most other paths close.
+
+| Action | When it is accepted | What a builder should do |
 |---|---|---|
-| Deployment | Each tree pins the hashes of the trees it reads (see "Core and edge in FI" in [FI_STANDARD.md](./FI_STANDARD.md)) | Whether each market's constants agree: see "Deploy-time couplings" |
-| Expressions | The liquidation hash (order `CONST_LIQUIDATION_HASH`), the covenant hash (bond `CONST_COVENANT_HASH`), a fill guard hash (order R8), a policy hash (offer R6) | The bytes a spender supplies; which fill guard a covenant order names (the order requires one but pins none) |
-| Verification | Origin, state and not-liquidatable checks inside the lend offer | Every other reader (wallet, UI, a direct purchase) runs the recipe in FI_STANDARD.md |
-| Coupon pools | The pool a Pay creates; how a pool may be spent | Finding every pool of an asset: pools carry no token, so they are found by the pool script's address and R4, and nothing proves a list is complete |
-| Scripts behind hashes | Borrower, owner and seller as blake2b256 of their scripts | Finding the script to pay: **script disclosure** below |
-| Token metadata | A unit's EIP-4 R4 and R5 exist and R6 is "0"; a share's R4 to R6 copy its request's R9 | Every name, description and share decimals |
-| Share count | 1 ≤ N ≤ 1,000,000,000 | N |
-| Schedule and covenant | Each term's range at the fill, and the schedule rules | The terms themselves: coupon, count, offset, period, grace, ratio, cure window, oracle age |
-| Fees | 0.1 ERG floors on the expiry fee, the lender fee reserve, the offer's batcher fee and the pull fee; 0.002 ERG on the mint fee; the record bounty constant | Amounts above the floors; the miner fee |
-| Heights | Expiries, start within 8 blocks, maturity at least `HEIGHT + 30` (mode 0) or a duration of at least 30 blocks (mode 1) and at most 788,400 blocks after the start, stamp windows, the 720-block pull wait | Expiry lengths, maturities, oracle-age defaults |
-| Matching | Each offer requires its own tagged delivery and continuation | Which order or ask each offer takes, matching order and packing |
-| Display | Nothing | Units, rates, coupon status, pools found |
+| Fill | The bond's start is `H - 8` to `H`, and the order's schedule still holds at `H` | With coupons, a signed fill is good for `min(9, R4(9) + 1, R4(9) + R4(11) - 29)` heights, counting its start; without, for 9; with the standard fill guard on a covenant order, at most `R4(9) - 119`. Rebuild after that |
+| Priced fill | As above, and the principal meets the yield at `H` | Pay the highest least principal of all the heights the transaction should be good for |
+| Pay | From `due(k)` less one period until one block before the miss height | One coupon per transaction, in order. Do not leave it to the last blocks: a claim mined first means rebuilding on the new pot |
+| Claim, Absorb | The pot was last spent 16 or more blocks ago, and no window below is closed | Wait 16 blocks after every spend of the pot, the borrower's top-ups included |
+| Record breach | `due(k)` to its miss height, before `maturity - 720`, not in the coupon window below | Write the deadline as `H + R6(13)`, up to 15 more to keep the signed transaction good for longer |
+| Cure | After the block of the record, before the deadline | If the record wrote a deadline up to 15 blocks later than `H + R6(13)`, the first cure is that much later too |
+| Recollateralize | 60 blocks after the start or the last top-up | Its clock R9(6) goes in `[H - 15, H]` |
+| Repayment | Before the bond can be liquidated; with call protection, from `start + R6(15)` | The debt grows every block. Compute it a few blocks ahead, 5 for example, so that the transaction still pays enough when it is mined |
+| Breach exit | During call protection, while a breach is open, before the deadline | The amount is fixed: R6(0) and all unpaid coupons |
+| Refresh | The box is more than 525,600 blocks old. A bond's is closed in the last 720 blocks before maturity and, unless it can be liquidated, in the two windows below | Every input of a bond refresh must be at least 60 blocks old |
 
-## Script disclosure (required)
+**Windows in which claims are closed**, so that a claim cannot void a payment made close to a deadline:
 
-FI follows the ZC rule as this repository's client writes it (`AppBase.disclose`): a script counts as
-already present only when an output of the transaction has it as its script, because the
-unconfirmed-transaction lookup omits input ErgoTrees. A transaction that creates a box naming a
-borrower, owner or seller by hash puts in **context variable 64 of `INPUTS(0)`** a `Coll[Coll[Byte]]`
-holding the ErgoTree bytes of each named script that no output of the transaction (its change output
-included) has, and leaves variable 64 out when there is none. Readers resolve a hash from the box's
-creating transaction, as described in ZC_STANDARD_OFFCHAIN.md. The FI lifecycle runner (`FiLive.scala`)
-writes variable 64 this way, and `FiDisclosureSpec` checks it over the four lifecycle runs.
+- the last `min(720, R6(11) / 2)` blocks, and at least 2, before the next unpaid coupon's miss height;
+- the last `min(720, R6(13) / 2)` blocks before an open breach's deadline;
+- the last 720 blocks before maturity.
 
-**Named scripts:**
+They do not apply once the bond can be liquidated. The 16-block wait always does.
 
-| Box | Register | Script |
+**How long a signed transaction stays good.** A box's creation height may not be above the block that
+includes it, and most contracts limit how far below it may be.
+
+| Transaction | Good for, if stamped at the current height |
+|---|---|
+| First Pay, later Pay, Claim, Absorb, Repayment, Liquidation, Recollateralize | 15 blocks more; a Repayment also only while its amount is enough |
+| Fill | 8 blocks more, or fewer as above |
+| Record breach | As many blocks more as its deadline lies above `H + R6(13)` at signing, 15 at most |
+| Offer purchase, purchase from a priced ask, Pull, share claim, cancel, expiry refund | 999 blocks more |
+| Share mint | 1,000 blocks more |
+| Cure | Until the deadline or the oracle age limit; 15 blocks more at most if it carries the pot |
+| Refresh | Until its stamp is 1,000 blocks old |
+| Settlement payout | No limit |
+
+An oracle age limit, an accrued price, an expiry, a claim window, a miss height, a cure deadline or maturity
+can end it sooner. Any spend of the bond or the pot voids every pending transaction built on the old box, so
+look up the live box and rebuild.
+
+**Age limits.** An input that proves who the borrower or owner is must be fewer than 1,051,200 blocks old;
+so must the box a unit is claimed from, and a share vault that absorbs. Move an old unit to a fresh box
+first. An offer buys only units whose order box was created fewer than 1,051,200 blocks before the bond's
+maturity. Give a lend offer an expiry well within that age.
+
+## What to show a user
+
+- **Call protection.** For a bond with R6(15) above 0: "Cannot be repaid before block `start + R6(15)`,
+  except during an open breach, when every unpaid coupon is owed in full." Show this to the borrower
+  before they post and to the lender before they buy.
+- **Coupons paid with the settlement.** Between two coupons paid at the last possible height, a claim is
+  open for `R6(10) - 15 - max(2, min(720, R6(11) / 2))` blocks (`claimWindow`). If that is 0 or less, say
+  that coupons may only arrive with the settlement. The same goes for coupons still in the pot in the last
+  720 blocks before maturity.
+- **A resale above the repayment.** Without call protection the borrower may repay at any time. When a price
+  is above R6(0), show the yield to maturity and the return if the bond is repaid at once.
+- **Uncollected coupons.** Find the pot by the NFT id in the bond's R4, once R9(3) is 1 or more. The
+  uncollected count is the bond's R9(3) less the pot's R5. They go with the unit when it is sold. Do not
+  look the pot up by its script address: anyone can create a box there.
+- **State.** Coupons paid R9(3), an open breach and its deadline R9(5), the next due and miss heights, and
+  whether the bond can be liquidated.
+
+Before showing a box as an FI bond, check that `X` came from a genuine order: the bytes of the order box
+hash to the id of `X`, its script is one of the market's two order scripts, and it was spent fewer than
+1,051,200 blocks after its creation height. The bond is then the box at the market's bond script that holds
+2 units of `X`. For a share, do the same with its mint request. `FiVerifiabilitySpec.scala` has readers for
+a genuine bond, coupons paid, an open breach, a liquidatable bond, a settled bond, uncollected coupons and a
+share.
+
+## Script disclosure
+
+Boxes name borrowers, owners and sellers by the hash of their script, and someone who builds a refund or a
+repayment needs the script itself. A transaction that creates such a box therefore puts, in **context
+variable 64 of input 0**, a `Coll[Coll[Byte]]` with the ErgoTree of every named script that none of its
+outputs has, change included. If there is none, leave the variable out. This is the same rule as for ZC, and
+`AppBase.disclose` in the repo's client writes it.
+
+| Box | Register that names a script |
+|---|---|
+| `FI_Standard_Order`, `FI_Standard_PricedOrder` | R6, borrower |
+| `FI_Standard_Bond` | R5, borrower |
+| `FI_Standard_LendOffer` | R4, owner |
+| `FI_Standard_FractionalMint` request | R7, first 32 bytes, owner |
+| `ZC_Standard_SaleOrder`, `ZC_Standard_PricedAsk` | R4, seller |
+
+It applies to every new version of a box as well: a Record breach or a Refresh sent by a stranger re-creates
+the bond, so it must disclose the borrower's script. The FI contracts read variables 0 to 9 only; 64 to 127
+are free for off-chain data.
+
+**Order of variables.** A signature covers an input's variables in the order the signer held them, and a node
+rebuilds them in the order the JSON lists them. When an input has two or more variables, the two orders must
+agree. The runner `FiLive.scala` signs, reads the order from its own JSON, and signs again in that order.
+
+## Token metadata
+
+- The fill writes the unit's name in R4, its description in R5 and "0" decimals in R6, as EIP-4 expects. The
+  contract requires the three registers and the "0"; the text is free.
+- A share's name, description and decimals are the three items of the request's R9, copied by the mint.
+- The pot's NFT has no metadata: the pot's R4 to R6 hold its own state. Show it by its role, not by its
+  registers.
+
+## Deploying a market
+
+The scripts name each other by hash, and no script can check that its constants agree. Each market, ERG and
+SigUSD, is compiled as one set. These must match:
+
+| Constant | In | Must be |
 |---|---|---|
-| `FI_Standard_Order` | R6 | Borrower |
-| `FI_Standard_Bond` | R5 | Borrower (copied from the order) |
-| `FI_Standard_LendOffer` | R4 | Owner |
-| `FI_Standard_FractionalMint` request | R7, first 32 bytes | Owner |
-| `ZC_Standard_SaleOrder`, when a unit is listed there | R4 | Seller |
+| `CONST_REPAYMENT_TOKEN` | Bond, both orders, lend offer, share vault, collateral policy, both pricing expressions | The same asset: empty for ERG, or the SigUSD id |
+| `CONST_VAULT_HASH` | Bond, coupon pot, share vault | `ZC_Standard_BondVault` |
+| `CONST_COUPON_VAULT_HASH` | Bond, share vault, accrued-ask expression | `FI_Standard_CouponVault` |
+| `CONST_BOND_HASH` | Both orders, lend offer, share vault, accrued-ask expression | This market's bond |
+| `CONST_ORDER_HASH`, `CONST_PRICED_ORDER_HASH` | Lend offer | This market's two orders |
+| `CONST_LIQUIDATION_HASH` | Both orders, collateral policy | The `FI_Standard_Liquidation` expression |
+| `CONST_COVENANT_HASH` | Bond | The covenant expression |
+| `CONST_PRICING_HASH` | Priced order | This market's yield expression |
+| `CONST_FRACTIONAL_VAULT_HASH` | Share mint | This market's share vault |
+| `CONST_MINT_HASH` | Lend offer | This market's share mint |
+| `CONST_RECORD_BOUNTY` | Bond | 500,000,000 nanoERG, the number written in the collateral policy |
+| Oracle NFT id and SigUSD id | Covenant, fill guard, collateral policy | The same in all three |
 
-Batchers need these to build an order's expiry refund, a fill's principal output, a repayment's
-collateral return, an offer's delivery and refund, a share mint's share output, and a sale order's
-payout and refund. A Refresh or Record breach re-creates a bond without paying the borrower, so it
-discloses the borrower's script in variable 64, and a later repayment reads it from there.
+A priced ask must use the accrued-ask expression of the market whose asset the ask is paid in.
 
-**Reserved variables.** No FI contract or expression reads a context variable above 9; the
-variables read are 0 to 9 only. Variables 64 to 127 stay reserved for off-chain data.
-
-**Variable order.** The node rebuilds a transaction from its JSON and keeps each input's context
-variables in the order the JSON lists them, while a wallet signature covers them in the order the
-signer held them, so the two orders must agree; this is observed behaviour, not a contract rule. The
-lifecycle runner works around it by signing, reading the order of each input's variables from the
-signed transaction's JSON, and signing again with the variables in that order. Inputs that carry two
-or more variables: the bond in a Pay (4, 5), Record breach (6, 8), Cure (7, 8), Repayment (1, 2) and
-Liquidation (0, 1); the offer in a fill (0, 1) and in a purchase (0 to 5 and 7); a share vault in a
-partial claim (0, 1); and `INPUTS(0)` of any transaction that also needs variable 64.
-
-## Batcher actions
-
-Every permissionless action that pays its runner, as coded. (Anyone may also repay a live bond,
-keeping nothing back; that pays nothing and is described under "Bond" in
-[FI_STANDARD.md](./FI_STANDARD.md).) "Due", "miss", "quiet zone" and "liquidatable" are as in
-FI_STANDARD.md. The runner pays the miner fee from its own box unless noted. A transaction lands at
-the next height or later, so every "from height X" needs the signer's height checked against the
-inclusion height, not the current one.
-
-| Action | Opens and closes | Inputs | Data inputs | Context variables | Runner keeps | Fails when |
-|---|---|---|---|---|---|---|
-| Record breach | `HEIGHT` in `[due(k), due(k) + grace]` for a checkpoint k with R9(4) < k < R6(8); R9(5) = 0; R6(13) ≥ 1; `HEIGHT < maturity - 720`; outside the coupon quiet zone; not liquidatable | Bond; runner's box | Exactly one oracle pool box: created at or before `HEIGHT`, at most R6(14) blocks old, R4 > 0, R5 ≥ 0 | Bond: 6 `Int` successor index, 8 `Coll[Byte]` covenant bytes | Up to `CONST_RECORD_BOUNTY` (0.5 ERG) of the bond's nanoERG, never taking it under `R9(0) + 1,000,000` | The covenant finds the bond not below its ratio; no fresh oracle box, or two; R6(12) ≤ 0; successor deadline outside `[HEIGHT + R6(13), HEIGHT + R6(13) + 15]`; successor tokens or other fields changed; a pool included but not carried whole |
-| Liquidation | From the first block liquidatable: `HEIGHT ≥ maturity`, or `HEIGHT ≥ due(R9(3)) + grace` with that coupon unpaid, or `HEIGHT ≥ R9(5) > 0`; never closes | Bond (pools optional, carried whole) | None | Bond: 0 `Coll[Byte]` `FI_Standard_Liquidation` bytes, 1 `Int` settlement index; no var 3, 4, 6, 7 or 9 | R9(0), at least 0.1 ERG, which also pays the miner fee | Not liquidatable; var 0 not hashing to R8; settlement not at `ZC_Standard_BondVault`, not exactly the bond's tokens, short of value less R9(0), R4 ≠ bond id, R5 ≠ `1`, R6 present, or stamped below `HEIGHT - 15` |
-| Bond Refresh | Box created more than 525,600 blocks ago; shut in `[maturity - 720, maturity)`; unless liquidatable, shut in the coupon quiet zone and the cure-deadline zone | Bond; runner's box at least 60 blocks old | None | Bond: 9 `Int` successor index | Nothing before maturity; from maturity, up to 0.01 ERG, never under `R9(0) + 1,000,000` | Successor stamped outside `[HEIGHT - 999, HEIGHT - 60]`; any input younger than the stamp (node rule); R9, tokens or registers changed |
-| Pool Refresh | Box created more than 525,600 blocks ago | Pool, the only input at the pool script; runner's box | None | Pool: 9 `Int` successor index | Up to 0.01 ERG, never under 1,000,000 nanoERG | Another pool input; successor tokens or R4 changed, R5 present, stamped outside `[HEIGHT - 999, HEIGHT]` |
-| Share vault Refresh | Box created more than 525,600 blocks ago | Share vault; runner's box | None | Vault: 9 `Int` successor index | Up to 0.01 ERG, never under 1,000,000 nanoERG plus the pull fee while holding (1,000,000 after the pull) | Shares burned; tokens or registers changed; stamp outside `[HEIGHT - 999, HEIGHT]`; a token pool included (an ERG pool may ride into the successor, the runner keeping at most its cut) |
-| Bond vault Refresh | Box created more than 525,600 blocks ago | `ZC_Standard_BondVault` (pools optional, carried whole) | None | Vault: 9 `Int` successor index | Up to 0.01 ERG, never under 1,000,000 nanoERG | Tokens, R4 or R5 changed, R6 present, stamp outside `[HEIGHT - 999, HEIGHT]`. Re-creates the vault with a creation height the refresher chooses within 999 blocks of the refresh, so after it a share vault pull may have to wait again, for anything from 0 to 720 blocks |
-| Absorb | Any height while the share vault holds the unit and is younger than 1,051,200 blocks | Share vault; every pool of the asset; runner's box | None | Vault: 0 `Int` successor index | 1/200 of the pools' nanoERG and of their repayment token, each rounded down | A pool naming another asset; a pool holding any token but the repayment token; a vault 1,051,200 or more blocks old; another share vault in the transaction; successor not exactly vault plus pools less the cut |
-| Pull | From the bond vault's creation height + 720, while the share vault holds the unit | Share vault; bond vault; pools (optional); runner's box when pools are in | None | Share vault: 0 `Int` successor index | The pull fee R5(2) (at least 0.1 ERG through the mint), plus the cut on pools | Before the wait; a unit not burned; successor tokens, value or R6 not exact; with pools, a vault 1,051,200 or more blocks old or a foreign pool |
-| Order expiry refund | From R4(4) | Order | None | Order: 0 `Int` refund index | The expiry fee R4(5), at least 0.1 ERG | Refund not at the borrower script, R4 ≠ order id, R5 present, tokens changed, value under the order's less the fee, stamped below `HEIGHT - 999`; R4 not 7 to 64 Longs |
-| Offer expiry refund | From R5(6) | Offer; runner's box | None | Offer: 0 `Int` refund index | R5(3) nanoERG | Refund not at the owner script, R4 ≠ offer id, R5 present, tokens changed, value under the offer's less R5(3), stamped below `HEIGHT - 999`; R5 length invalid |
-| Sale order refund | From the sale order's R5(3) | Sale order; runner's box; no pool | None | Sale order: 0 `Int` refund index | The nanoERG funded above 0.001 ERG | Refund not at the seller script, R4 ≠ ask id, tokens changed; any pool beside it |
-| Share mint | Any height while the request exists | The request, as `INPUTS(0)` (the specs spend it alone); no pool | None | None | The mint fee R8(2), at least 0.002 ERG | Request not `INPUTS(0)`; 2N+1 not minted; share output not at the owner script with N shares and R4 to R6 = R9; vault not exactly `((share, N+1), (asset, 1))`, R4 = asset, R5 = `(N, N, pull fee)`, no R6, value 1,000,000 nanoERG plus the pull fee; outputs stamped below `HEIGHT - 1000`; a pool beside it |
-| Offer fill of a new bond | `HEIGHT` below the order's R4(4) and the offer's R5(6); the order's own schedule rules at this `HEIGHT` | Order as `INPUTS(0)`; offer | One oracle pool box (the policy; the guard when it reads one) | Order: 1 guard bytes when R8 is set. Offer: 0 `Int` continuation index, 1 `Coll[Byte]` policy bytes; no var 2 or 3 | The batcher fee: R5(3) on an ERG offer, `floor(R5(14) × price / R5(11))` on a token offer, each at least 0.1 ERG | Any order rule; the guard; the policy; the yield test; the R7 bounds; R9(0) ≠ R5(4); delivery not at the owner script with only the unit, R7 = offer id; continuation not tagged; token budget exceeded; the order created 1,051,200 or more blocks before `HEIGHT` |
-| Offer purchase of an existing unit | `HEIGHT` below the offer's R5(6) and the ask's expiry; bond live and not liquidatable; D = maturity − `HEIGHT` in `[R5(1), R5(2)]` | Ask; offer; no pool | The bond's 2-unit state box; one oracle pool box | Sale order: 0 `Int` payout index (1 `Int` continuation index absent for the whole unit). Offer: 0 `Int` continuation index, 1 `Coll[Byte]` policy bytes, 2 `Int` ask input index, 3 `Int` bond data-input index, 4 `Coll[Byte]` serialized origin order box, 5 `Int` delivery index, 7 `Int` payout index; var 6 not read | The batcher fee, as above | Origin order 1,051,200 or more blocks old, or not under `CONST_ORDER_HASH`; bond not under `CONST_BOND_HASH` or settled; fewer coupons paid than missed; breach at or past its deadline; payout R5 ≠ 1 or not tagged; yield, policy or bounds |
-
-A batcher can pack independent offer purchases in one transaction (each offer's delivery and
-continuation carry its own input id). A new-bond fill and a share mint each mint the id of
-`INPUTS(0)`, so each needs its own transaction. Each pool's script reads every input and counts every
-input at the pool script, whatever its asset: two bonds may pay in one transaction, each into its own
-pool, but two share vaults cannot absorb in one transaction, and different share vaults share a
-transaction only when it takes in no pools.
-
-## Builder obligations
-
-Every instruction to builders, wallets, lenders, borrowers and readers in the ten headers:
-
-1. Name as a borrower only a script that only its owner can spend in every instance: P2PK, multisig,
-   or a contract whose keys are compiled-in constants. Refuse any other kind of borrower script.
-2. Name as a lend offer's owner only such a script; refuse any other kind.
-3. Name as a share mint request's owner only such a script; refuse any other kind.
-4. Never name `FI_Standard_FractionalMint` or `FI_Standard_FractionalVault` as a borrower hash or an
-   owner hash: anyone can instantiate them.
-5. Wallets keep the box holding a bond unit out of automatic coin selection for dApp transactions: a
-   key-held unit's signature releases every pool spent beside it, with free outputs.
-6. Refuse the coupon pool script as a destination for any unit.
-7. In a transaction that burns all 3 units, find and include every unspent pool of the asset whose
-   tokens are the repayment token or none; a pool holding another token makes the burn fail.
-8. In an absorb or a pull, find and include every unspent pool of the bond whose tokens are the
-   repayment token or none.
-9. Refresh a share vault 1,051,200 or more blocks old before an absorb or a pull that carries pools.
-10. Make every input of a bond refresh at least 60 blocks old.
-11. Give a lend offer an expiry well inside 1,051,200 blocks.
-12. Lenders keep an offer's minimum fill R5(7) above 0.5 ERG / (floor − 100%) worth of the repayment
-    asset; to stay whole on the fee reserve too, `(0.5 ERG + R5(4)) / (floor − 100%)`, plus the
-    batcher fee on a token offer; on a SigUSD offer, converted at the highest ERG price expected
-    before the expiry.
-13. Borrowers who want headroom post collateral above the covenant ratio: the fill guard has no
-    margin.
-14. Readers authenticate a bond asset's issuing `FI_Standard_Order` (created fewer than 1,051,200
-    blocks before the height at which it is read) before treating any box under the bond script as a
-    bond.
-15. Readers treat only a box a genuine bond's Pay created or topped up as a coupon pool; a box made
-    by hand at the pool script is spendable by whoever holds the named unit.
-16. Share buyers verify the share token (the box whose id it is, the mint request, was spent under
-    `FI_Standard_FractionalMint`, exact script and constant, fewer than 1,051,200 blocks after its
-    creation height, and was created fewer than 1,051,200 blocks before the height at which it is
-    read), take the share count N from that request's R8(0), then verify the bond the shares wrap and
-    match its repayment asset to the share vault's.
-17. Joint claimants of a share vault agree on the payout destination: whoever supplies the shares
-    chooses it.
-18. The deployer compiles each constant as the couplings below require.
-
-## Deploy-time couplings
-
-No script can check these. Each market (ERG, SigUSD) is compiled as one set:
-
-- [ ] `FI_Standard_Bond.CONST_VAULT_HASH` = blake2b256 of `ZC_Standard_BondVault`'s tree.
-- [ ] `FI_Standard_Bond.CONST_COUPON_VAULT_HASH` = blake2b256 of `FI_Standard_CouponVault`'s tree,
-      and `FI_Standard_FractionalVault.CONST_COUPON_VAULT_HASH` the same value.
-- [ ] `FI_Standard_Bond.CONST_COVENANT_HASH` = blake2b256 of the serialized
-      `FI_Standard_ERG_SigUSD_Covenant` expression.
-- [ ] `FI_Standard_Bond.CONST_RECORD_BOUNTY` equals the literal 500000000 in
-      `FI_Standard_ERG_SigUSD_CollateralPolicy`'s cover test.
-- [ ] `FI_Standard_Bond.CONST_REPAYMENT_TOKEN`, `FI_Standard_Order.CONST_REPAYMENT_TOKEN`,
-      `FI_Standard_LendOffer.CONST_REPAYMENT_TOKEN`, `FI_Standard_FractionalVault.CONST_REPAYMENT_TOKEN`
-      and `FI_Standard_ERG_SigUSD_CollateralPolicy.CONST_REPAYMENT_TOKEN` name the same asset (empty
-      for ERG, SigUSD's id for SigUSD).
-- [ ] `FI_Standard_Order.CONST_BOND_HASH` = blake2b256 of that market's bond tree.
-- [ ] `FI_Standard_Order.CONST_LIQUIDATION_HASH` and
-      `FI_Standard_ERG_SigUSD_CollateralPolicy.CONST_LIQUIDATION_HASH` = blake2b256 of the exact
-      `FI_Standard_Liquidation` bytes.
-- [ ] `FI_Standard_LendOffer.CONST_ORDER_HASH` names the order compiled with this market's
-      `CONST_BOND_HASH` and `CONST_REPAYMENT_TOKEN`; `CONST_BOND_HASH` names that bond.
-- [ ] `FI_Standard_LendOffer.CONST_MINT_HASH` = blake2b256 of the `FI_Standard_FractionalMint` tree
-      as finally compiled for this market.
-- [ ] `FI_Standard_FractionalMint.CONST_FRACTIONAL_VAULT_HASH` = blake2b256 of this market's
-      `FI_Standard_FractionalVault` tree.
-- [ ] The oracle pool NFT id and the SigUSD id written as literals in the covenant, the fill guard and
-      the collateral policy are the same pool and token.
-
-The compiled trees, addresses and hashes are in [FI_STANDARD_REFERENCE.md](./FI_STANDARD_REFERENCE.md),
-generated from the trees pinned in `src/main/resources/fi-standard/contracts.tsv`.
-
-## Timing rules for clients
-
-| Rule | Heights | What it means for a builder |
-|---|---|---|
-| Coupon k payable | From `due(k) - period` to `due(k) + grace - 1`, for k = R9(3) only, while not liquidatable | Pay coupons in order, one per transaction; a Pay at the miss height is refused and the bond is liquidatable |
-| Coupon quiet zone | `[m - Q, m)`, m the next unpaid coupon's miss, `Q = max(2, min(720, grace / 2))` | Inside it a Pay must create a new pool rather than spend existing ones. Record breach and Refresh are refused there, so a keeper plans them before it |
-| Cure-deadline zone | `[d - C, d)`, d = R9(5), `C = min(720, R6(13) / 2)` | Refresh is refused; Cure, Repayment, Pay and Recollateralize are not |
-| Record window | `[due(k), due(k) + grace]`, below `maturity - 720`, outside the coupon zone | A keeper records the checkpoint whose window contains the inclusion height |
-| Cure deadline | Set in `[HEIGHT + R6(13), HEIGHT + R6(13) + 15]` by the recorder | Cure and Repayment must land below it; from it the bond is liquidatable |
-| Recollateralize | `HEIGHT ≥ R9(6) + 60`; the successor sets R9(6) in `[HEIGHT - 15, HEIGHT]` | Moves land at least 45 blocks apart; Pay, Record breach and Cure leave the clock alone |
-| Start | `[HEIGHT - 8, HEIGHT]`, equal to the bond box's creation height | Stamp the bond at its start |
-| Maturity | Mode 0 at least `HEIGHT + 30`; mode 1 duration at least 30; at most start + 788,400 | Choose the expiry so a fill still meets the schedule rules at its height |
-| First miss | At least `HEIGHT + 30` at the fill; the last miss at maturity - 1 or earlier | An order whose schedule fails at a later fill height cannot be filled then |
-| Bond refresh stamp | Successor stamped `[HEIGHT - 999, HEIGHT - 60]`; not in `[maturity - 720, maturity)` | Every input at least 60 blocks old (no output may be stamped below an input's creation height); the clock R9(6), not the stamp, governs Recollateralize |
-| Other refresh stamps | Pool, share vault, bond vault: within 1,000 blocks up to `HEIGHT` | Stamp at the inclusion height or below it |
-| 15-block windows | Settlement stamped at `HEIGHT - 15` or later; record deadline slack; recollateralize clock | Stamp settlements at the current height; no backdating of the pull wait |
-| 999-block windows | Unit at the fill, principal, collateral return, order refund, pool, top-up, offer delivery, continuation and refund, share vault successors and claim continuations: created at `HEIGHT - 999` or later. Share mint outputs: `HEIGHT - 1000` or later | Stamp outputs at the inclusion height |
-| Pull wait | `HEIGHT ≥ bond vault creation height + 720` | Absorb every pool before it; a bond vault refresh re-creates the vault with a creation height the refresher chooses within 999 blocks of the refresh, so after a refresh a pull may have to wait again, for anything from 0 to 720 blocks |
-| Refresh age | Box created more than 525,600 blocks ago | Refresh bonds, pools, share vaults and bond vaults from then; a bond pays nothing before maturity |
-| Storage-rent age | A co-spend authorizing a borrower or owner, a unit's home at a collect, the order a lend offer fills, and the origin order of a unit it buys: created fewer than 1,051,200 blocks before `HEIGHT` | Use a fresh box for a co-spend; move a unit held 1,051,200 or more blocks to a fresh box, and refresh an old share vault, before collecting; an offer cannot buy a unit whose order was posted 1,051,200 or more blocks ago |
-
-Any spend of the bond voids a Pay, Cure or Repayment built on it, and outside the coupon quiet zone
-so does a collect of a pool that Pay spends: rebuild against the new box.
-
-## Token metadata and display
-
-What the contracts fix:
-
-- A bond unit's issuing output (`OUTPUTS(0)` of the fill, including an offer's new-bond delivery)
-  has R4 and R5 present as `Coll[Byte]` (the EIP-4 name and description) and R6 the UTF-8 "0". A unit
-  delivered by an offer's purchase is a new box whose R4 to R6 no contract checks.
-- A share token's issuing output has R4, R5 and R6 equal to the three items of the request's R9,
-  which the owner chooses when posting the request.
-
-Everything else is open: names, descriptions, the share count N and share decimals. FI has no naming
-convention of its own. A wallet showing a unit cannot show uncollected coupons from the unit or the
-bond: they sit in pools found by address and R4, unauthenticated.
+**Launch check.** Before a front end offers a market, compare every script it will use, byte for byte, with
+the pinned trees in `src/main/resources/fi-standard/contracts.tsv`, which `FiStandardPins.load` reads, and
+compare the hashes with [FI_STANDARD_REFERENCE.md](./FI_STANDARD_REFERENCE.md). `FiStandardReferenceSpec.scala`
+checks that the pins equal the compiler's output ("the pinned trees and the reference document match the
+compiler"); it does not look at a chain. The scripts need ErgoTree version 3.
 
 ## Open items
 
-1. FI is not in the CLI. Pool discovery, matching and packing are unimplemented; script disclosure
-   is implemented only in the lifecycle runner.
-2. Pool discovery: how a client finds every pool of an asset (all unspent boxes at the pool
-   script's address, filtered by R4), and how it handles hand-made boxes there. Nothing proves a list
-   is complete.
-3. Pay strategy: whether a client creates a new pool on every Pay or merges outside the quiet zone.
-   Both are valid; merging is refused in the quiet zone.
-4. Listing: whether a client collects every pool before listing a unit, and how it shows coupons paid
-   during a listing.
-5. Fill guards: the order accepts any guard a covenant order names, including one that always
-   passes. Whether clients always name `FI_Standard_ERG_SigUSD_FillGuard`, and at what margin, is
-   open.
-6. Token names and descriptions for FI units and shares, and the share count.
-7. Defaults: order and offer expiries, oracle ages, coupon schedules, cure windows, offer bounds.
-   Prices and risk terms stay the user's input.
-8. Never run on mainnet: `FI_Standard_ERG_SigUSD_FillGuard`, `FI_Standard_ERG_SigUSD_CollateralPolicy`,
-   Recollateralize, every refresh, every expiry refund, the order cancel, repayment from collateral,
-   a collect at a contract home other than the share vault, and a pull or claim carrying pools (see
-   FI_STANDARD_TRANSACTIONS.md).
+1. No batcher: finding orders, offers and asks, matching them and packing transactions is not written.
+2. An order accepts any fill guard its borrower names. Whether a client always names
+   `FI_Standard_ERG_SigUSD_FillGuard` is a client's decision; that guard adds no margin above the ratio, so
+   a borrower who wants headroom posts more collateral.
+3. No defaults are set for expiries, schedules, oracle ages, cure windows, offer bounds, token names or
+   share counts.

@@ -1,0 +1,97 @@
+{
+    //////////////////////////////////////////////////////////
+    // FI_Standard_YieldOrder_Pricing.ergo — least principal of a new loan, from a yield
+    //////////////////////////////////////////////////////////
+    // Author: CannonQ (2026)
+    //
+    // An expression, not a box script. FI_Standard_PricedOrder.ergo is a borrower's order for a
+    // loan; it pins the blake2b256 hash of these bytes and, when a lender fills it, runs them
+    // from context variable 2 with the order as SELF. The borrower offers a
+    // yield, which may change with height, and this expression passes only if the principal is at
+    // least the price at which the loan, held to maturity, earns the lender exactly that
+    // yield in simple interest.
+    //
+    // Reads:
+    //   SELF.R9 Coll[Long]  the order's yield line, exactly 4 values: (0) start height,
+    //                       (1) start yield, (2) end height, (3) end yield. A yield is in basis
+    //                       points of simple interest per 262800 blocks (about a year). The start
+    //                       height here is the line's own, not the start of the loan.
+    //   OUTPUTS(1)          the new bond, FI_Standard_Bond.ergo:
+    //     R6 Coll[Long]     (0) repayment and (7) one coupon, both in raw units of the repayment
+    //                       asset (nanoERG for ERG); (8) coupon count; (1) principal in nanoERG,
+    //                       used when the loan is in ERG.
+    //     R7 Coll[(Coll[Byte], Long)]  principal tokens; the amount is the principal of a token
+    //                       loan, in raw units.
+    //     R9 Coll[Long]     (2) maturity height; (3) coupons already paid, 0 on a new bond.
+    //   No context variables and no data inputs.
+    //
+    // Checked here:
+    //   - The bond's principal is in the asset this expression is compiled for: no R7 token for
+    //     ERG, or exactly one entry, CONST_REPAYMENT_TOKEN.
+    //   - Neither yield is negative and the end height is above the start height. Maturity is
+    //     still ahead, and the principal and the repayment are above 0.
+    //   - principal * (year * span + rate * remaining) >= owed * year * span, where
+    //       owed      = repayment + coupon * (coupon count - coupons paid)
+    //       remaining = maturity height - HEIGHT, in blocks
+    //       span      = end height - start height, in blocks
+    //       at        = HEIGHT, raised to the start height or lowered to the end height if outside
+    //       rate      = start yield * span + (end yield - start yield) * (at - start height)
+    //       year      = 2628000000 = 10000 basis points * 262800 blocks
+    //     rate / span is the yield at this height: the start yield up to the start height, the end
+    //     yield from the end height on, a straight line between. Equal yields give a fixed rate.
+    //
+    // Nuance: coupons count at face value, whenever they fall due. The least principal can come
+    // out above the repayment; FI_Standard_PricedOrder.ergo refuses a principal above the
+    // repayment, so the order does not fill at such a height. At a fixed maturity and a fixed
+    // yield above 0 the least principal rises as maturity nears, so an order that can fill now
+    // may not fill later.
+    //////////////////////////////////////////////////////////
+
+    // Compile-time constant:
+    //   CONST_REPAYMENT_TOKEN: Coll[Byte] — id of the token lent and repaid; EMPTY for ERG. Bind
+    //     the same value as in the order and the bond.
+
+    val payload = SELF.R9[Coll[Long]].get
+    if (payload.size != 4) {
+        sigmaProp(false)
+    } else {
+        val bond = OUTPUTS(1)
+        val borrower = bond.R6[Coll[Long]].get
+        val lender = bond.R9[Coll[Long]].get
+        val remaining = lender(2) - HEIGHT.toLong
+        // An empty collection taken from the box stands for "no token", that is, ERG.
+        val principal = if (CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)) borrower(1)
+            else bond.R7[Coll[(Coll[Byte], Long)]].get(0)._2
+        // The bond's principal must be in this expression's own asset. Without this test the ERG
+        // version would take the small nanoERG amount beside a token loan as its principal.
+        val assetMatches = if (CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)) {
+            bond.R7[Coll[(Coll[Byte], Long)]].get.size == 0
+        } else {
+            bond.R7[Coll[(Coll[Byte], Long)]].get.size == 1 &&
+            bond.R7[Coll[(Coll[Byte], Long)]].get.forall { (t: (Coll[Byte], Long)) =>
+                t._1 == CONST_REPAYMENT_TOKEN
+            }
+        }
+        // The repayment plus every unpaid coupon, which on a new bond is all of them.
+        val owed = borrower(0).toBigInt + borrower(7).toBigInt * (borrower(8) - lender(3)).toBigInt
+        val start = payload(0)
+        val startYield = payload(1)
+        val end = payload(2)
+        val endYield = payload(3)
+        val now = HEIGHT.toLong
+        // HEIGHT held within the yield line: the yield is flat before its start and after its end.
+        val at = if (now < start) start else if (now > end) end else now
+        val span = (end - start).toBigInt
+        // The yield at this height multiplied by span, which keeps it exact without a division.
+        val rate = startYield.toBigInt * span +
+            (endYield.toBigInt - startYield.toBigInt) * (at - start).toBigInt
+        // 10000 basis points times 262800 blocks.
+        val year = 2628000000L.toBigInt
+        sigmaProp(
+            assetMatches &&
+            startYield >= 0L && endYield >= 0L && end > start &&
+            remaining > 0L && principal > 0L && borrower(0) > 0L &&
+            // Multiplied out, not divided: the least principal is the exact price rounded up.
+            principal.toBigInt * (year * span + rate * remaining.toBigInt) >= owed * year * span)
+    }
+}
