@@ -306,8 +306,8 @@ maturity, the figure the matching order already ranks by. A lend offer's curve i
 to maturity, not by height, so it needs no grid either.
 
 What the grid gives is identical maturities. Bonds can only be pooled into one fungible token when
-they mature at the same height. Series, a planned layer, group bonds of one market, one maturity
-height and one collateral policy that way, and a series pool can require `maturity % 21600 == 0`.
+they mature at the same height. [Series pools](ZC_SERIES_POOLS.md) group bonds of one market, one maturity
+height and one collateral policy that way. The CLI puts new series on the grid unless told otherwise.
 Because `ZC_Standard_Bond`'s Extinguish path can burn all 3 bond units with a borrower co-spend,
 any future series pool or pullable vault holding `(asset, 1)` must explicitly pin `CONST_VAULT_HASH`
 on its pull/sweep path rather than treating a 3-unit burn alone as proof of settlement.

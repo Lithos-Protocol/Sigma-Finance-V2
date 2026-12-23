@@ -1,0 +1,398 @@
+package org.lithosprotocol.sigmafi
+package specs.app
+
+import org.ergoplatform.appkit._
+import org.lithosprotocol.sigmafi.app.Protocol._
+import org.lithosprotocol.sigmafi.mutations.{Token, UTXO}
+import org.lithosprotocol.sigmafi.standard._
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.propspec.AnyPropSpec
+
+class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
+  import SeriesProtocol._
+
+  for (m <- Market.all; lag <- Seq(0, 3)) {
+    val s = Scene(m)
+    val timing = if (lag == 0) "" else s" (each transaction lands $lag blocks late)"
+
+    property(s"$m series: mint, lend, enter, repay, sweep, mature and close, every step from the command line$timing") {
+      withCtx { ctx =>
+        val w = funded(ctx, lag)
+        val (b, l, e, o) = (borrower(ctx), lender(ctx), executor(ctx), other(ctx))
+        val id = open(w, s)
+        val first = w.pool(id)
+        first.cash shouldBe s.raw(20)
+        first.supply shouldBe s.raw(20) * unitsPerRaw(m)
+        first.terms.maturity shouldBe w.h + 4000L
+        first.worth(first.supply, w.now) shouldBe (if (s.erg) first.value(w.now) else s.raw(20))
+        w.tokens(l)(id) shouldBe first.supply
+
+        // Primary: a borrower's order, filled by anyone from the pool.
+        val back = Units.amount(s.raw(5) * 103 / 100, m).split(" ").head
+        val order = w.cli(b, s.order(5, back, if (s.erg) 9 else 600, first.terms.maturity)).head
+        w.works should contain(s"lend-series $id --order ${order.id}")
+        val before = w.balance(b, m)
+        w.cli(e, s"lend-series $id --order ${order.id}")
+        (w.balance(b, m) - before) should be >= s.raw(5)
+        val lent = w.pool(id)
+        (lent.count, lent.face, lent.principal) shouldBe ((1L, s.raw(5) * 103 / 100, s.raw(5)))
+        val Seq(position) = w.loans(id)
+        position.state shouldBe a[LivePosition]
+
+        // Entry: directly, and through a resting order a batcher fills, at one price.
+        w.at(w.now + 100)
+        w.cli(o, s"deposit-series $id --amount ${s.money(3)}")
+        val direct = w.tokens(o)(id)
+        val resting = w.cli(o, s"deposit-series $id --amount ${s.money(3)} --queue").head
+        w.works should contain(s"fill-series-orders $id ${resting.id}")
+        w.cli(e, s"fill-series-orders $id")
+        val queued = w.tokens(o)(id) - direct
+        // The same money a transaction later: only rounding, and in ERG nothing else, separates them.
+        BigDecimal(queued - direct).abs should be <= BigDecimal(direct) / 1000000 + 1
+        val grown = w.pool(id)
+        grown.cash shouldBe lent.cash + s.raw(6)
+        grown.worth(direct, w.now + 8) should (be <= s.raw(3) and be >= s.raw(3) * 9999 / 10000 - 1)
+
+        // Secondary: a lender's whole bond, bought from an ordinary ask.
+        val held = w.cli(b, s.order(2, Units.amount(s.raw(2) * 104 / 100, m).split(" ").head, if (s.erg) 4 else 300, first.terms.maturity)).head
+        w.cli(l, s"fill-order ${held.id}")
+        val ask = w.cli(l, s"sell ${held.id} --market $m --amount 1 --price ${s.money(2)}").head
+        w.works should contain(s"lend-series $id --ask ${ask.id}")
+        val paid = w.balance(l, m)
+        w.cli(e, s"lend-series $id --ask ${ask.id}")
+        if (s.erg) (w.balance(l, m) - paid) shouldBe s.raw(2) else (w.balance(l, m) - paid) shouldBe s.raw(2)
+        w.pool(id).count shouldBe 2L
+
+        // Early repayment, swept straight from the vault.
+        w.at(w.now + 500)
+        w.cli(b, s"repay ${w.loans(id).map(_.state).collect { case LivePosition(x) if x.asset == order.id => x.box.id }.head}")
+        w.no(e, s"redeem-series $id") should include("pays out from its maturity")
+        val sweep = w.works.find(_.startsWith(s"sweep-series $id")).get
+        w.cli(e, sweep)
+        val swept = w.pool(id)
+        swept.count shouldBe 1L
+        // Principal and slope of the other loan are untouched.
+        (swept.principal, swept.face) shouldBe ((s.raw(2), s.raw(2) * 104 / 100))
+
+        // Maturity: the last borrower repays just before it, and holders leave.
+        w.at(first.terms.maturity.toInt - 6)
+        w.cli(b, s"repay ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+        w.at(first.terms.maturity.toInt)
+        w.no(o, s"redeem-series $id") should include("not swept yet")
+        w.no(o, s"redeem-series $id --queue --early") should include("--min")
+        val leaving = w.cli(o, s"redeem-series $id --queue").head
+        w.works.exists(_.startsWith("fill-series-orders")) shouldBe false
+        w.cli(e, s"sweep-series $id")
+        w.pool(id).empty shouldBe true
+        val owed = w.pool(id).worth(direct + queued, w.now)
+        val had = w.balance(o, m)
+        w.cli(e, s"fill-series-orders $id ${leaving.id}")
+        (w.balance(o, m) - had) should be >= owed
+        val end = w.balance(l, m)
+        w.cli(l, s"redeem-series $id")
+        // The founder, there throughout, earns more than the seed net of the loans' ERG costs.
+        if (!s.erg) (w.balance(l, m) - end) should be > s.raw(20)
+        info(s"seed ${Units.amount(s.raw(20), m)} came back as ${Units.amount(w.balance(l, m) - end, m)}")
+        w.as(e).seriesPools() shouldBe empty
+        w.chain.unspent.values.exists(_.additionalTokens.toArray.exists(_._1.toArray.sameElements(id.getBytes))) shouldBe false
+      }
+    }
+
+    property(s"$m default: deposits stop, the lot sells, the borrower gets the surplus and the pool what it is owed$timing") {
+      withCtx { ctx =>
+        val w = funded(ctx, lag)
+        val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
+        val id = open(w, s, "--auction-length 100 --auction-expiry 200 --auction-fallback 100")
+        val back = Units.amount(s.raw(5) * 105 / 100, m).split(" ").head
+        val order = w.cli(b, s.order(5, back, if (s.erg) 1 else 600, w.pool(id).terms.maturity,
+          if (s.erg) s"--collateral-token $SigUsd:1700" else "")).head
+        w.cli(e, s"lend-series $id --order ${order.id}")
+        val maturity = w.pool(id).terms.maturity.toInt
+        val live = w.loans(id).head
+        w.at(maturity)
+        w.no(e, s"pull-slot ${live.slot.box.id}") should include("not settled")
+        w.cli(e, s"liquidate ${live.state.asInstanceOf[LivePosition].bond.box.id}")
+        w.works should contain(s"pull-slot ${live.slot.box.id}")
+        w.no(e, s"sweep-series $id ${live.slot.box.id}") should include("pull it first")
+        w.no(o, s"redeem-series $id --units 1") should include("units")
+        w.cli(e, s"pull-slot ${live.slot.box.id}")
+        val auction = w.loans(id).head
+        auction.state shouldBe AuctionPosition
+        w.no(e, s"sweep-series $id ${auction.slot.box.id}") should include("still selling")
+        val face = auction.slot.face
+        auction.slot.target(maturity) shouldBe face * 250 / 100
+        w.at(maturity + 50)
+        val target = auction.slot.target(w.now)
+        target should (be < face * 250 / 100 and be > auction.slot.owed)
+        val before = w.balance(b, m)
+        w.cli(o, s"buy-slot ${auction.slot.box.id}")
+        (w.balance(b, m) - before) shouldBe target - auction.slot.owed
+        val sold = w.loans(id).head
+        sold.state shouldBe CashPosition
+        sold.slot.held shouldBe auction.slot.owed
+        val cash = w.pool(id).cash
+        w.cli(e, s"sweep-series $id")
+        (w.pool(id).cash - cash) should be >= auction.slot.owed
+        w.pool(id).empty shouldBe true
+      }
+    }
+  }
+
+  property("an all-ERG default in an ERG series is split at the pull, with no auction") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.Erg)
+      val (b, e) = (borrower(ctx), executor(ctx))
+      val id = open(w, s)
+      val order = w.cli(b, s.order(5, "5.2", 9, w.pool(id).terms.maturity)).head
+      w.cli(e, s"lend-series $id --order ${order.id}")
+      w.at(w.pool(id).terms.maturity.toInt)
+      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      val before = w.nano(b)
+      val slot = w.loans(id).head.slot
+      w.cli(e, s"pull-slot ${slot.box.id}")
+      (w.nano(b) - before) shouldBe erg("9") - slot.owed
+      w.loans(id).head.state shouldBe CashPosition
+      w.no(e, s"buy-slot ${w.loans(id).head.slot.box.id}") should include("no open auction")
+      w.cli(e, s"sweep-series $id")
+      w.pool(id).empty shouldBe true
+    }
+  }
+
+  property("before maturity: an oracle liquidation blocks entry until it is swept, by hand or by a batcher") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.SigUsd)
+      val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
+      val id = open(w, s)
+      val order = w.cli(b, s.order(5, "520", 500, w.pool(id).terms.maturity)).head
+      w.cli(e, s"lend-series $id --order ${order.id}")
+      val resting = w.cli(o, s"deposit-series $id --amount 100 --queue").head
+      // ERG falls: the loan is short of its ratio but not settled yet.
+      w.at(w.now + 40, price * 2)
+      w.notes(o, s"deposit-series $id --amount 100").exists(_.contains("less oracle-priced collateral")) shouldBe true
+      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      w.no(o, s"deposit-series $id --amount 100") should include("could pay for a loss")
+      w.works.exists(_.startsWith("fill-series-orders")) shouldBe false
+      w.notes(o, s"deposit-series $id --amount 100 --allow-unswept").exists(_.contains("WARNING")) shouldBe true
+      val ran = w.runBatch()
+      ran.filter(_._1.startsWith("pull-slot")).map(_._2) shouldBe Seq(true)
+      w.cli(o, s"buy-slot ${w.loans(id).head.slot.box.id}")
+      w.runBatch().filter(_._1.startsWith("sweep-series")).map(_._2) shouldBe Seq(true)
+      w.pool(id).empty shouldBe true
+      w.cli(e, s"fill-series-orders $id ${resting.id}")
+      w.tokens(o).contains(id) shouldBe true
+    }
+  }
+
+  property("resting orders: owners cancel, anyone refunds after expiry, minimums and the wrong series are refused") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val (e, o) = (executor(ctx), other(ctx))
+      for (m <- Market.all) {
+        val s = Scene(m)
+        val id = open(w, s)
+        val second = open(w, s)
+        val kept = w.cli(o, s"deposit-series $id --amount ${s.money(1)} --queue --expires-in 50").head
+        val guarded = w.cli(o, s"deposit-series $id --amount ${s.money(1)} --protected --expires-in 50").head
+        w.prints(o, s"series $id") should include("protected deposit")
+        val greedy = w.cli(o, s"deposit-series $id --amount ${s.money(1)} --queue --min ${formatUnits(s.raw(2) * unitsPerRaw(m), m)}").head
+        w.no(e, s"fill-series-orders $second ${kept.id}") should include("another series")
+        w.no(e, s"fill-series-orders $id ${greedy.id}") should include("under its minimum")
+        w.no(e, s"cancel-series-order ${kept.id}") should include("only the owner")
+        w.no(e, s"refund-series-order ${kept.id}") should include("expires at height")
+        w.cli(o, s"cancel-series-order ${greedy.id}")
+        val cancelled = w.cli(o, s"deposit-series $id --amount ${s.money(1)} --protected --lithos-only").head
+        w.cli(o, s"cancel-series-order ${cancelled.id}")
+        w.at(w.now + 50)
+        w.no(e, s"fill-series-orders $id ${kept.id}") should include("expired")
+        val before = w.balance(o, m)
+        w.cli(e, s"pack ${kept.id} ${guarded.id}")
+        (w.balance(o, m) - before) should be >= s.raw(2)
+        // Several deposits share one transaction and one price.
+        val queue = Seq(3, 1, 1).map(n => w.cli(o, s"deposit-series $id --amount ${s.money(n)} --queue").head.id)
+        val filled = w.cli(e, s"fill-series-orders $id ${queue.mkString(" ")}")
+        val units = filled.take(3).map(_.tokens.head.amount)
+        units(0) should (be >= units(1) * 3 and be <= units(1) * 3 + 2)
+        units(1) shouldBe units(2)
+      }
+    }
+  }
+
+  property("early redemption takes only the cash held and leaves the unswept loans to those who stay") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.SigUsd)
+      val (b, l, e) = (borrower(ctx), lender(ctx), executor(ctx))
+      val id = open(w, s)
+      val order = w.cli(b, s.order(10, "1040", 1100, w.pool(id).terms.maturity)).head
+      w.cli(e, s"lend-series $id --order ${order.id}")
+      w.at(w.pool(id).terms.maturity.toInt)
+      w.no(l, s"redeem-series $id --early") should include("someone must stay")
+      val half = formatUnits(w.pool(id).supply / 2, Market.SigUsd)
+      val before = w.balance(l, Market.SigUsd)
+      w.cli(l, s"redeem-series $id --early --units $half")
+      (w.balance(l, Market.SigUsd) - before) shouldBe 50000L
+      val resting = w.cli(l, s"redeem-series $id --early --queue --units 100 --min 40").head
+      w.cli(e, s"fill-series-orders $id ${resting.id}")
+      w.pool(id).count shouldBe 1L
+      w.pool(id).face shouldBe 104000L
+    }
+  }
+
+  property("the pool refuses what its contracts would, and a pool nobody minted is not a series") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.Erg)
+      val (b, l, e, o) = (borrower(ctx), lender(ctx), executor(ctx), other(ctx))
+      val id = open(w, s, s"--lend-from ${w.h + 100}")
+      val at = w.pool(id).terms.maturity
+      def reason(line: String): String = w.no(e, s"lend-series $id --order ${w.cli(b, line).head.id}")
+      reason(s.order(5, "5.2", 9, at)) should include("lends from height")
+      w.at(w.h + 100)
+      reason(s.order(5, "5.01", 9, at)) should include("for a repayment of at least")
+      reason(s.order(5, "5.2", 9, at + 1)) should include("not the series'")
+      reason(s.order(5, "5.2", 9, at).replace("oracle --ratio 140", "maturity")) should include("oracle rule")
+      reason(s.order(19, "25", 50, at)) should include("over 95%")
+      reason(s.order(30, "45", 80, at)) should include("cannot cover")
+      reason(s"create-order --market SigUSD --principal 5 --repayment 6 --collateral-erg 50 --maturity $at --exact-maturity " +
+        "--liquidation oracle --ratio 140") should include("series lends ERG")
+      w.no(o, s"deposit-series $id --amount 0.01") should include("at least 0.1 ERG")
+      w.no(l, "create-series --capital 1 --term 4000 --exact-maturity --rates 4:10:50 --collateral-floor 130 --auction-opening 90 --auction-floor 100") should
+        include("opens at or above its floor")
+      // The same box under the pool script, holding a majority of a token someone minted themselves.
+      val real = w.pool(id)
+      val fakeId = org.ergoplatform.sdk.ErgoId.create("fe" * 32)
+      w.seed(real.box.toUTXO.setTokens(Token(fakeId, real.reserveUnits), real.box.tokens(1)))
+      w.no(o, s"deposit-series $fakeId --amount 1") should include("not minted by the standard series mint")
+      w.prints(o, "series") should include("were not minted by the series mint")
+      w.at(real.terms.cutoff.toInt - 1)
+      w.no(o, s"deposit-series $id --amount 1") should include("stopped taking deposits")
+    }
+  }
+
+  property("genesis: a request can be cancelled, a stale one only cancelled, and a batcher finds the live one") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.SigUsd)
+      val (l, e) = (lender(ctx), executor(ctx))
+      val request = w.cli(l, s.create).head
+      w.works should contain(s"mint-series ${request.id}")
+      w.prints(l, "series --mine") should include("waiting to be minted")
+      w.no(e, s"cancel-series ${request.id}") should include("only the creator")
+      w.at(w.now + 3000)
+      w.no(e, s"mint-series ${request.id}") should include("only cancelled")
+      val before = w.balance(l, Market.SigUsd)
+      w.cli(l, s"cancel-series ${request.id}")
+      (w.balance(l, Market.SigUsd) - before) shouldBe s.raw(20)
+      w.tokens(l).values.max should be < Long.MaxValue / 2
+    }
+  }
+
+  property("refresh: an old pool goes alone, an old position keeps its borrower's script disclosed") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.Erg)
+      val (b, e) = (borrower(ctx), executor(ctx))
+      val id = open(w, s)
+      w.cli(e, s"lend-series $id --order ${w.cli(b, s.order(5, "5.2", 9, w.pool(id).terms.maturity)).head.id}")
+      val slot = w.loans(id).head.slot
+      w.no(e, s"refresh ${slot.box.id}") should include("can be refreshed from height")
+      w.at(w.now + 525700)
+      val poolBox = w.pool(id).box
+      val fresh = w.cli(e, s"refresh ${poolBox.id}").head
+      (poolBox.value - fresh.value) shouldBe StandardProtocol.RefreshBounty
+      w.cli(e, s"refresh ${slot.box.id}")
+      val moved = w.loans(id).head
+      moved.slot.borrowerHash.toSeq shouldBe slot.borrowerHash.toSeq
+      moved.slot.box.value should be < slot.box.value
+      moved.slot.box.value should be >= MinBox + slot.pullFee + slot.sweepFee
+      info(s"slot refreshed for ${slot.box.value - moved.slot.box.value} nanoERG")
+    }
+  }
+
+  property("a SigUSD series runs short of ERG, buys more for its SigUSD from anyone, and lends again") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.SigUsd)
+      val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
+      // Enough ERG for one loan, and a target of a few.
+      val id = open(w, s, "--erg-reserve 0.1 --erg-target 0.4")
+      val at = w.pool(id).terms.maturity
+      val Seq(first, second) = Seq.fill(2)(w.cli(b, s.order(5, "520", 500, at)).head.id)
+      w.cli(e, s"lend-series $id --order $first")
+      val short = w.no(e, s"lend-series $id --order $second")
+      short should include("cannot cover")
+      short should include("refill-series")
+
+      val before = w.pool(id)
+      val gap = erg("0.4") - before.ergReserve
+      w.no(o, s"refill-series $id --amount 0.4") should include("buys at most")
+      w.no(o, s"refill-series $id --amount 0.005") should include("at least 0.01 ERG")
+      w.no(o, s"refill-series ${open(w, Scene(Market.Erg))}") should include("only a SigUSD series")
+      val had = w.balance(o, Market.SigUsd)
+      w.cli(o, s"refill-series $id")
+      val after = w.pool(id)
+      after.ergReserve shouldBe erg("0.4")
+      val paid = (BigInt(gap) * 100 * 10200 / (BigInt(price) * 10000)).toLong
+      (w.balance(o, Market.SigUsd) - had) shouldBe paid
+      (before.cash - after.cash) shouldBe paid
+      after.state shouldBe before.state
+      w.no(o, s"refill-series $id") should include("buys ERG only up to")
+      w.cli(e, s"lend-series $id --order $second")
+
+      // What that loan used is too little for the premium to pay a miner fee, so a batcher waits. A wider gap it sees,
+      // and fills only when asked to use its own ERG.
+      w.works should not contain s"refill-series $id"
+      val wide = open(w, s, "--erg-reserve 0.1 --erg-target 2")
+      w.works should contain(s"refill-series $wide")
+      w.runBatch().exists(_._1.startsWith("refill-series")) shouldBe false
+      w.as(e).runBatch(line => scala.util.Try(w.cli(e, line)).isSuccess, maxRounds = 1, refill = true) should
+        contain(s"refill-series $wide" -> true)
+      w.pool(wide).ergReserve shouldBe erg("2")
+
+      // A gift has no limit, needs no price, and still works when the series buys no more.
+      w.no(o, s"refill-series $id --gift") should include("--amount")
+      val held = w.pool(id).ergReserve
+      w.cli(o, s"refill-series $id --gift --amount 1")
+      w.pool(id).ergReserve shouldBe held + erg("1")
+      w.at(at.toInt - 30)
+      w.no(o, s"refill-series $id") should include("until height")
+      w.cli(o, s"refill-series $id --gift --amount 0.02")
+    }
+  }
+
+  property("a series states what its curve earns, and one loan's repayment comes to that average") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val expected = Seq("4:10:50" -> Seq(588L, 700L, 844L, 984L), "4:16:60" -> Seq(775L, 1000L, 1189L, 1355L))
+      for ((rates, averages) <- expected) {
+        val id = w.cli(lender(ctx), Scene(Market.Erg).create.replace("4:10:50", rates).replace("--capital 20", "--capital 900")).head
+        w.cli(executor(ctx), s"mint-series ${id.id}")
+        val p = w.pool(id.id)
+        Seq(5000L, 8000L, 9000L, 9500L).map(p.terms.averageRateBps) shouldBe averages
+        w.prints(lender(ctx), s"series ${id.id}") should include(s"${Units.percent(averages(1))} on average with 80")
+        for ((lent, average) <- Seq(5000L, 8000L, 9000L, 9500L).zip(averages)) {
+          val price = p.cash / 10000 * lent
+          val interest = p.minimumFace(price, w.now, primary = true, 0L) - price - p.fixedCharge(0L)
+          val paid = BigDecimal(interest) * 262800 * 10000 / (BigDecimal(price) * (p.terms.maturity - w.now))
+          // The pool first pays the fill's own costs, so on a large pool the loan uses a hair more of it than named.
+          withClue(s"$rates at $lent: ")((paid - average).abs should be < BigDecimal(1))
+        }
+      }
+    }
+  }
+
+  property("a loan too small for the liquidation reserve is refused, and a series that could never lend is not posted") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val (b, l, e) = (borrower(ctx), lender(ctx), executor(ctx))
+      val id = open(w, Scene(Market.Erg))
+      val line = s"create-order --principal 0.1 --repayment 0.13 --collateral-erg 0.3 --maturity ${w.pool(id).terms.maturity} " +
+        "--exact-maturity --liquidation oracle --ratio 140"
+      w.no(e, s"lend-series $id --order ${w.cli(b, line).head.id}") should include("too small for the series' 0.05 ERG liquidation reserve")
+      w.no(l, "create-series --capital 1 --term 4000 --exact-maturity --rates 4:10:50 --collateral-floor 105 --auction-opening 250 --auction-floor 90") should
+        include("could never lend")
+    }
+  }
+}

@@ -48,16 +48,20 @@ case class StdLoan(market: Market, principal: Long, repayment: Long, collateralE
 class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, out: String => Unit = println,
                   val protocol: StandardProtocol = new StandardProtocol(), scripts: ScriptBook = new ScriptBook)
   extends AppBase(ctx, node, settings, out, scripts)
-    with StandardShares with StandardAsks with StandardOffers with StandardBatch with StandardWraps {
+    with StandardShares with StandardAsks with StandardOffers with StandardBatch with StandardWraps with StandardSeries {
 
   import StandardProtocol._
 
-  protected def nameOf(tree: ErgoTree): Option[String] = protocol.nameOf(tree)
+  protected def nameOf(tree: ErgoTree): Option[String] = protocol.nameOf(tree).orElse(series.nameOf(tree))
 
-  /** The borrower, owner or seller hash in each output's named-script register. */
+  /** The borrower, owner or seller hash in each output's named-script register. A series position names a borrower after its pool. */
   override protected def namedScripts(outputs: Seq[UTXO]): Seq[Array[Byte]] =
     outputs.flatMap { o =>
-      protocol.namedScriptRegister(o.contract.ergoTree).flatMap(r => o.registers.lift(r - 4))
+      def bytes(r: Int): Option[Array[Byte]] = o.registers.lift(r - 4)
+        .flatMap(v => Try(v.getValue.asInstanceOf[sigma.Coll[Byte]].toArray).toOption)
+      val inSeries = if (series.isSlot(o.contract.ergoTree)) bytes(7).filter(_.length == 64).map(_.drop(32))
+        else if (series.namesOwner(o.contract.ergoTree)) bytes(4).filter(_.length == 32) else None
+      inSeries ++ protocol.namedScriptRegister(o.contract.ergoTree).flatMap(r => o.registers.lift(r - 4))
         .flatMap(v => Try(v.getValue.asInstanceOf[sigma.Coll[Byte]].toArray).toOption)
         .filter(b => b.length == 32 || (protocol.isShareMint(o.contract.ergoTree) && b.length == 64)).map(_.take(32))
     }

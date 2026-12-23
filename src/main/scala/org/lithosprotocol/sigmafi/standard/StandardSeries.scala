@@ -1,0 +1,832 @@
+package org.lithosprotocol.sigmafi
+package standard
+
+import org.ergoplatform.appkit.ErgoValue
+import org.ergoplatform.sdk.ErgoId
+import org.lithosprotocol.sigmafi.app.Protocol._
+import org.lithosprotocol.sigmafi.app._
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
+import scorex.util.encode.Base16
+import sigma.ast.ErgoTree
+
+import scala.util.Try
+
+/** Where one of a series' positions stands. */
+sealed trait PositionState
+case class LivePosition(bond: StdBond) extends PositionState
+/** Paid to the bond vault and not collected yet. */
+case class SettledPosition(settlement: StdSettlement) extends PositionState
+case object AuctionPosition extends PositionState
+case object CashPosition extends PositionState
+/** Its bond is in none of the places a client can read, such as a settlement still in the mempool. */
+case object UnknownPosition extends PositionState
+
+case class SeriesPosition(slot: SeriesSlot, state: PositionState) {
+  /** Ready to return to the pool in one sweep. */
+  def sweepable: Boolean = state match {
+    case CashPosition => true
+    case SettledPosition(s) => !s.liquidated
+    case _ => false
+  }
+  /** Its loan may have ended in a loss that the pool's price does not show until it is swept. */
+  def doubtful: Boolean = state match {
+    case LivePosition(_) => false
+    case SettledPosition(s) => s.liquidated
+    case _ => true
+  }
+}
+
+/**
+ * Series pools (docs/ZC_SERIES_POOLS.md): shared funds that lend at one maturity through the standard's own orders
+ * and asks. A series is named by its unit token id, which stays put while its pool box moves with every action.
+ */
+trait StandardSeries extends AppBase { self: StandardApp =>
+  import SeriesProtocol._
+
+  lazy val series: SeriesProtocol = SeriesProtocol.pinned
+
+  // ═══ READING ══════════════════════════════════════════════════════════════
+
+  private def byTemplate(hash: String): Seq[InputUTXO] = decoded(nodeApi.unspentByTemplateHash(hash))
+  def seriesPools(): Seq[SeriesPool] = byTemplate(series.poolTemplate).flatMap(series.asPool)
+  def seriesRequests(): Seq[SeriesRequest] = byTemplate(series.requestTemplate).flatMap(series.asRequest)
+  def seriesIntents(): Seq[SeriesIntent] = byTemplate(series.intentTemplate).flatMap(series.asIntent)
+  def protectedOrders(): Seq[SeriesProtectedOrder] = byTemplate(series.protectedTemplate).flatMap(series.asProtected)
+
+  /**
+   * Whether the series mint made this pool. The unit token's id is the id of the box that minted it, so one lookup of
+   * that box settles it: a spent request under this market's mint, which issues a fixed supply and keeps the majority
+   * in the pool. Anyone can put a box under the pool script; nobody can give it a genuine majority.
+   */
+  def seriesVerified(p: SeriesPool): Boolean = seriesOrigin(p.lpId).exists { r =>
+    r.market == p.market && r.slotToken.id == p.slotToken && r.terms == p.terms && r.policyHash.sameElements(p.policyHash)
+  }
+  private val origins = scala.collection.mutable.Map.empty[ErgoId, Option[SeriesRequest]]
+  private def seriesOrigin(id: ErgoId): Option[SeriesRequest] = origins.getOrElseUpdate(id,
+    nodeApi.boxById(id.toString).filter(NodeJson.spentBy(_).isDefined)
+      .flatMap(j => Try(NodeJson.box(j)).toOption).flatMap(series.asRequest))
+
+  /** Whether purchases run the collateral policy this client knows. */
+  def knownPolicy(p: SeriesPool): Boolean = p.policyHash.sameElements(protocol.market(p.market).policy.hashedValueBytes)
+
+  /** The pool of a series by its unit token id, refused unless the series mint made it. */
+  def seriesPool(id: String): SeriesPool = {
+    val token = Try(ErgoId.create(id)).getOrElse(fail(s"$id is not a token id"))
+    val found = seriesPools().filter(p => p.lpId == token)
+    val p = found.headOption.getOrElse(fail(s"no open series has units $id"))
+    if (!seriesVerified(p)) fail(s"series $id was not minted by the standard series mint: its units prove nothing")
+    unspent(p.box.id.toString) // Refuses a pool box this session already spent and the index still lists.
+    p
+  }
+
+  /** Every unswept position. The slot token exists only in the pool and its genuine slots. */
+  def positions(p: SeriesPool): Seq[SeriesPosition] = if (p.empty) Seq.empty else
+    decoded(nodeApi.unspentByTokenId(p.slotToken.toString)).flatMap(series.asSlot)
+      .filter(s => s.lpId == p.lpId && s.marker == Token(p.slotToken, 1L)).map(positionOf)
+
+  private def positionOf(s: SeriesSlot): SeriesPosition = SeriesPosition(s, s.asset match {
+    case Some(asset) =>
+      val holders = decoded(nodeApi.unspentByTokenId(asset.toString)).filter(_.tokens.headOption.contains(Token(asset, 2L)))
+      holders.flatMap(protocol.asSettlement).headOption.map(SettledPosition(_): PositionState)
+        .orElse(holders.flatMap(protocol.asBond).headOption.map(LivePosition(_))).getOrElse(UnknownPosition)
+    case None => if (s.ready) CashPosition else AuctionPosition
+  })
+
+  private def slotOf(id: String): SeriesSlot = {
+    val s = series.asSlot(unspent(id)).getOrElse(fail(s"$id is not a series position"))
+    if (!seriesPools().exists(p => p.lpId == s.lpId && p.slotToken == s.marker.id && seriesVerified(p)))
+      fail(s"$id does not carry the slot token of an open standard series")
+    s
+  }
+
+  /**
+   * The script a slot returns a borrower's surplus to. A purchase and a pull disclose it; if neither did, it is the
+   * one the bond's own fill paid, found through the slot this one came from.
+   */
+  private[standard] def slotBorrowerTree(s: SeriesSlot): ErgoTree = {
+    def viaFill(asset: ErgoId): Option[ErgoTree] = Try(bondRecord(asset).map(bondBorrowerTree)).toOption.flatten
+    def ancestor(box: InputUTXO, hops: Int): Option[ErgoId] =
+      if (hops == 0) None
+      else nodeApi.transactionById(box.input.getTransactionId)
+        .flatMap(_.hcursor.downField("inputs").focus).flatMap(_.asArray).getOrElse(Vector.empty)
+        .flatMap(j => Try(NodeJson.box(j)).toOption).flatMap(series.asSlot).find(_.marker.id == s.marker.id)
+        .flatMap(before => before.asset.orElse(ancestor(before.box, hops - 1)))
+    treeFor(s.borrowerHash, s.box, Seq.empty).orElse(s.asset.orElse(ancestor(s.box, 4)).flatMap(viaFill))
+      .filter(t => hashOf(t).sameElements(s.borrowerHash))
+      .getOrElse(fail(s"cannot find the script position ${s.box.id} returns a borrower's surplus to"))
+  }
+
+  // ═══ GENESIS ══════════════════════════════════════════════════════════════
+
+  /**
+   * Post a series for a batcher to mint. The transaction issues the slot token, every unit of which goes into the
+   * request: its id is the id of the transaction's first input. The seed buys the first units, one per nanoERG.
+   */
+  def createSeries(m: Market, seed: Long, terms: SeriesTerms, mintFee: Long, ergReserve: Long): Prepared = {
+    if (seed < minimumSeed(m)) fail(s"a $m series starts with at least ${Units.amount(minimumSeed(m), m)}")
+    if (BigInt(seed) * unitsPerRaw(m) > MaxUnits) fail(s"a $m series starts with at most ${Units.amount(MaxUnits / unitsPerRaw(m), m)}")
+    if (mintFee < StandardProtocol.MinBatchingFee) fail(s"the mint fee must be at least ${Fmt.erg(StandardProtocol.MinBatchingFee)}")
+    // Someone else mints it a little later, so the schedule must still hold then.
+    terms.problem(height.toLong).orElse(terms.problem(height.toLong + 10L)).foreach(fail)
+    if (terms.collateralFloorBps <= 10000L + terms.liquidationChargeBps)
+      fail(s"the collateral floor must be over 100% plus the ${Units.percent(terms.liquidationChargeBps)} liquidation charge, or the series could never lend")
+    if (m.token.isDefined && ergReserve < 2L * MinBox + terms.slotFunding + terms.fillFee + terms.reserve)
+      fail(s"a $m series needs ERG for its loans' boxes, reserves and fees: at least " +
+        Fmt.erg(2L * MinBox + terms.slotFunding + terms.fillFee + terms.reserve) + " to make one loan")
+    val wallet = walletBoxes.sortBy(b => (b.tokens.size, -b.value)).headOption.getOrElse(fail("the wallet holds no box to spend"))
+    val value = addAmount(mintFee, if (m.token.isEmpty) addAmount(seed, 2L * MinBox) else addAmount(ergReserve, MinBox))
+    val request = UTXO(series.market(m).mint, value,
+      Token(wallet.id, Long.MaxValue) +: m.token.map(Token(_, seed)).toSeq,
+      Seq(bytesValue(hashOf(myTree)), longsValue(terms.values: _*), bytesValue(protocol.market(m).policy.hashedValueBytes),
+        longsValue(mintFee, if (m.token.isEmpty) 0L else ergReserve), textsValue(StandardMetadata.series(m, terms): _*)))
+    prepare(s"Create $m series", plan(Seq(wallet), Seq(request), minted = Some(wallet.id)),
+      Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet") ++
+        m.token.map(_ => s"ERG for loans' boxes, reserves and fees: ${Fmt.erg(ergReserve)}, part of what the units claim").toSeq ++
+        describeTerms(m, terms) ++
+        Seq(s"any batcher mints it for its ${Fmt.erg(mintFee)} fee; output 0 is the request (`mint-series`, `cancel-series`)",
+          "nothing can change a series' terms once it is minted, and deposits stop at the cutoff"))
+  }
+
+  /** A series' terms, in the words a depositor needs. */
+  def describeTerms(m: Market, t: SeriesTerms): Seq[String] = {
+    val left = t.maturity - height
+    Seq(
+      s"every loan matures at height ${t.maturity} (${if (left > 0) s"$left blocks from now" else "passed"}); deposits stop at ${t.cutoff}; " +
+        (if (t.lendFrom == 0L) "it lends at once" else s"it lends from height ${t.lendFrom}"),
+      s"rate curve: ${Units.percent(t.baseBps)} rising to ${Units.percent(t.kinkRateBps)} at ${Units.percent(t.kinkBps)} lent and " +
+        s"${Units.percent(t.fullRateBps)} at 100%, never over ${Units.percent(t.capBps)} lent",
+      s"a loan pays the average of the curve over what it uses: loans pay ${Units.percent(t.averageRateBps(t.kinkBps))} on average with " +
+        s"${Units.percent(t.kinkBps)} lent and ${Units.percent(t.averageRateBps(t.capBps))} with ${Units.percent(t.capBps)}; plus the ERG each one costs" +
+        (if (t.loanCharge > 0L) s" and ${Units.amount(t.loanCharge, m)}" else ""),
+      s"collateral: at least ${Units.percent(t.collateralFloorBps)} of the repayment, at an oracle price at most ${t.oracleAge} blocks old, " +
+        s"in at most ${t.maxTokens} tokens; loans of at least ${Units.amount(t.minLoan, m)} and ${t.minBlocks} blocks",
+      s"after a default: the collateral is auctioned from ${Units.percent(t.openingBps)} of the repayment to ${Units.percent(t.floorBps)} over " +
+        s"${t.fall} blocks, holds to ${t.expiry}, then falls to nothing over ${t.fallback}; the borrower gets back what is over " +
+        s"the repayment, a ${Units.percent(t.liquidationChargeBps)} charge and the ${Fmt.erg(t.reserve)} liquidation reserve") ++
+      (if (m.token.isEmpty) Nil
+       else if (t.ergTarget == 0L) Seq("nobody is paid to refill the ERG it lends with: only gifts can (`refill-series --gift`)")
+       else Seq(s"it buys ERG for its loans' costs from anyone, up to ${Fmt.erg(t.ergTarget)} held, at the oracle price plus ${Units.percent(t.refillPremiumBps)}"))
+  }
+
+  def mintSeries(requestId: String): Prepared = {
+    val r = series.asRequest(unspent(requestId)).getOrElse(fail(s"$requestId is not a series mint request"))
+    r.terms.problem(height.toLong).foreach(p => fail(s"the request can no longer be minted, only cancelled: $p"))
+    val m = r.market
+    if (r.units < 1L || r.units > MaxUnits || r.seed < minimumSeed(m)) fail("the request's seed is out of bounds")
+    val creator = ownerTree(r.creatorHash, r.box, "series creator")
+    val id = r.box.id
+    val issue = UTXO(Contract(creator), MinBox, Seq(Token(id, r.units)), r.metadata.map(bytesValue))
+    val pool = UTXO(series.market(m).guard, if (m.token.isEmpty) addAmount(r.seed, MinBox) else r.ergReserve,
+      Seq(Token(id, Issued - r.units), r.slotToken) ++ r.box.tokens.drop(1),
+      Seq(longsValue(0L, 0L, 0L, 0L, 0L), longsValue(r.terms.values: _*),
+        bytesValue(r.policyHash ++ series.market(m).slot.hashedPropBytes ++ series.market(m).intent.hashedPropBytes)))
+    prepare(s"Mint series $requestId", plan(Seq(r.box), Seq(issue, pool), minted = Some(id)),
+      Seq(s"mints series $id: ${formatUnits(r.units, m)} units to its creator for ${Units.amount(r.seed, m)}",
+        s"you keep the ${Fmt.erg(r.mintFee)} mint fee, less the miner fee"))
+  }
+
+  /** The creator takes the seed back. The slot token is burned: only a pool gives it a use. */
+  def cancelSeries(requestId: String): Prepared = {
+    val r = series.asRequest(unspent(requestId)).getOrElse(fail(s"$requestId is not a series mint request"))
+    prepare(s"Cancel series request $requestId",
+      sweep(Seq(r.box, walletBoxAt(r.creatorHash, "creator")), burn = Seq(r.slotToken)))
+  }
+
+  // ═══ LENDING ══════════════════════════════════════════════════════════════
+
+  private def poolInput(p: SeriesPool, operation: SeriesMarket => Contract): InputUTXO =
+    p.box.withCtxVar(0.toByte, bytesValue(operation(series.market(p.market)).valueBytes))
+
+  /** The pool with new contents: `nano` ERG, `cash` of its currency, and what is left of its two token reserves. */
+  private def nextPool(p: SeriesPool, nano: Long, cash: Long, units: Long, state: Seq[Long]): UTXO =
+    UTXO(Contract(p.box.input.getErgoTree), nano,
+      Seq(Token(p.lpId, units), Token(p.slotToken, Long.MaxValue - state.head)) ++
+        p.market.token.filter(_ => cash > 0L).map(Token(_, cash)),
+      longsValue(state: _*) +: p.box.registers.slice(1, 3))
+
+  /** Why the series would not buy `bond` at `price` now, or None. `seller` is ERG it pays beside a token price. */
+  def purchaseRefusal(p: SeriesPool, bond: StdBond, price: Long, seller: Long, primary: Boolean,
+                      oracle: Option[OracleState]): Option[String] = {
+    val t = p.terms
+    val m = p.market
+    val now = height.toLong
+    val late = now + QuoteBlocks
+    val cost = p.purchaseErg(primary, seller) + (if (p.erg) price else 0L)
+    val face = bond.repayment
+    val rate = oracle.fold(0L)(_.price)
+    lazy val least = p.minimumFace(price, now, primary, rate)
+    lazy val debt = BigInt(p.owed(face, math.min(bond.feeReserve, t.reserve), rate))
+    if (bond.market != m) Some(s"the series lends $m, the bond repays ${bond.market}")
+    else if (!knownPolicy(p)) Some("the series runs a collateral policy this client does not know")
+    else if (bond.maturity != t.maturity) Some(s"the bond matures at ${bond.maturity}, not the series' ${t.maturity}")
+    else if (!p.erg && rate <= 0L) Some("the node's index has no single USD oracle pool box, which prices the series' ERG costs")
+    else if (now < t.lendFrom) Some(s"the series lends from height ${t.lendFrom}")
+    else if (t.maturity - late < t.minBlocks) Some(s"under ${t.minBlocks} blocks are left to maturity, the series' shortest loan")
+    else if (price < t.minLoan) Some(s"the series lends at least ${Units.amount(t.minLoan, m)}, not ${Units.amount(price, m)}")
+    else if (bond.collateral.size > t.maxTokens) Some(s"the bond carries ${bond.collateral.size} collateral tokens, over the series' ${t.maxTokens}")
+    else if (BigInt(p.box.value) - cost < MinBox || (!p.erg && p.cash < price))
+      Some(s"the series cannot cover ${Units.amount(price, m)}" + (if (p.erg) s" and ${Fmt.erg(cost - price)} of loan costs"
+        else s" and ${Fmt.erg(cost)}") + s": it holds ${Units.amount(p.cash, m)}" + (if (p.erg) "" else s" and ${Fmt.erg(p.ergReserve)}") +
+        (if (!p.erg && p.refillGap(now) >= MinRefill) ". Anyone may sell it ERG first (`refill-series`)" else ""))
+    else if (!p.withinCap(price, primary)) Some(s"it would lend over ${Units.percent(t.capBps)} of the series")
+    else if (least > face) Some(s"the series lends ${Units.amount(price, m)} for a repayment of at least " +
+      s"${Units.amount(least.min(BigInt(Long.MaxValue)).toLong, m)}, not ${Units.amount(face, m)}")
+    else if (debt * 10000 > BigInt(face) * t.collateralFloorBps)
+      Some(s"the loan is too small for the series' ${Fmt.erg(t.reserve)} liquidation reserve: after a default it would owe " +
+        s"${Units.amount(debt.toLong, m)}, over the ${Units.percent(t.collateralFloorBps)} of ${Units.amount(face, m)} its collateral must cover")
+    else if (!bond.liqHash.sameElements(protocol.market(m).oracleRule.hashedValueBytes))
+      Some("the bond's liquidation rule is not the oracle rule the series' policy requires")
+    else if (bond.payload.size < 2 || bond.payload(0) < t.collateralFloorBps || bond.payload(1) < t.oracleAge || bond.payload(1) > 100000L)
+      Some(s"the bond's own ratio is under ${Units.percent(t.collateralFloorBps)} or its oracle age is outside ${t.oracleAge} to 100000 blocks")
+    else oracle match {
+      case None => Some("the node's index has no single USD oracle pool box")
+      case Some(o) if now + 1L - o.created > t.oracleAge => Some(s"the oracle price is older than the series' ${t.oracleAge} blocks")
+      case Some(o) if !protocol.cover(bond, o.price).exists { case (c, d) => c * 10000 >= d * t.collateralFloorBps } =>
+        Some(s"the collateral is at ${protocol.ratioBps(bond, o.price).fold("?")(Units.percent)}, under the series' ${Units.percent(t.collateralFloorBps)}")
+      case Some(o) if protocol.belowOwnRatio(bond, o.price) =>
+        Some(s"the bond is under its own ${Units.percent(bond.payload(0))} ratio, so it could be liquidated at once")
+      case _ => None
+    }
+  }
+
+  /** The new position's slot and the pool that owns it. The slot's stamp is where its claim starts to accrue. */
+  private def bought(p: SeriesPool, bond: StdBond, price: Long, seller: Long, primary: Boolean, rate: Long,
+                     metadata: Seq[ErgoValue[_]]): (UTXO, UTXO) = {
+    val t = p.terms
+    val face = bond.repayment
+    val slope = (BigInt(face - price) * Scale / (t.maturity - height)).toLong
+    val counted = math.min(bond.feeReserve, t.reserve)
+    val slot = UTXO(series.market(p.market).slot, t.slotFunding, Seq(Token(bond.asset, 1L), Token(p.slotToken, 1L)),
+      metadata ++ Seq(bytesValue(p.lpId.getBytes ++ bond.borrowerHash),
+        longsValue((Seq(face, price) ++ t.values.slice(14, 21) ++ Seq(0L, slope, counted, p.owed(face, counted, rate))): _*),
+        ErgoValue.of(Holding)), Some(height))
+    val cost = p.purchaseErg(primary, seller) + (if (p.erg) price else 0L)
+    (slot, nextPool(p, p.box.value - cost, p.cash - price, p.reserveUnits,
+      Seq(p.count + 1L, p.face + face, p.principal + price, p.slope + slope, p.reserves + counted)))
+  }
+
+  private def lendNotes(p: SeriesPool, price: Long, face: Long, primary: Boolean): Seq[String] = Seq(
+    s"the series pays ${Units.amount(price, p.market)} for ${Units.amount(face, p.market)} at height ${p.terms.maturity}; " +
+      s"${Units.percent((BigInt(p.principal + price) * 10000 / p.capitalAfter(primary).max(1)).toLong)} of it is then lent",
+    s"you keep the series' ${Fmt.erg(p.terms.fillFee)} fill fee, less the miner fee")
+
+  /** Fill an order with a series' cash. Outputs: the position, the bond, the principal, the pool. */
+  def lendToOrder(seriesId: String, orderId: String): Prepared = {
+    val p = seriesPool(seriesId)
+    val original = protocol.asOrder(unspent(orderId)).getOrElse(fail(s"$orderId is not a ZC Standard order"))
+    val o = Try(oracle()).toOption.flatten
+    val (order, bond) = seriesOrder(p, original)
+    purchaseRefusal(p, bond, order.principal, order.principalErg, primary = true, o).foreach(r => fail(s"the series refuses this order: $r"))
+    guardRefusal(order, bond, o).foreach(r => fail(s"the order's fill guard refuses this fill: $r"))
+    o.foreach(readableOracle)
+    val rule = protocol.ruleOf(order.liqHash).getOrElse(fail("the order names a liquidation expression this client does not know"))
+    val start = height.toLong
+    val asset = order.box.id
+    val (slot, next) = bought(p, bond, order.principal, order.principalErg, primary = true, o.fold(0L)(_.price), bondMetadata(order, rule, start, bond.maturity))
+    val bondOut = UTXO(protocol.market(p.market).bond, addAmount(order.collateralErg, p.terms.reserve), Token(asset, 2L) +: order.collateral,
+      Seq(bytesValue(asset.getBytes), bytesValue(order.borrowerHash), longsValue(order.terms: _*),
+        tokensValue(order.principalTokens), bytesValue(order.liqHash), longsValue(p.terms.reserve, start, bond.maturity)), Some(height))
+    val principal = UTXO(Contract(borrowerTree(order.borrowerHash, order.box)), addAmount(order.expiryFee, order.principalErg),
+      order.principalTokens, Seq(bytesValue(asset.getBytes)))
+    val spend = poolInput(p, _.fillPrimary).withCtxVar(1.toByte, bytesValue(protocol.market(p.market).policy.valueBytes))
+      .withCtxVar(4.toByte, intValue(3))
+    prepare(s"Lend from series $seriesId to order $orderId",
+      plan(Seq(orderInput(order), spend), Seq(slot, bondOut, principal, next), minted = Some(asset), dataInputs = o.map(_.box).toSeq),
+      lendNotes(p, order.principal, order.repayment, primary = true))
+  }
+
+  /** The order as this series would fill it, and the bond that would make. */
+  private[standard] def seriesOrder(p: SeriesPool, original: StdOrder): (StdOrder, StdBond) = {
+    val chosen = if (original.window) Some(p.terms.maturity) else None
+    checkOrder(original, chosen)
+    val start = height.toLong
+    val order = resolveOrder(original, start, chosen)
+    (order, StandardProtocol.prospective(order, start, orderMaturity(original, start, chosen), p.terms.reserve))
+  }
+
+  /** Buy a whole live bond from an ask with a series' cash. Outputs: the seller's payout, the position, the pool. */
+  def lendToAsk(seriesId: String, askId: String): Prepared = {
+    val p = seriesPool(seriesId)
+    val ask = protocol.asAsk(unspent(askId)).getOrElse(fail(s"$askId is not a ZC Standard ask"))
+    val o = Try(oracle()).toOption.flatten
+    val (bond, price) = seriesAsk(p, ask)
+    purchaseRefusal(p, bond, price, MinBox, primary = false, o).foreach(r => fail(s"the series refuses this ask: $r"))
+    saleGuardRefusal(ask, bond, o).foreach(r => fail(s"the ask's sale guard refuses this sale: $r"))
+    o.foreach(readableOracle)
+    bondBorrowerTree(bond)
+    val origin = nodeApi.boxById(bond.asset.toString).filter(NodeJson.spentBy(_).isDefined)
+      .flatMap(j => Try(NodeJson.box(j)).toOption).map(_.bytes).getOrElse(fail(s"the order that minted ${bond.asset} is not in the node's index"))
+    val (slot, next) = bought(p, bond, price, MinBox, primary = false, o.fold(0L)(_.price), Seq.fill(3)(bytesValue(Array.emptyByteArray)))
+    val spend = Seq(2 -> 0, 3 -> 0, 5 -> 1, 6 -> 2, 7 -> 0).foldLeft(poolInput(p, _.buySecondary)
+      .withCtxVar(1.toByte, bytesValue(protocol.market(p.market).policy.valueBytes))
+      .withCtxVar(4.toByte, bytesValue(origin))) { case (b, (id, i)) => b.withCtxVar(id.toByte, intValue(i)) }
+    prepare(s"Buy bond ${bond.asset} for series $seriesId", plan(Seq(askInput(ask, 0, None), spend),
+      Seq(askPayout(ask, 1L, price), slot, next), dataInputs = bond.box +: o.map(_.box).toSeq),
+      lendNotes(p, price, bond.repayment, primary = false))
+  }
+
+  private[standard] def seriesAsk(p: SeriesPool, ask: StdAsk): (StdBond, Long) = {
+    if (ask.market != p.market) fail(s"the ask is paid in ${ask.market}, the series lends ${p.market}")
+    if (ask.token.amount != 1L) fail("a series buys whole bond units, one ask of one unit at a time")
+    checkFill(ask, 1L)
+    val bond = decoded(nodeApi.unspentByTokenId(ask.token.id.toString)).flatMap(protocol.asBond).find(_.asset == ask.token.id)
+      .getOrElse(fail(s"${ask.token.id} is not a live bond's unit: a series buys nothing else"))
+    val price = askPrice(ask, 1L)._1
+    (bond, if (p.erg) math.max(price, MinBox) else price)
+  }
+
+  // ═══ DEPOSITS AND REDEMPTIONS ═════════════════════════════════════════════
+
+  /**
+   * Lend `amount` through the series from this wallet now. The price counts every claim on its line, so a loan already
+   * settled at a loss, and not swept, still counts in full: such a deposit is refused unless `allowUnswept`.
+   */
+  def depositSeries(seriesId: String, amount: Long, allowUnswept: Boolean = false): Prepared = {
+    val p = seriesPool(seriesId)
+    checkDeposit(p, amount)
+    val notes = depositWarnings(p, allowUnswept)
+    val quote = height.toLong + QuoteAhead
+    val units = p.unitsFor(amount, quote).getOrElse(fail("the series has no value left to buy into"))
+    if (units < 1L) fail("the deposit is too small to buy a unit")
+    if (p.supply > MaxUnits - units) fail("the series is full")
+    val erg = p.ergFor(units)
+    val next = nextPool(p, p.box.value + (if (p.erg) amount else erg), p.cash + amount, p.reserveUnits - units, p.state)
+    val spend = poolInput(p, _.depositRedeem).withCtxVar(4.toByte, intValue(0)).withCtxVar(5.toByte, intValue(quote.toInt))
+    prepare(s"Deposit into series $seriesId",
+      plan(Seq(spend), Seq(next, UTXO(Contract(myTree), MinBox, Seq(Token(p.lpId, units))))),
+      Seq(s"${Units.amount(amount, p.market)} buys ${formatUnits(units, p.market)} units, ${Units.percent((BigInt(units) * 10000 / (p.supply + units)).toLong)} of the series",
+        s"redeem from height ${p.terms.maturity}: there is no earlier way out except selling the units") ++
+        (if (p.erg) Nil else Seq(s"plus ${Fmt.erg(erg)} for the units' part of the ERG the series lends with")) ++ notes)
+  }
+
+  private def checkDeposit(p: SeriesPool, amount: Long): Unit = {
+    if (height.toLong + 1L >= p.terms.cutoff) fail(s"the series stopped taking deposits at height ${p.terms.cutoff}")
+    if (amount < p.terms.minDeposit) fail(s"the series takes deposits of at least ${Units.amount(p.terms.minDeposit, p.market)}")
+    if (!knownPolicy(p)) fail("the series lends under a collateral policy this client does not know, so it cannot say what backs its loans")
+  }
+
+  private def depositWarnings(p: SeriesPool, allowUnswept: Boolean): Seq[String] = {
+    val held = positions(p)
+    val off = held.filter(_.doubtful)
+    if (off.nonEmpty && !allowUnswept)
+      fail(s"${off.size} of the series' ${p.count} loans ended in a liquidation, or cannot be read, and are not swept yet: " +
+        "the price still counts them in full, so a deposit now could pay for a loss. Wait for the sweep (`sweep-series`), or pass --allow-unswept")
+    val price = Try(oracle()).toOption.flatten
+    val short = held.map(_.state).collect { case LivePosition(b) => b }.filter(b => price.exists(o => protocol.ratioBps(b, o.price).exists(_ < 10000L)))
+    (if (off.isEmpty) Nil else Seq(s"WARNING: ${off.size} liquidated loan(s) still count in full in the price (--allow-unswept)")) ++
+      (if (short.isEmpty) Nil else Seq(s"WARNING: ${short.size} live loan(s) hold less oracle-priced collateral than they repay, but count in full in the price"))
+  }
+
+  /**
+   * Burn `units` for their part of the cash the series holds. Until every position is swept that gives up the rest,
+   * so it needs `early`. The last holder out closes the series and takes everything left.
+   */
+  def redeemSeries(seriesId: String, units: Option[Long], early: Boolean = false): Prepared = {
+    val p = seriesPool(seriesId)
+    if (height.toLong < p.terms.maturity) fail(s"the series pays out from its maturity, height ${p.terms.maturity}; until then its units can be sold with `sell`")
+    val mine = walletBoxes.flatMap(_.tokens).filter(_.id == p.lpId).map(_.amount).sum
+    val n = units.getOrElse(mine)
+    if (n < 1L || n > mine) fail(s"this wallet holds ${formatUnits(mine, p.market)} units of the series")
+    if (!p.empty && !early) fail(s"${p.count} loan(s) of ${Units.amount(p.face, p.market)} are not swept yet. Sweep them first " +
+      "(`sweep-series`), or pass --early to take the cash now and give up those claims to the holders who stay")
+    if (!p.empty && n >= p.supply) fail("someone must stay to own the loans not swept yet: redeem less than every unit")
+    val (nano, tokens) = p.payout(n)
+    val loss = if (p.empty) Nil else Seq(s"WARNING: gives up this wallet's part of ${Units.amount(p.face, p.market)} still to be swept, " +
+      s"about ${Units.amount((BigInt(p.face) * n / p.supply).toLong, p.market)}")
+    if (n == p.supply) {
+      val holders = walletBoxes.filter(_.tokens.exists(_.id == p.lpId))
+      prepare(s"Close series $seriesId", sweep(poolInput(p, _.depositRedeem) +: holders,
+        burn = Seq(Token(p.lpId, Issued), p.box.tokens(1))),
+        Seq(s"burns the last ${formatUnits(n, p.market)} units and takes everything left: ${Fmt.contents(p.box.value, p.box.tokens.drop(2))}"))
+    } else {
+      val next = nextPool(p, p.box.value - nano, if (p.erg) 0L else p.cash - tokens, p.reserveUnits + n, p.state)
+      prepare(s"Redeem from series $seriesId", plan(Seq(poolInput(p, _.depositRedeem).withCtxVar(4.toByte, intValue(0))), Seq(next)),
+        Seq(s"${formatUnits(n, p.market)} units pay ${Fmt.contents(nano, p.market.token.filter(_ => tokens > 0L).map(Token(_, tokens)).toSeq)}") ++ loss)
+    }
+  }
+
+  // ─── resting orders ───────────────────────────────────────────────────────
+
+  /**
+   * ERG a SigUSD depositor sends along for the units' part of the pool's ERG. The part is only known at the fill, so
+   * this carries half as much again as it is now; what is left returns with the units.
+   */
+  private def ergAllowance(p: SeriesPool, units: Long): Long = if (p.erg) 0L else p.ergFor(units) / 2L * 3L + MinBox
+
+  /** Units a deposit resting to `expiry` should get at least: today's book at the latest fill, less five percent for loans that pay early. */
+  private def restingMinimum(p: SeriesPool, amount: Long, expiry: Long): Long = {
+    val last = math.min(expiry, p.terms.cutoff)
+    math.max(1L, (BigInt(p.unitsFor(amount, last).getOrElse(fail("the series has no value left to buy into"))) * 95 / 100).toLong)
+  }
+
+  /** Leave a deposit for a batcher to fill at the pool's price then, for at least `minimum` units. */
+  def queueDeposit(seriesId: String, amount: Long, minimum: Option[Long], fee: Long, expiry: Long, allowUnswept: Boolean = false): Prepared = {
+    val p = seriesPool(seriesId)
+    checkDeposit(p, amount)
+    val notes = depositWarnings(p, allowUnswept)
+    val least = minimum.getOrElse(restingMinimum(p, amount, expiry))
+    val units = p.unitsFor(amount, height.toLong).getOrElse(0L)
+    postIntent(p, 0L, if (p.erg) Nil else p.market.token.map(Token(_, amount)).toSeq,
+      if (p.erg) amount else ergAllowance(p, units), least, fee, expiry, s"Queue deposit into series $seriesId",
+      Seq(s"deposits ${Units.amount(amount, p.market)} for at least ${formatUnits(least, p.market)} units (${formatUnits(units, p.market)} at this height)") ++
+        (if (p.erg) Nil else Seq(s"carries ${Fmt.erg(ergAllowance(p, units))} for the units' part of the series' ERG; what is not needed comes back with them")) ++ notes)
+  }
+
+  /** Leave units for a batcher to redeem from maturity on: once every position is swept, or `early` for a stated minimum. */
+  def queueRedemption(seriesId: String, units: Option[Long], minimum: Option[Long], early: Boolean, fee: Long, expiry: Long): Prepared = {
+    val p = seriesPool(seriesId)
+    val mine = walletBoxes.flatMap(_.tokens).filter(_.id == p.lpId).map(_.amount).sum
+    val n = units.getOrElse(mine)
+    if (n < 1L || n > mine) fail(s"this wallet holds ${formatUnits(mine, p.market)} units of the series")
+    if (expiry <= p.terms.maturity) fail(s"the order would expire at $expiry, before redemptions open at height ${p.terms.maturity}")
+    if (early && !minimum.exists(_ > 0L)) fail("an early redemption gives up loans not swept yet: name the least you accept with --min")
+    val least = minimum.getOrElse(0L)
+    postIntent(p, if (early) 2L else 1L, Seq(Token(p.lpId, n)), 0L, least, fee, expiry, s"Queue redemption from series $seriesId",
+      Seq(s"redeems ${formatUnits(n, p.market)} units " + (if (early) "from maturity, even with loans still to be swept" else "once every loan is swept") +
+        (if (least > 0L) s", for at least ${Units.amount(least, p.market)}" else "")))
+  }
+
+  private def postIntent(p: SeriesPool, action: Long, tokens: Seq[Token], nano: Long, minimum: Long, fee: Long, expiry: Long,
+                         title: String, notes: Seq[String]): Prepared = {
+    if (fee < StandardProtocol.MinBatchingFee) fail(s"the batcher fee must be at least ${Fmt.erg(StandardProtocol.MinBatchingFee)}")
+    if (expiry <= height.toLong + 1L) fail(s"the expiry $expiry is not above the current height $height")
+    if (minimum < 0L) fail("the minimum cannot be negative")
+    val box = UTXO(series.market(p.market).intent, addAmount(addAmount(nano, fee), MinBox), tokens,
+      Seq(bytesValue(hashOf(myTree)), bytesValue(p.lpId.getBytes), longsValue(action, minimum, fee, expiry)))
+    prepare(title, plan(Seq.empty, Seq(box)), notes ++ Seq(
+      s"any batcher fills it for its ${Fmt.erg(fee)} fee; from height $expiry anyone may return it to you for the same fee",
+      "output 0 is the order: `cancel-series-order` takes it back at any time"))
+  }
+
+  /** What a pool transaction gives one resting order: its output, and its part of the change to the pool. */
+  private case class Fill(intent: SeriesIntent, units: Long, erg: Long, tokens: Long, output: UTXO)
+
+  /** Why a batcher cannot fill `i` now, or its fill at quote height `quote`. */
+  private def fillOf(p: SeriesPool, i: SeriesIntent, quote: Long): Either[String, Fill] = {
+    val now = height.toLong
+    val name = s"${i.describe} ${i.box.id}"
+    val tag = Seq(bytesValue(i.box.id.getBytes))
+    if (i.lpId != p.lpId || i.market != p.market) Left(s"$name is for another series")
+    else if (now + 1L >= i.expiry) Left(s"$name expired at height ${i.expiry}")
+    else if (!discloses(i.ownerHash, i.box)) Left(s"$name does not disclose its owner's script (zcs1)")
+    else {
+      val owner = Contract(ownerTree(i.ownerHash, i.box, "owner"))
+      if (i.deposit) {
+        val units = p.unitsFor(i.amount, quote).getOrElse(0L)
+        val erg = p.ergFor(units)
+        val back = if (p.erg) MinBox else i.box.value - i.fee - erg
+        if (now + 1L >= p.terms.cutoff) Left(s"$name: deposits stopped at height ${p.terms.cutoff}")
+        else if (i.amount < p.terms.minDeposit) Left(s"$name is under the series' smallest deposit")
+        else if (units < 1L || units < i.minimum) Left(s"$name would get ${formatUnits(units, p.market)} units, under its minimum ${formatUnits(i.minimum, p.market)}")
+        else if (back < MinBox) Left(s"$name does not carry enough ERG for its part of the series' reserves")
+        else Right(Fill(i, units, if (p.erg) i.amount else erg, if (p.erg) 0L else i.amount, UTXO(owner, back, Seq(Token(p.lpId, units)), tag)))
+      } else {
+        val (nano, tokens) = p.payout(i.amount)
+        val paid = if (p.erg) nano else tokens
+        if (now < p.terms.maturity) Left(s"$name: redemptions open at height ${p.terms.maturity}")
+        else if (i.action == 1L && !p.empty) Left(s"$name waits until every loan is swept")
+        else if (paid < i.minimum) Left(s"$name would get ${Units.amount(paid, p.market)}, under its minimum ${Units.amount(i.minimum, p.market)}")
+        else Right(Fill(i, i.amount, nano, tokens, UTXO(owner, i.box.value - i.fee + nano,
+          p.market.token.filter(_ => tokens > 0L).map(Token(_, tokens)).toSeq, tag)))
+      }
+    }
+  }
+
+  /** Fill up to 12 resting orders of one kind in one transaction, every one at the same price. */
+  def fillSeriesOrders(seriesId: String, ids: Seq[String]): Prepared = {
+    val p = seriesPool(seriesId)
+    val intents = (if (ids.isEmpty) fillableIntents(p).map(_.box.id.toString) else ids.distinct)
+      .map(id => series.asIntent(unspent(id)).getOrElse(fail(s"$id is not a resting series order")))
+    if (intents.isEmpty) fail("no resting order can be filled now")
+    if (intents.size > BatchLimit) fail(s"a pool transaction fills at most $BatchLimit orders")
+    val deposit = intents.head.deposit
+    if (intents.exists(_.deposit != deposit)) fail("deposits and redemptions cannot share a transaction")
+    val quote = height.toLong + QuoteAhead
+    val fills = intents.map(fillOf(p, _, quote).fold(fail, identity))
+    val units = fills.map(_.units).sum
+    val n = fills.size
+    val base = poolInput(p, _.depositRedeem)
+    val reward = intents.map(_.fee).sum
+    val notes = fills.map(f => s"${f.intent.describe} ${f.intent.box.id}: ${formatUnits(f.units, p.market)} units " +
+      (if (deposit) s"for ${Units.amount(f.intent.amount, p.market)}" else s"pay ${Fmt.contents(f.erg, p.market.token.filter(_ => f.tokens > 0L).map(Token(_, f.tokens)).toSeq)}")) :+
+      s"you keep ${Fmt.erg(reward)} in batcher fees, less the miner fee"
+    val boxes = intents.map(_.box)
+    if (deposit) {
+      if (p.supply > MaxUnits - units) fail("the series is full")
+      val next = nextPool(p, p.box.value + fills.map(_.erg).sum, p.cash + fills.map(_.tokens).sum, p.reserveUnits - units, p.state)
+      prepare(s"Fill $n deposit(s) into series $seriesId", plan(
+        base.withCtxVar(4.toByte, intValue(n)).withCtxVar(5.toByte, intValue(quote.toInt)) +: boxes, fills.map(_.output) :+ next), notes)
+    } else if (units == p.supply && p.empty) {
+      // Every unit: the last order also gets the rounding dust and the pool's own box minimum.
+      val dust = if (p.erg) 0L else p.cash - fills.map(_.tokens).sum
+      val last = fills.last.output.addValue(p.box.value - fills.map(_.erg).sum)
+      val closing = if (dust <= 0L) last else last.setTokens(Token(p.market.token.get, fills.last.tokens + dust))
+      prepare(s"Close series $seriesId", plan(base +: boxes, fills.init.map(_.output) :+ closing,
+        burn = Seq(Token(p.lpId, Issued), p.box.tokens(1))), notes)
+    } else {
+      if (units >= p.supply) fail("someone must stay to own the loans not swept yet: leave one order out")
+      val next = nextPool(p, p.box.value - fills.map(_.erg).sum, if (p.erg) 0L else p.cash - fills.map(_.tokens).sum, p.reserveUnits + units, p.state)
+      prepare(s"Fill $n redemption(s) from series $seriesId", plan(base.withCtxVar(4.toByte, intValue(n)) +: boxes, fills.map(_.output) :+ next), notes)
+    }
+  }
+
+  /** The best-paying orders that fill together now: deposits before the cutoff, redemptions from maturity. */
+  private[standard] def fillableIntents(p: SeriesPool, all: Seq[SeriesIntent] = seriesIntents()): Seq[SeriesIntent] = {
+    val ready = all.filter(i => i.lpId == p.lpId).filter(i => fillOf(p, i, height.toLong + QuoteAhead).isRight)
+      .sortBy(i => (-i.fee, i.box.id.toString))
+    var units = 0L
+    ready.filter(_.deposit == (height.toLong < p.terms.maturity)).filter { i =>
+      val fits = i.deposit || p.empty || units + i.amount < p.supply
+      if (fits) units += i.amount
+      fits
+    }.take(BatchLimit)
+  }
+
+  // ─── protected deposits ───────────────────────────────────────────────────
+
+  /**
+   * Leave a deposit that fills only in a block whose builder proves every unswept loan was live one block before, so
+   * no hidden loss is in the price. It fills through a chain of transactions inside one block, which only software that
+   * builds blocks can make; this client posts, cancels and refunds the order.
+   */
+  def queueProtected(seriesId: String, amount: Long, minimum: Option[Long], fee: Long, refundFee: Long, expiry: Long,
+                     lithosOnly: Boolean): Prepared = {
+    val p = seriesPool(seriesId)
+    checkDeposit(p, amount)
+    if (fee < StandardProtocol.MinBatchingFee || refundFee < StandardProtocol.MinBatchingFee || refundFee > fee)
+      fail(s"the fees must be at least ${Fmt.erg(StandardProtocol.MinBatchingFee)}, and the refund fee at most the fill fee")
+    if (expiry <= height.toLong + 1L) fail(s"the expiry $expiry is not above the current height $height")
+    val units = p.unitsFor(amount, height.toLong).getOrElse(0L)
+    val least = minimum.getOrElse(restingMinimum(p, amount, expiry))
+    val nano = addAmount(addAmount(if (p.erg) amount else ergAllowance(p, units), fee), MinBox)
+    val order = UTXO(series.market(p.market).lithosOrder, nano, if (p.erg) Nil else p.market.token.map(Token(_, amount)).toSeq,
+      Seq(bytesValue(hashOf(myTree)), bytesValue(p.lpId.getBytes ++ p.slotToken.getBytes),
+        longsValue(least, fee, refundFee, expiry, if (lithosOnly) 1L else 0L), bytesValue(Array.emptyByteArray), longsValue(0L, 0L, 0L)))
+    prepare(s"Queue protected deposit into series $seriesId", plan(Seq.empty, Seq(order)), Seq(
+      s"deposits ${Units.amount(amount, p.market)} for at least ${formatUnits(least, p.market)} units",
+      s"fills only beside a proof that all of the series' unswept loans were live at the block before, for ${Fmt.erg(fee)}" +
+        (if (lithosOnly) ", and only in a block a Lithos miner builds" else ""),
+      "it needs a block builder that supports these orders; with none, it waits until it expires",
+      s"from height $expiry anyone may return it to you for ${Fmt.erg(refundFee)}; `cancel-series-order` takes it back at any time"))
+  }
+
+  // ─── cancel and refund ────────────────────────────────────────────────────
+
+  def cancelSeriesOrder(id: String): Prepared = {
+    val box = unspent(id)
+    val owner = series.asIntent(box).map(_.ownerHash).orElse(series.asProtected(box).map(_.ownerHash))
+      .getOrElse(fail(s"$id is not a resting series order"))
+    prepare(s"Cancel series order $id", sweep(Seq(box, walletBoxAt(owner, "owner"))))
+  }
+
+  def refundSeriesOrder(id: String): Prepared =
+    packed(s"Refund series order $id", Seq(seriesOrderRefund(unspent(id)).getOrElse(fail(s"$id is not a resting series order"))))
+
+  /** Both kinds name their refund by index; the protected order's sits at its own input index, as `packed` places it. */
+  private[standard] def seriesOrderRefund(box: InputUTXO): Option[Piece] = {
+    def piece(owner: Array[Byte], fee: Long, expiry: Long, input: Int => InputUTXO): Piece = {
+      if (height.toLong < expiry) fail(s"the series order expires at height $expiry; it can be refunded from then on")
+      if (fee < 0L || box.value - fee < MinBox) fail("the order's fee leaves no box minimum: only its owner can cancel it")
+      val refund = UTXO(Contract(ownerTree(owner, box, "owner")), box.value - fee, box.tokens, Seq(bytesValue(box.id.getBytes)))
+      Piece(box.id.toString, input, Seq(refund), fee, s"returns ${Fmt.contents(refund.value, refund.tokens)} to the owner of " +
+        s"series order ${box.id}, for its ${Fmt.erg(fee)} fee")
+    }
+    series.asIntent(box).map(i => piece(i.ownerHash, i.fee, i.expiry, n => box.withCtxVar(0.toByte, intValue(n))))
+      .orElse(series.asProtected(box).map(o =>
+        piece(o.ownerHash, o.refundFee, o.expiry, _ => box.withCtxVar(0.toByte, ErgoValue.of(2.toByte)))))
+  }
+
+  // ═══ SETTLEMENT ═══════════════════════════════════════════════════════════
+
+  /** A currency output returning a borrower's surplus, tagged with the position it came from. */
+  private def surplusOutput(s: SeriesSlot, surplus: Long): UTXO = {
+    val base = UTXO(Contract(slotBorrowerTree(s)), if (s.erg) surplus else MinBox,
+      s.market.token.map(Token(_, surplus)).toSeq, Seq(bytesValue(s.box.id.getBytes)))
+    base.setValue(math.max(base.value, minBoxValue(base)))
+  }
+
+  private def movedSlot(s: SeriesSlot, value: Long, tokens: Seq[Token], state: Byte, start: Long): UTXO =
+    UTXO(Contract(s.box.input.getErgoTree), value, tokens, Seq.fill(3)(bytesValue(Array.emptyByteArray)) ++
+      Seq(bytesValue(s.ids), longsValue(s.terms.updated(9, start): _*), ErgoValue.of(state)))
+
+  /**
+   * Bring a settled bond's payout into its position. Collateral that is not all lending currency goes to auction at
+   * once; an all-ERG payout in an ERG series is split right here between the series and the borrower.
+   */
+  def pullSlot(slotId: String): Prepared = {
+    val s = slotOf(slotId)
+    val asset = s.asset.getOrElse(fail("the position's bond is already pulled"))
+    val vault = settlementsOf(asset).find(_.box.tokens.head.amount == 2L).getOrElse(fail(s"bond $asset has not settled"))
+    slotBorrowerTree(s)
+    val proceeds = vault.proceeds
+    val auction = vault.liquidated && (!s.erg || proceeds.nonEmpty)
+    val (kept, surplus) = if (vault.liquidated && !auction) s.split(vault.box.value) else (vault.box.value, 0L)
+    val next = movedSlot(s, addAmount(s.box.value - s.pullFee, kept), s.marker +: proceeds,
+      if (auction) Auctioning else Ready, if (auction) height.toLong else 0L)
+    if (boxSize(next) > MaxBoxSize) fail(s"the position would be ${boxSize(next)} bytes with its collateral, above Ergo's $MaxBoxSize")
+    val refund = if (surplus > 0L) Seq(surplusOutput(s, surplus)) else Nil
+    val spend = refund.foldLeft(s.box.withCtxVar(0.toByte, intValue(0)))((b, _) => b.withCtxVar(2.toByte, intValue(1)))
+    prepare(s"Pull position $slotId", plan(Seq(spend, vault.box), next +: refund, burn = Seq(Token(asset, 3L))),
+      Seq(if (!vault.liquidated) s"the loan was repaid: ${Units.amount(s.face, s.market)} is ready to sweep (`sweep-series` does both at once)"
+        else if (auction) s"the loan was liquidated: its collateral is now for sale from ${Units.percent(s.terms(4))} of the repayment (`buy-slot`)"
+        else s"the loan was liquidated for ${Fmt.erg(vault.box.value)}: ${Fmt.erg(kept)} to the series" +
+          (if (surplus > 0L) s", ${Fmt.erg(surplus)} back to the borrower" else ""),
+        s"you keep the ${Fmt.erg(s.pullFee)} pull fee, less the miner fee"))
+  }
+
+  /** Buy the collateral a position is auctioning, at its price now. The price only falls, so a later block still accepts it. */
+  def buySlot(slotId: String): Prepared = {
+    val s = slotOf(slotId)
+    if (!s.auctioning) fail("the position has no open auction")
+    slotBorrowerTree(s)
+    val total = s.target(height.toLong)
+    val (kept, surplus) = s.split(total)
+    val base = soldSlot(s, kept)
+    val next = base.setValue(math.max(base.value, minBoxValue(base)))
+    val refund = if (surplus > 0L) Seq(surplusOutput(s, surplus)) else Nil
+    val spend = refund.foldLeft(s.box.withCtxVar(0.toByte, intValue(0)))((b, _) => b.withCtxVar(2.toByte, intValue(1)))
+    val ergLot = if (s.erg) 0L else math.max(0L, s.box.value - next.value - refund.map(_.value).sum)
+    prepare(s"Buy the collateral of position $slotId", plan(Seq(spend), next +: refund),
+      Seq(s"pay ${Units.amount(math.max(0L, total - s.held), s.market)} for ${Fmt.contents(ergLot, s.lot)}",
+        s"the series keeps ${Units.amount(kept, s.market)} of the ${Units.amount(s.owed, s.market)} it is owed" +
+          (if (surplus > 0L) s"; ${Units.amount(surplus, s.market)} goes back to the borrower" else "")))
+  }
+
+  /** The slot once its lot is sold and it holds only `kept` of the lending currency. */
+  private def soldSlot(s: SeriesSlot, kept: Long): UTXO = movedSlot(s, if (s.erg) s.base + kept else MinBox + s.sweepFee,
+    s.marker +: s.market.token.filter(_ => kept > 0L).map(Token(_, kept)).toSeq, Ready, s.start)
+
+  /**
+   * Return up to 12 finished positions to the pool: ones already in cash, and repaid ones straight from the bond
+   * vault. Without ids, every one that is ready.
+   */
+  def sweepSeries(seriesId: String, slotIds: Seq[String] = Nil): Prepared = {
+    val p = seriesPool(seriesId)
+    val all = positions(p)
+    val chosen = if (slotIds.isEmpty) all.filter(_.sweepable).take(BatchLimit)
+      else slotIds.distinct.map(id => all.find(_.slot.box.id.toString == id).getOrElse(fail(s"$id is not a position of this series")))
+    if (chosen.isEmpty) fail(s"none of the series' ${p.count} position(s) is ready to sweep")
+    if (chosen.size > BatchLimit) fail(s"a sweep takes at most $BatchLimit positions")
+    val parts = chosen.map { c =>
+      val s = c.slot
+      c.state match {
+        case CashPosition => (s, s.box.value - s.sweepFee, s.held, None, s.sweepFee)
+        case SettledPosition(v) if !v.liquidated =>
+          (s, s.box.value - s.pullFee - s.sweepFee + v.box.value, if (s.erg) 0L else v.box.tokens(1).amount, Some(v), s.pullFee + s.sweepFee)
+        case SettledPosition(_) => fail(s"position ${s.box.id} was liquidated: pull it first (`pull-slot`)")
+        case AuctionPosition => fail(s"position ${s.box.id} is still selling its collateral (`buy-slot`)")
+        case _ => fail(s"position ${s.box.id}'s loan has not settled")
+      }
+    }
+    val slots = parts.map(_._1)
+    val vaults = parts.flatMap(_._4)
+    def less(i: Int, f: SeriesSlot => Long): Long = p.state(i) - slots.map(f).sum
+    val nano = parts.map(_._2).sum
+    val tokens = if (p.erg) 0L else parts.map(_._3).sum
+    val next = nextPool(p, addAmount(p.box.value, nano), if (p.erg) 0L else p.cash + tokens, p.reserveUnits,
+      Seq(p.count - slots.size, less(1, _.face), less(2, _.price), less(3, _.slope), less(4, _.reserve)))
+    prepare(s"Sweep ${slots.size} position(s) into series $seriesId",
+      plan((poolInput(p, _.sweepSlots).withCtxVar(4.toByte, intValue(0)) +: slots.map(_.box.withCtxVar(1.toByte, intValue(0)))) ++ vaults.map(_.box),
+        Seq(next), burn = vaults.map(v => Token(v.asset, 3L))),
+      Seq(s"returns ${Fmt.contents(nano, p.market.token.filter(_ => tokens > 0L).map(Token(_, tokens)).toSeq)} for " +
+        s"${Units.amount(slots.map(_.face).sum, p.market)} of repayments due; ${p.count - slots.size} position(s) remain",
+        s"you keep ${Fmt.erg(parts.map(_._5).sum)} in fees, less the miner fee"))
+  }
+
+  // ═══ REFILL ═══════════════════════════════════════════════════════════════
+
+  /**
+   * Sell a SigUSD series the ERG its loans need, for its SigUSD at the oracle price plus its premium: `amount`, or all it
+   * still buys. A `gift` takes nothing for it, has no upper limit, and works when the series buys no more.
+   */
+  def refillSeries(seriesId: String, amount: Option[Long], gift: Boolean = false): Prepared = {
+    val p = seriesPool(seriesId)
+    if (p.erg) fail("an ERG series pays its costs from its own cash: only a SigUSD series needs refilling")
+    if (p.cash < 1L) fail("the series holds no SigUSD right now: sweep a loan first")
+    val gap = p.refillGap(height.toLong + 1L)
+    val o = Try(oracle()).toOption.flatten
+    val (added, paid) = if (gift) (amount.getOrElse(fail("name the gift with --amount <ERG>")), 0L) else {
+      if (gap < MinRefill) fail(s"the series holds ${Fmt.erg(p.ergReserve)} and buys ERG only up to ${Fmt.erg(p.terms.ergTarget)}, " +
+        s"until height ${p.terms.maturity - p.terms.minBlocks}; --gift adds more for nothing")
+      val price = o.filter(x => height + 1 - x.created <= p.terms.oracleAge).getOrElse(fail(s"no oracle price under ${p.terms.oracleAge} blocks old"))
+      readableOracle(price)
+      val nano = amount.getOrElse(gap)
+      if (nano > gap) fail(s"the series buys at most ${Fmt.erg(gap)} more")
+      // The pool box must keep some SigUSD.
+      val most = p.cash - 1L
+      if (p.refillPays(nano, price.price) <= most) (nano, p.refillPays(nano, price.price))
+      else if (amount.isDefined) fail(s"the series holds only ${Units.amount(p.cash, p.market)} to pay with")
+      else ((BigInt(most) * price.price * 10000 / (100L * (10000L + p.terms.refillPremiumBps))).toLong + 1L, most)
+    }
+    if (added < MinRefill) fail(s"a refill adds at least ${Fmt.erg(MinRefill)}")
+    if (!gift && paid < 1L) fail("that is too little ERG for the series to pay a cent for")
+    val next = nextPool(p, addAmount(p.box.value, added), p.cash - paid, p.reserveUnits, p.state)
+    prepare(s"Refill series $seriesId", plan(Seq(poolInput(p, _.refillErg).withCtxVar(4.toByte, intValue(0))), Seq(next),
+      dataInputs = if (gift) Nil else o.map(_.box).toSeq),
+      Seq(if (gift) s"gives the series ${Fmt.erg(added)}: every unit gains a part of it, and nothing comes back"
+        else s"sells the series ${Fmt.erg(added)} for ${Units.amount(paid, p.market)}, the oracle price plus ${Units.percent(p.terms.refillPremiumBps)}",
+        s"it then holds ${Fmt.erg(p.ergReserve + added)} to make loans with"))
+  }
+
+  // ═══ REFRESH ══════════════════════════════════════════════════════════════
+
+  /** An old pool, re-created unchanged. It runs a pool operation, so nothing else of the series can share its transaction. */
+  private[standard] def refreshPool(p: SeriesPool): Prepared = {
+    val created = p.box.input.getCreationHeight.toLong
+    if (!StandardProtocol.refreshable(created, height.toLong))
+      fail(s"the pool was made at height $created; it can be refreshed from height ${created + StandardProtocol.RefreshAge + 1}")
+    val value = StandardProtocol.refreshedValue(p.box.value, MinBox)
+    prepare(s"Refresh series ${p.lpId}", plan(Seq(poolInput(p, _.refresh).withCtxVar(4.toByte, intValue(0))),
+      Seq(UTXO(Contract(p.box.input.getErgoTree), value, p.box.tokens, p.box.registers.take(3), Some(height)))),
+      Seq(s"re-creates the pool, made at height $created, for a ${Fmt.erg(p.box.value - value)} bounty"))
+  }
+
+  /** An old position, re-created unchanged. An ERG auction pays no bounty that would change how it is priced. */
+  private[standard] def slotRefresh(s: SeriesSlot): Piece = {
+    val created = s.box.input.getCreationHeight.toLong
+    if (!StandardProtocol.refreshable(created, height.toLong))
+      fail(s"position ${s.box.id} was made at height $created; it can be refreshed from height ${created + StandardProtocol.RefreshAge + 1}")
+    slotBorrowerTree(s)
+    val same = UTXO(Contract(s.box.input.getErgoTree), s.box.value, s.box.tokens, s.box.registers, Some(height))
+    val floor = math.max(MinBox + s.sweepFee + (if (s.holding) s.pullFee else 0L), minBoxValue(same))
+    val value = StandardProtocol.refreshedValue(s.box.value, floor)
+    def excess(v: Long): Boolean = BigInt(v - s.base) * 10000 >= BigInt(s.face) * s.terms(5)
+    val kept = if (s.erg && s.auctioning && excess(value) != excess(s.box.value)) s.box.value else value
+    Piece(s.box.id.toString, i => s.box.withCtxVar(9.toByte, intValue(i)), Seq(same.setValue(kept)), s.box.value - kept,
+      s"refreshes position ${s.box.id}, made at height $created, for a ${Fmt.erg(s.box.value - kept)} bounty")
+  }
+
+  // ═══ BATCHING ═════════════════════════════════════════════════════════════
+
+  /**
+   * What series pools pay a batcher for now, given the scan's open orders and asks and the sources other work took. One
+   * pool transaction at a time spends the pool box, so each pool's work is listed in the order it helps holders: collect
+   * finished loans, then fill resting orders, then lend to the source paying most over the series' own minimum.
+   */
+  private[standard] def seriesWork(orders: Seq[StdOrder], asks: Seq[StdAsk], taken: Set[String],
+                                   price: Option[OracleState]): Seq[Work] = {
+    def alone(fee: Long) = fee > minerFee
+    val now = height.toLong
+    def old(box: InputUTXO) = StandardProtocol.refreshable(box.input.getCreationHeight.toLong, now)
+    def packWork(summary: String, command: String, reward: Long, box: InputUTXO) =
+      Work(summary, command, reward, Set(box.id.toString), Some(box.id.toString))
+    val mints = seriesRequests().filter(r => alone(r.mintFee) && Try(mintSeries(r.box.id.toString)).isSuccess)
+      .map(r => Work(s"mint a ${r.market} series maturing at ${r.terms.maturity}", s"mint-series ${r.box.id}", r.mintFee, Set(r.box.id.toString)))
+    val intents = seriesIntents()
+    val expired = (intents.filter(now >= _.expiry).map(_.box) ++ protectedOrders().filter(now >= _.expiry).map(_.box))
+      .flatMap(b => Try(seriesOrderRefund(b)).toOption.flatten.map(b -> _)).filter(_._2.reward > 0L)
+      .map { case (b, piece) => packWork(s"return expired series order ${b.id} to its owner", s"refund-series-order ${b.id}", piece.reward, b) }
+    val used = scala.collection.mutable.Set(taken.toSeq: _*)
+    val pools = seriesPools().filter(p => seriesVerified(p)).sortBy(_.lpId.toString).flatMap { p =>
+      val pool = p.box.id.toString
+      val held = positions(p)
+      val pulls = held.collect { case SeriesPosition(s, SettledPosition(v)) if v.liquidated && alone(s.pullFee) =>
+        Work(s"pull the liquidated bond ${v.asset} into series ${p.lpId}", s"pull-slot ${s.box.id}", s.pullFee, Set(s.box.id.toString, v.box.id.toString))
+      }
+      val refreshes = held.filter(h => old(h.slot.box)).flatMap(h => Try(slotRefresh(h.slot)).toOption.map(h.slot -> _)).filter(_._2.reward > 0L)
+        .map { case (s, piece) => packWork(s"refresh series position ${s.box.id}", s"refresh ${s.box.id}", piece.reward, s.box) }
+      val sweeps = held.filter(_.sweepable).take(BatchLimit)
+      val sweepFee = sweeps.map(h => h.slot.sweepFee + (if (h.slot.holding) h.slot.pullFee else 0L)).sum
+      val sweepWork = if (sweeps.nonEmpty && alone(sweepFee)) Seq(Work(s"sweep ${sweeps.size} finished loan(s) into series ${p.lpId}",
+        s"sweep-series ${p.lpId} ${sweeps.map(_.slot.box.id).mkString(" ")}", sweepFee,
+        Set(pool) ++ sweeps.map(_.slot.box.id.toString) ++ sweeps.map(_.state).collect { case SettledPosition(v) => v.box.id.toString })) else Nil
+      // A deposit waits while a liquidated loan is unswept: the price would charge the depositor for a loss.
+      val clean = held.size == p.count && !held.exists(_.doubtful)
+      val fills = if (now < p.terms.maturity && !clean) Nil else fillableIntents(p, intents)
+      val fillFee = fills.map(_.fee).sum
+      val fillWork = if (fills.nonEmpty && alone(fillFee)) Seq(Work(
+        s"fill ${fills.size} ${if (fills.head.deposit) "deposit" else "redemption"}(s) of series ${p.lpId}",
+        s"fill-series-orders ${p.lpId} ${fills.map(_.box.id).mkString(" ")}", fillFee, Set(pool) ++ fills.map(_.box.id.toString))) else Nil
+      def lending(id: String, bond: StdBond, paid: Long, seller: Long, primary: Boolean, refusal: => Option[String], flag: String): Option[(BigInt, String, Work)] =
+        if (purchaseRefusal(p, bond, paid, seller, primary, price).orElse(refusal).nonEmpty) None
+        else Some((BigInt(bond.repayment) - p.minimumFace(paid, now, primary, price.fold(0L)(_.price)), id,
+          Work(s"lend ${Units.amount(paid, p.market)} from series ${p.lpId}", s"lend-series ${p.lpId} $flag $id", p.terms.fillFee, Set(pool, id))))
+      // Worth doing once the premium on what the series still buys pays for the transaction.
+      val gap = p.refillGap(now + 1L)
+      val refill = price.toSeq.filter(_ => gap >= MinRefill).flatMap { o =>
+        val gain = (BigInt(p.refillPays(gap, o.price)) * o.price / 100 - gap).toLong
+        if (alone(gain) && Try(refillSeries(p.lpId.toString, Some(gap))).isSuccess)
+          Seq(Work(s"sell ${Fmt.erg(gap)} to series ${p.lpId} for its loans' costs", s"refill-series ${p.lpId}", gain, Set(pool), ownFunds = true))
+        else Nil
+      }
+      type Loan = (BigInt, String, Work)
+      val loans: Seq[Loan] = if (!alone(p.terms.fillFee) || now >= p.terms.maturity) Nil else
+        orders.filter(o => o.market == p.market && !used(o.box.id.toString)).flatMap(o => Try[Option[Loan]] {
+          val (order, bond) = seriesOrder(p, o)
+          lending(o.box.id.toString, bond, order.principal, order.principalErg, primary = true, guardRefusal(order, bond, price), "--order")
+        }.toOption.flatten.toSeq) ++
+        asks.filter(a => a.market == p.market && a.token.amount == 1L && !used(a.box.id.toString)).flatMap(a => Try[Option[Loan]] {
+          val (bond, paid) = seriesAsk(p, a)
+          bondBorrowerTree(bond)
+          if (!originVerified(bond)) None
+          else lending(a.box.id.toString, bond, paid, MinBox, primary = false, saleGuardRefusal(a, bond, price), "--ask")
+        }.toOption.flatten.toSeq)
+      val loan = loans.sortBy { case (gain, id, _) => (-gain, id) }.headOption
+      loan.foreach { case (_, id, _) => used += id }
+      val renewal = if (old(p.box) && alone(p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox)))
+        Seq(Work(s"refresh the pool of series ${p.lpId}", s"refresh ${p.box.id}", p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox), Set(pool))) else Nil
+      pulls ++ refreshes ++ sweepWork ++ fillWork ++ refill ++ loan.map(_._3) ++ renewal
+    }
+    mints ++ expired ++ pools
+  }
+}

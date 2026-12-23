@@ -15,9 +15,10 @@ import scala.util.Try
  * or a liquidation also names its `packBox`: such work shares a transaction with others through `pack`.
  * `agedInputs` marks a bond refresh, whose transaction may spend only boxes at least 60 blocks old (EIP-39), so
  * it packs only with other bond refreshes.
+ * `ownFunds` marks a trade of the batcher's own ERG rather than a job for a fee, which a batch run leaves out unless asked.
  */
 case class Work(summary: String, command: String, reward: Long, spends: Set[String], packBox: Option[String] = None,
-                agedInputs: Boolean = false) {
+                agedInputs: Boolean = false, ownFunds: Boolean = false) {
   def packable: Boolean = packBox.isDefined
 }
 
@@ -161,7 +162,11 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     val boxes = boxIds.distinct.map(unspent)
     boxes.flatMap(protocol.asWrapVault) match {
       case Seq(v) if boxes.size == 1 => wrapRefresh(v)
-      case Seq() => packed(s"Refresh ${boxes.size} box(es)", boxes.map(refreshPiece))
+      case Seq() => boxes.flatMap(series.asPool) match {
+        case Seq(p) if boxes.size == 1 => refreshPool(p)
+        case Seq() => packed(s"Refresh ${boxes.size} box(es)", boxes.map(b => series.asSlot(b).fold(refreshPiece(b))(slotRefresh)))
+        case _ => fail("a series pool is refreshed on its own: refresh each one by itself")
+      }
       case _ => fail("a wrap vault must be its refresh's only input: refresh each one by itself")
     }
   }
@@ -207,7 +212,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
         .orElse(protocol.asBond(box).map(b => if (refreshable(box.input.getCreationHeight.toLong, height.toLong) &&
           (Try(liquidation(b)).isFailure || b.feeReserve == 0L)) refreshPiece(box) else liquidation(b)))
         .orElse((protocol.asSettlement(box) orElse protocol.asShareVault(box)).map(_ => refreshPiece(box)))
-        .getOrElse(fail(s"$id is not a ZC Standard order, offer, ask, lot, bond or vault"))
+        .orElse(seriesOrderRefund(box))
+        .orElse(series.asSlot(box).map(slotRefresh))
+        .getOrElse(fail(s"$id is not a ZC Standard order, offer, ask, lot, bond, vault, series order or series position"))
     }
     packed(s"Pack ${pieces.size} refund(s), liquidation(s) and refresh(es)", pieces)
   }
@@ -393,6 +400,8 @@ trait StandardBatch extends AppBase { self: StandardApp =>
           taken += id
         }
       }
+    // Lend offers chose first, above; a series pool lends to what they left.
+    work ++= seriesWork(orderSources, askSources, taken.toSet, usableOracle)
     BatchScan(work.result(), skipped.values.toSeq)
   }
 
@@ -418,7 +427,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
    * spent at most once, and a command that failed is not tried again. `run` executes a command line and
    * says whether it worked. Returns each command with its outcome.
    */
-  def runBatch(run: String => Boolean, maxRounds: Int = DefaultRounds): Seq[(String, Boolean)] = {
+  def runBatch(run: String => Boolean, maxRounds: Int = DefaultRounds, refill: Boolean = false): Seq[(String, Boolean)] = {
     val spent = mutable.Set.empty[String]
     val failed = mutable.Set.empty[String]
     val log = mutable.ArrayBuffer.empty[(String, Boolean)]
@@ -427,7 +436,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     while (progress && round < maxRounds) {
       round += 1
       progress = false
-      val fresh = batchScan().work.filterNot(_.spends.exists(spent.contains))
+      val fresh = batchScan().work.filter(w => refill || !w.ownFunds).filterNot(_.spends.exists(spent.contains))
       val (packable, single) = fresh.partition(_.packable)
       // Bond refreshes may spend only aged boxes (EIP-39), so they pack among themselves.
       val (aged, rest) = packable.partition(_.agedInputs)

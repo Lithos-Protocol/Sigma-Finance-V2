@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 6 · 23 December 2026 · Accrual Series**
+**Revision 8 · 23 December 2026 · Accrual Series contracts**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -12,22 +12,23 @@ and gets no special price. This replaces the hybrid plan of revision 5, in
 which ordinary entry paid face and only a verified Lithos batch could use
 the discounted model.
 
+**Product 1 now has full contracts**, the `ZC_Series_*` family, with client
+support and a live test plan. §8.7 describes them and records where they
+differ from the design in §4 and §6. They are signed offline in both markets.
+No node has validated them, and no deployment or audit is claimed.
+
 The `series-pools` branch of `Sigma-Finance-V2` starts at `master` `17b7079`.
-The two committed contract families are engineering baselines and neither is
-the proposed product. The accrual pool, the average-rate rule and the order
-exist as **test-only prototypes** with signed offline examples (§8.6). They
-omit mint, secondary purchases and native intents. No node has validated
-them, and no deployment or audit is claimed. Repository links resolve from
-the `docs` directory of that branch.
+The two committed `EXP_*` families are engineering baselines and neither is
+the product. §3 describes those baselines unless it says otherwise.
+Repository links resolve from the `docs` directory of that branch.
 
 | Scope | Status | Reference |
 |---|---|---|
 | Fundraising with cash-only reopening | Implemented in `d0e7385` | [Guide](SERIES_POOLS.md) · [Pins](SERIES_POOLS_REFERENCE.md) |
 | Continuous deposits | Implemented in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
-| Product 1 · Accrual entry | Agreed direction. Prototype signed in ERG and SigUSD | §4.8, §8.6 |
-| Product 1 · Average-rate loans | Agreed direction. Prototype signed in ERG and SigUSD | §4.9, §8.6 |
-| Protected Lithos order | Prototype signed, with chained checks, sweeps and fill | §6.7–6.10, §8.6 |
+| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
+| Protected Lithos order | Contract implemented and signed. Filling it needs a block builder | §6.7–6.10, §8.7 |
 | Client batching and auction routing | Proposed integration with `Lithos-Client` at `dc3961771` | §6.1–6.6 |
 | Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
 | 30-block cycle on ordinary Ergo blocks | Deferred research, isolated live-position check signed | §6.11–6.13, §8.4 |
@@ -42,7 +43,8 @@ the `docs` directory of that branch.
 [Lifecycle](#2-system-topology-and-lifecycle) · [Contracts](#3-contract-specification) ·
 [Recovery ceiling](#45-an-enforceable-recovery-ceiling) · [Limits](#5-guarantees-and-limits) ·
 [Integrated market](#7-series-with-integrated-liquidity) · [Interactive worksheet](SERIES_POOL_ECONOMICS.html) ·
-[Evidence](#8-implementation-and-verification) · [Prototypes](#86-accrual-and-order-prototypes)
+[Evidence](#8-implementation-and-verification) · [Prototypes](#86-accrual-and-order-prototypes) ·
+[Product 1 contracts](#87-product-1-contracts)
 
 ---
 
@@ -83,18 +85,39 @@ a late lender is the next series.
 | Accrual entry price | Agreed | §4.8, one price for direct deposits, intents and orders |
 | Average-rate loans | Agreed | §4.9 |
 | Opening window | Agreed | An immutable first lending height `H`. Zero means immediate lending, otherwise `mint height < H < K` |
-| Earlier deposit cutoff | Proposed | Set `K` well before `M - Dmin`. Return falls quickly for late entrants (§4.8) |
-| Loan size cap | Proposed | Limit one loan to a share of `C + P`, so one default cannot dominate a series |
-| Redemption while slots remain | Proposed | After `M`, let a holder take their share of current cash and give up the unswept claims. One stuck slot then cannot block everyone |
-| Auction length limits | Proposed | The terms admit about 2,000,000 blocks, near 7.6 years. Choose a bound that fits a dated product |
-| Few templates per maturity | Proposed | One or two standard term sets per date, so liquidity is not split |
+| Earlier deposit cutoff | Agreed | `K` is at least a quarter of the series' life before `M` (§8.7). Return falls quickly for late entrants (§4.8) |
+| Redemption while slots remain | Agreed | From `M`, a holder may take their share of current cash and give up the unswept claims. One stuck slot then cannot block everyone |
+| Auction length limits | Agreed | Expiry and fallback are each at most 21,600 blocks (§8.7) |
+| ERG refill for SigUSD pools | Agreed | The pool buys ERG with its SigUSD, and anyone may give it ERG (§8.7) |
+| Few templates per maturity | Agreed | One or two standard term sets per date, so liquidity is not split |
+| Loan size cap | Not included | Any loan the pool can fund and price is allowed. Revisit only on evidence, perhaps through pricing |
+
+**Early redemption.** From `h >= M` with `n > 0`, returning `u` of `S` shares
+pays at most `floor(C × u / S)`, plus `floor((pool.value - m) × u / S)` ERG in
+a SigUSD pool. Leave all five R4 totals unchanged and keep `u < S`, so the
+unswept claims pass to the remaining holders. The terminal burn still needs
+an empty book. No new pool register is needed.
+
+Giving up a claim must be the owner's choice. A direct redeemer signs for it.
+An intent needs a separate action, say 2, while action 1 keeps waiting for
+the final sweep. Otherwise a batcher holding shares could fill ordinary
+redemptions just before a sweep and keep part of the difference. The client
+should sweep every settled slot first and show the face amount being given up.
+
+**No loan size cap.** A cap would make large orders harder to fill, and a
+borrower could pass it by splitting. The collateral ratio, oracle limits and
+liquidation terms govern the risk of each loan. The average rate already
+charges a loan more as it uses more of the pool (§4.9). None of these limits
+concentration, so a series can hold one large loan and its default falls on
+every holder. Show the largest loan as a share of the pool. If this proves
+a problem, consider a size charge in the price before a hard limit.
 
 Borrow the first-lending-height check from the fundraising family for both
 primary and secondary purchases. Before `H` admit cash deposits and prevent
 purchases. Keep the §3 custody model, `2N + 1` supply and dedicated slot
 markers. Update register lengths, mint, operations, intent budgets, compiler
-pins and client recognition together. Neither committed family implements
-these combined rules.
+pins and client recognition together. The `ZC_Series_*` family implements
+these combined rules (§8.7).
 
 **Separate releases.** Decide the product at genesis. A series priced on
 accrual cannot promise universal non-dilution retroactively. A future
@@ -120,7 +143,8 @@ must authorize that exact new expression on primary and secondary purchases.
 A later auction is a separate spend. The [vault](../contracts/bonds/core/ZC_Standard_BondVault.ergo)
 alone does not bind the destinations of a holder's subsequent claim.
 
-**Candidate settlement rules, subject to design review**
+**Candidate settlement rules, subject to design review.** The `ZC_Series_*`
+slot implements them for Series loans as described in §8.7.
 
 1. Keep separate eligibility checks for a fresh pre-maturity ratio breach
    and maturity default. Keep the [fill guard](../contracts/bonds/policies/ZC_Standard_ERG_SigUSD_FillGuard.ergo).
@@ -198,7 +222,7 @@ lender's purchase price, never the loan rate as a pool APY.
 | Main limitation | One remaining position can close entry through the cutoff | Settlement timing and model error can transfer value between cohorts |
 
 Both contracts allow redemption only at or after maturity once every slot has
-been swept. A pending deposit gives no reservation of price, capacity or priority.
+been swept. Product 1 relaxes this under §1.1. A pending deposit gives no reservation of price, capacity or priority.
 A creator selects the family at issuance. Its terms and scripts stay fixed. A
 deposit order can impose stricter conditions on its own execution. It cannot
 advance the opening height or loosen the pool's rules.
@@ -744,6 +768,10 @@ bounds and utilization ceiling must pass independently.
 
 #### Worked example with 1,000 ERG of total capital
 
+This is the baseline rule, which charges the rate at the utilization a loan
+leaves behind. Product 1 charges the average instead (§4.9), so the same
+curve gives lower rates. §8.7 compares them.
+
 Use `rBase = 400`, `uOpt = 8000`, `rOpt = 1000`, `rMax = 5000`, `uCap = 9800`
 and 21,600 blocks left. For illustration the rows ignore fees and show
 approximate repayment thresholds. Builders must use the exact inequality.
@@ -837,6 +865,9 @@ last sweep. Product 1 replaces this price with the accrual line in §4.8. Produc
 protects every issue using the hard bound in §4.5–4.6.
 
 ### 4.4 Operating costs and SigUSD reserves
+
+This section describes the `EXP_*` baselines. Product 1 also refills its ERG
+and charges each loan's ERG costs at the oracle price (§8.7).
 
 For a SigUSD pool let `V = pool.value - m` be the ERG balance available
 above the floor. In the fundraising family, a direct deposit must add at
@@ -1227,10 +1258,10 @@ the other side below `2^203`. Both fit a signed 256-bit integer.
 | Extinguish | Both claim paths pin the two-unit vault and require a three-unit burn. The ordinary borrower Extinguish path supplies no vault. |
 | Reuse of an output or mixed pools | One input at the given guard script, exact script routing, matching pool ID and marker, indexed non-sweep successors and tagged per-intent payments. Validate every leg before signing a composite transaction. |
 | Entry price and unswept losses | §4.8 counts an unswept claim on its line, so a new entrant can overpay after a loss and gain a little before an early repayment. The protected order covers one entrant against the first case. |
-| Early bank run | No redemption before maturity and complete recovery. Secondary exits rely on liquidity and do not remove pool cash. |
+| Early bank run | No redemption before maturity. The committed families also wait for complete recovery, while Product 1 lets a holder leave earlier by giving up unswept claims (§1.1). Secondary exits rely on liquidity and do not remove pool cash. |
 | First deposit and rounding | The seed and cap constrain initial supply. Require positive allocations. Individual floors, the SigUSD ceilings and terminal residue are specified in §3–4. |
 | Stale or impaired claims | The continuous model can misprice unswept claims in either direction. A live bond can already be undercollateralized. A position count alone says nothing about credit quality. |
-| Auction liveness | The final fallback permits disposal of worthless dust. Someone must still pull, buy or clear, and sweep. Even one unprocessed slot can delay redemption. |
+| Auction liveness | The final fallback permits disposal of worthless dust. Someone must still pull, buy or clear, and sweep. Even one unprocessed slot can delay full redemption. |
 | Storage rent and register shape | The pool has no R7. Slots use R4–R9. Refresh incentives have height, preservation and value bounds. Operators still need to monitor age and fees. |
 | Box and transaction limits | The collateral cap applies at purchase. Metadata stripping reduces the pulled box size. Recollateralization can change the asset list. Measure complete serialized boxes, output values, transaction bytes and execution cost. |
 | Disclosure and confirmation | Resolve creator, owner and policy scripts, verify confirmed origins and account for reorgs. A UI label or cached quote confers no on-chain authority. |
@@ -2274,9 +2305,11 @@ asset lists, metadata, scripts and transaction combinations.
 
 ### 8.3 Remaining work and acceptance criteria
 
-**Product 1 · implement the accrual pool first.** Treat the following as
-acceptance criteria. No integrated market, hard recovery cap or periodic
-cycle is needed for this release.
+**Product 1.** Items 1 and 2 are done offline in §8.7. In item 3 the bounds
+and early redemption are done. §8.7 shows how to choose a curve for average
+pricing, and each creator picks their own. Item 4 and
+everything on a node are open. No integrated market, hard recovery cap or
+periodic cycle is needed for this release.
 
 1. **Contracts.** Move the prototype into a full family with mint, secondary
    purchases and native intents. Extend pool R4 and slot R8 (§4.8), add the
@@ -2287,10 +2320,10 @@ cycle is needed for this release.
    sweep must remove each contribution once. Prove all ranges in the contract
    sources, including the §4.9 integral at its term limits. A secondary
    purchase accrues from its own price and height.
-3. **Decide the open terms.** Settle the proposed rows in §1.1 before
-   freezing the register layout, especially redemption while slots remain,
-   which changes what a share can claim. Recalibrate the curve for average
-   pricing.
+3. **Set the open values.** Choose the deposit cutoff and auction limits of
+   §1.1, and recalibrate the curve for average pricing. Test early redemption
+   on both sides of a sweep, with zero cash, the last share and a batcher
+   that tries it on an ordinary redemption intent.
 4. **Recovery under load.** Exercise a stale mempool snapshot, a held
    broadcast, an omitted ancestor, refusal, dropped candidate, timeout and
    reorg. Confirm that borrower settlements, maturity redemptions and refunds
@@ -2356,8 +2389,8 @@ queue capacity. Validate real parent proofs and same-block changes
 on a node. Measure a complete admission before setting an inventory
 limit. Confirm that a failed window cannot block recovery or maturity.
 
-These criteria remain open. The experiments in §8.4 predate the accrual
-pool. §8.6 describes what the current prototypes establish.
+The experiments in §8.4 predate the accrual pool. §8.6 describes what the
+prototypes established and §8.7 what the contracts do.
 
 ### 8.4 Recovery and cycle experiments
 
@@ -2447,7 +2480,7 @@ code and tests.
 
 ### 8.6 Accrual and order prototypes
 
-**Test code only.** The scripts are under
+**Test code only, now superseded by §8.7.** The scripts are under
 [test resources](../src/test/resources/series-pools/accrual/). They derive
 the guard, slot, sweep and purchase from the committed continuous sources by
 exact replacement, so a change there fails loudly.
@@ -2459,7 +2492,9 @@ exact replacement, so a change there fails loudly.
 | Pricing simulation | None, arithmetic only | [SeriesPoolPricingSimulationSpec](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolPricingSimulationSpec.scala), 4 |
 | Protected order | [LithosOrder](../src/test/resources/series-pools/accrual/LithosOrder.ergo) | [SeriesPoolLithosOrderSpec](../src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/SeriesPoolLithosOrderSpec.scala), 17 |
 
-@@RESULT@@
+All 33 pass, and the full repository run passed 696 tests in 45 suites. The
+case that joins an ordinary deposit was added to the order suite after that
+run, and only the order suite was run again.
 
 | Highest signing cost in the accrual suite | ERG | SigUSD |
 |---|---:|---:|
@@ -2488,9 +2523,125 @@ about 200 boxes, and its digest replaces the root in a mocked header. The
 size of a proof over the real UTXO set was not measured. Loans in the larger
 portfolios are copies of one signed purchase under different asset IDs. The
 chains were signed but never placed in a block. Mint, secondary purchases,
-native intents, `H`, borrower refunds and the proposed terms in §1.1 are not
+native intents, `H`, borrower refunds and the other new terms in §1.1 are not
 in the prototype.
 
 ```text
 sbt "testOnly *SeriesPoolAccrualSpec *SeriesPoolPricingSimulationSpec *SeriesPoolLithosOrderSpec"
+```
+
+### 8.7 Product 1 contracts
+
+The [`ZC_Series_*` sources](../contracts/bonds/series/) are complete contracts,
+separate from the `EXP_*` families and the prototypes. The
+[guide](ZC_SERIES_POOLS.md) covers boxes, terms and commands. The
+[reference](ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The largest
+is 2,232 bytes.
+
+**What was built as designed.** Accrual entry with five totals in R4 (§4.8).
+Average-rate loans with a fixed charge (§4.9). `H` on both purchase paths. One
+price for direct, resting and protected deposits. Early redemption as intent
+action 2. Dedicated slot tokens and the `2N + 1` supply (§3.1).
+
+**Differences from the design**
+
+| Topic | Design | Contracts | Reason |
+|---|---|---|---|
+| Pricing height | Exact inclusion height | A deposit names a quote height, 0 to 8 blocks ahead. A loan runs from its slot's stamp, 0 to 8 blocks old | A node wallet signs at `h` and is mined at `h + 1` or later, so an exact price could not be mined. Eight blocks ahead cost an entrant 27,706 of 1,984,810,435 raw units in the ERG example |
+| Protected order | Same price | Same price at the exact height | Its proof already ties it to one block, so a block builder must assemble it |
+| Counted reserve `r_i` | `bond.R9(0)` | At most the series' own reserve term | A seller picks the reserve in a bond it made. Counting all of it would let the seller raise every later entry price, then take the reserve back by liquidating |
+| Pool terms | 23, plus the fixed charge | 27, adding the liquidation charge, the ERG target and the refill premium | §1.2 needs a disclosed charge, and a SigUSD pool must be able to replace its ERG |
+| SigUSD loan costs | A fixed SigUSD charge | The ERG a loan uses up, at the oracle price plus the refill premium. The fixed charge is extra and zero by default | A charge fixed at mint falls short when ERG rises. With refills, that shortfall could be farmed |
+| Debt after a default | Repayment plus the liquidation charge | Also the liquidation reserve that was spent. A purchase needs the collateral floor to cover all three | See consequence 6 |
+
+**ERG refill.** Operation 5, `ZC_Series_RefillErg`, adds ERG to a SigUSD pool and
+changes nothing else. Anyone may run it. It pays at most the ERG's oracle value
+plus the premium, `paid × price × 10000 <= added × 100 × (10000 + premium)`,
+where `price` is nanoERG per USD. A paid refill needs one oracle box within the
+series' age limit, may not lift the ERG above the target, and stops when the
+pool can lend no more. Each refill adds at least 0.01 ERG. One that takes
+nothing is a gift, with no other condition. The premium leaves holders slightly
+worse off on each refill, and the loan that used the ERG has already paid it.
+SigUSD is taken as $1, as in the collateral policy. If it trades lower than
+the premium covers, only gifts remain. A lagging oracle can cost holders that
+lag on at most one target of ERG at a time.
+
+**Choosing a curve.** A loan pays the average of the curve over what it uses.
+A single loan of 900 from a fresh 1,000 ERG pool with `4:10:50`, an 80% kink and
+21,600 blocks left paid 22.19 ERG of interest under the baseline rule and pays
+6.25 under this one, before fees. Many small loans always paid close to the
+average, so what changed is that a large loan no longer pays its last slice's
+rate on everything.
+
+| Lent | `4:10:50` at that point | `4:10:50` average | `4:16:60` average | Pool yield, `4:16:60` |
+|---:|---:|---:|---:|---:|
+| 50% | 7.75% | 5.88% | 7.75% | 3.88% |
+| 80% | 10% | 7.00% | 10.00% | 8.00% |
+| 90% | 30% | 8.44% | 11.89% | 10.70% |
+| 95% | 40% | 9.84% | 13.55% | 12.87% |
+
+Up to the kink, doubling the rise from `rBase` restores what a single loan paid
+before: `4:16` averages what `4:10` reached. Above it no sensible curve restores
+the old charge, nor should it.
+
+**Borrower surplus.** After a default the series keeps at most the repayment,
+the liquidation charge and the liquidation reserve that was spent. The excess goes to the borrower in one output
+tagged with the slot's box ID, on whichever spend realizes it. That is the
+pull for an ERG series holding only ERG, and the auction sale otherwise. ERG
+excess under one box minimum stays with the series. This binds Series loans
+only. A bond an ordinary lender holds still pays its holder everything.
+
+**Values chosen during implementation.** Kirat confirmed the cutoff and auction
+limits on 23 December 2026. The rest are open to change. `K` is at least 30 blocks, the shortest
+loan and a quarter of the series' life before `M`. The auction's expiry and
+its fallback are each at most 21,600 blocks. The three fees are 0.002 to 1 ERG
+each, and the liquidation charge is at most 50%. Client defaults are an 80%
+kink, a 95% cap, a cutoff halfway to `M`, a 5% liquidation charge, a 1 ERG
+target with a 2% refill premium, and an
+auction that falls over 720 blocks, holds to 2,160 and then falls to nothing
+over 5,040. The client has no default for rates, the collateral floor or the
+auction prices.
+
+**Consequences found while building**
+
+1. **Splitting.** For 920 of a 1,000 pool, one, two and four loans cost
+   96,585,723, 106,068,775 and 125,041,796 nanoERG in ERG, and 15, 21 and 35
+   raw units in SigUSD.
+2. **Auction opening.** If it is below what the collateral is worth, the first
+   buyer takes the surplus meant for the borrower. Set it well above the
+   collateral floor.
+3. **SigUSD series spend ERG for good.** Each loan locks about 0.067 ERG at the
+   default terms, and about 0.016 of it never returns. The refill replaces it.
+4. **Resting minimums.** The unit price jumps when a loan is repaid early or
+   pays a liquidation charge. A tight minimum then goes unfilled, so the client
+   allows 5% by default.
+5. **Entry around a sweep.** The §4.8 limits remain. An entrant before an
+   unswept loss overpays, and one before the sweep of an early repayment gains
+   a little. The client refuses the first case unless told otherwise.
+6. **Reserve drain, fixed.** Whoever liquidates a bond keeps its reserve. The
+   collateral policy admits a bond that is already below its own ratio, so a
+   borrower could take a small loan and liquidate it in the same block. With
+   collateral at the floor, the recovery covered the repayment but not the
+   reserve. A signed 0.1 ERG loan with a 0.05 ERG reserve and a 150% floor cost
+   the series 0.044 ERG each time. The debt now includes the reserve, and both
+   purchase paths require `debt × 10000 <= face × floor`. The same loan now
+   leaves the series no worse off. A larger reserve therefore needs larger
+   loans: `face >= reserve / (floor - 100% - charge)`.
+
+**Evidence.** The contract suites cover both markets, including counterfeit
+supply, every mint bound, forged proofs and 30-token lots. A lot with 30
+tokens is 3,229 bytes. The CLI suite runs both markets from mint to close,
+also with each transaction landing three blocks late. The live plan's 65
+transactions are signed in two different orders and return every token, for
+miner fees alone. The full repository run passed 809 tests in 54 suites. A Lithos
+check of 200 loans costs about 73,000 units and
+15,500 bytes, and the fill after it about 24,000 units.
+
+**Not shown.** Nothing has run on a node. The Lithos IDs compiled into the
+protected order come from a local export of the mainnet contracts and should
+be checked against the release configuration before use.
+
+```text
+sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
+sbt livetest-series
 ```

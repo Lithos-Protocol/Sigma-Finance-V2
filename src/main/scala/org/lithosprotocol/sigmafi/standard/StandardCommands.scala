@@ -19,6 +19,7 @@ object StandardCommands {
   def dispatch(app: StandardApp, node: NodeApi, a: Args, hasApiKey: Boolean,
                run: String => Boolean = _ => false): Unit = a.command.get match {
     case c if ExchangeCommands.Commands.contains(c) => ExchangeCommands.dispatch(app, a, run)
+    case c if SeriesCommands.Commands.contains(c) => SeriesCommands.dispatch(app, a)
 
     case "info" => info(app, node, hasApiKey)
     case "orders" => listOrders(app, node, a.flag("mine"))
@@ -151,6 +152,11 @@ object StandardCommands {
     println(s"PricedOrder template hash: ${Base16.encode(app.protocol.pricedOrderTemplateHash)}")
     app.protocol.rules.foreach(r => println(s"Liquidation ${r.name}: ${Base16.encode(r.expression.hashedValueBytes)}"))
     println("Every pinned tree, with addresses: docs/ZC_STANDARD_REFERENCE.md")
+    Market.all.foreach { m =>
+      show(s"Series pool ($m)", app.series.market(m).guard)
+      show(s"Series mint ($m)", app.series.market(m).mint)
+    }
+    println(s"Series pool template hash: ${app.series.poolTemplate}; every series tree: docs/ZC_SERIES_POOLS_REFERENCE.md")
     if (hasApiKey) println(s"Wallet address: ${app.myAddress}")
   }
 

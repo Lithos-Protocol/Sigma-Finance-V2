@@ -1,0 +1,145 @@
+{
+    // Operation 2. Var 4 Int continuation, absent only for the terminal burn. Var 5 Int is a
+    // deposit's quote height, from HEIGHT to 8 blocks ahead, absent on a redemption.
+    // CONST_REPAYMENT_TOKEN empty for ERG. Cash excludes the ERG box floor.
+    // All intents for the pinned script are one batch for this pool, in input order.
+    // Their tagged deliveries occupy outputs 0..K-1. Direct spends have no intent.
+    //
+    // DEPOSIT PRICE
+    // Every unswept claim counts on a straight line from its purchase price to its face at maturity.
+    // All claims share the maturity, so their value at quote height q is F - G * (M - q) / 10^6,
+    // with F and G the face and slope totals. An ERG pool adds the reserves and box floors a sweep
+    // returns. A SigUSD entrant buys into the same ERG separately, rounded up.
+    // The value never falls as q rises, so a quote a few blocks ahead costs the entrant those
+    // blocks of interest and stays valid until it is included. Flooring a slope raises the value.
+    // Direct, batched and protected deposits all pay this price.
+    //
+    // REDEMPTION
+    // From maturity a holder takes their part of the cash held now. While positions remain that
+    // gives up the unswept claims to whoever stays, so some units must stay, and an intent
+    // must ask for it with action 2. The terminal burn needs an empty book.
+    //
+    // ASSUMPTIONS: the pool guard carries terms, identity, token shape and minimum.
+    // Direct depositors and redeemers authorize their own inputs and choose recipients.
+    // A settled but unswept claim still counts on its line. Sweep first when possible: the script
+    // cannot enforce that order, and an entrant ahead of a loss overpays for it.
+    // Redemption dust stays in the pool until the final burn, when the
+    // last intent gets the residue and box floor. Token pools return residual ERG pro rata.
+
+    val terms = SELF.R5[Coll[Long]].get
+    val state = SELF.R4[Coll[Long]].get
+    val id = SELF.tokens(0)._1
+    val reserve = SELF.tokens(0)._2
+    val issued = 2000000000000001L
+    val supply = issued - reserve
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val index = getVar[Int](4)
+    val closed = !index.isDefined
+    val next = if (closed) SELF else OUTPUTS(index.get)
+    val before = if (erg) SELF.value - 1000000L else if (SELF.tokens.size == 3) SELF.tokens(2)._2 else 0L
+    val after = if (erg) next.value - 1000000L else if (next.tokens.size == 3) next.tokens(2)._2 else 0L
+    val delta = if (closed) supply else next.tokens(0)._2 - reserve
+    val deposit = delta < 0L
+    val empty = state(0) == 0L
+    val intentHash = SELF.R6[Coll[Byte]].get.slice(64, 96)
+    val intents = INPUTS.filter { (b: Box) => blake2b256(b.propositionBytes) == intentHash }
+    val n = intents.size
+    val inputsValid = intents.forall { (b: Box) =>
+        val t = b.R6[Coll[Long]].get
+        val action = if (deposit) t(0) == 0L else t(0) == 2L || (t(0) == 1L && empty)
+        b.R5[Coll[Byte]].get == id && t.size == 4 && action &&
+        t(1) >= 0L && t(2) >= 2000000L && b.value - t(2) >= 1000000L && HEIGHT.toLong < t(3)
+    }
+    val owners = intents.indices.forall { (i: Int) =>
+        val b = intents(i)
+        val out = OUTPUTS(i)
+        out.R4[Coll[Byte]].get == b.id && blake2b256(out.propositionBytes) == b.R4[Coll[Byte]].get
+    }
+    val preserved = next.R4[Coll[Long]].get == state
+
+    if (n > 12 || !inputsValid || !owners || !preserved || delta == 0L) {
+        sigmaProp(false)
+    } else if (deposit) {
+        val amount = after - before
+        val quote = getVar[Int](5).get.toLong
+        val timely = HEIGHT.toLong < terms(6) && quote >= HEIGHT.toLong && quote <= HEIGHT.toLong + 8L
+        val scale = 1000000L.toBigInt
+        val allowance = if (erg) state(4) + 2000000L * state(0) else 0L
+        val nav = (before.toBigInt + state(1).toBigInt + allowance.toBigInt) * scale -
+            state(3).toBigInt * (terms(2) - quote).toBigInt
+        // A total loss has no price. Never dilute through a zero denominator.
+        if (!timely || amount < terms(13) || nav <= 0L.toBigInt) {
+            sigmaProp(false)
+        } else {
+            val supplied = supply.toBigInt
+            val units = supplied * scale
+            val released = (-delta).toBigInt
+            // A SigUSD pool's ERG: what it holds, and what a sweep returns for each position.
+            val backing = if (erg) 0L.toBigInt else (SELF.value - 1000000L).toBigInt +
+                state(4).toBigInt + 3000000L.toBigInt * state(0).toBigInt
+            val added = (next.value - SELF.value).toBigInt
+            if (n == 0) {
+                sigmaProp(released * nav <= amount.toBigInt * units && added * supplied >= released * backing)
+            } else {
+                val amounts = intents.map { (b: Box) =>
+                    if (erg) b.value - b.R6[Coll[Long]].get(2) - 1000000L else b.tokens(0)._2
+                }
+                val shares = amounts.map { (d: Long) => d.toBigInt * units / nav }
+                val contributions = shares.map { (s: BigInt) => (backing * s + supplied - 1L.toBigInt) / supplied }
+                val paid = intents.indices.forall { (i: Int) =>
+                    val b = intents(i)
+                    val t = b.R6[Coll[Long]].get
+                    val out = OUTPUTS(i)
+                    val refund = if (erg) 1000000L.toBigInt else (b.value - t(2)).toBigInt - contributions(i)
+                    amounts(i) >= terms(13) && shares(i) > 0L.toBigInt && shares(i) >= t(1).toBigInt &&
+                    refund >= 1000000L.toBigInt && out.value.toBigInt >= refund &&
+                    out.tokens.size == 1 && out.tokens(0)._1 == id && out.tokens(0)._2.toBigInt == shares(i)
+                }
+                val total = amounts.fold(0L, { (a: Long, d: Long) => a + d })
+                val allocated = shares.fold(0L.toBigInt, { (a: BigInt, s: BigInt) => a + s })
+                val required = contributions.fold(0L.toBigInt, { (a: BigInt, v: BigInt) => a + v })
+                sigmaProp(paid && total == amount && allocated == released && added >= required)
+            }
+        }
+    } else {
+        val windDown = HEIGHT.toLong >= terms(2) && (empty || !closed)
+        val assets = if (erg) 0L else before
+        val nano = SELF.value - 1000000L
+        val limit = (assets.toBigInt * delta.toBigInt / supply.toBigInt).toLong
+        val limitERG = (nano.toBigInt * delta.toBigInt / supply.toBigInt).toLong
+        val conserved = if (closed) {
+            val total = INPUTS.fold(0L, { (a: Long, b: Box) =>
+                b.tokens.fold(a, { (s: Long, t: (Coll[Byte], Long)) => if (t._1 == id) s + t._2 else s })
+            })
+            val burned = OUTPUTS.forall { (b: Box) =>
+                b.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != id && t._1 != SELF.tokens(1)._1 }
+            }
+            total == issued && burned
+        } else {
+            delta < supply && SELF.value - next.value <= limitERG && (erg || before - after <= limit)
+        }
+        val batch = if (n == 0) true else {
+            val parts = intents.map { (b: Box) => b.tokens(0)._2 }
+            val returned = parts.fold(0L, { (a: Long, u: Long) => a + u })
+            val tokens = parts.map { (u: Long) => (assets.toBigInt * u.toBigInt / supply.toBigInt).toLong }
+            val values = parts.map { (u: Long) => (nano.toBigInt * u.toBigInt / supply.toBigInt).toLong }
+            val tokenSum = tokens.fold(0L, { (a: Long, x: Long) => a + x })
+            val valueSum = values.fold(0L, { (a: Long, x: Long) => a + x })
+            val paid = intents.indices.forall { (i: Int) =>
+                val b = intents(i)
+                val t = b.R6[Coll[Long]].get
+                val out = OUTPUTS(i)
+                val last = closed && i == n - 1
+                val cash = if (last) tokens(i) + (assets - tokenSum) else tokens(i)
+                val value = if (last) values(i) + (SELF.value - valueSum) else values(i)
+                val correct = if (cash == 0L) out.tokens.size == 0
+                    else out.tokens == Coll((CONST_REPAYMENT_TOKEN, cash))
+                correct && b.tokens(0)._1 == id && b.tokens.size == 1 &&
+                (if (erg) value else cash) >= t(1) && out.value - value >= b.value - t(2)
+            }
+            returned == delta && paid &&
+                (closed || (SELF.value - next.value <= valueSum && (erg || before - after <= tokenSum)))
+        }
+        sigmaProp(windDown && conserved && batch)
+    }
+}

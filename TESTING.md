@@ -27,7 +27,37 @@ The rules behind the method are in [ERGOSCRIPT_TESTING_GENERAL.MD](./ERGOSCRIPT_
 and [ERGOSCRIPT_RULES_GENERAL.MD](./ERGOSCRIPT_RULES_GENERAL.MD). Both are project-neutral and
 shared with c-bonds; anything in this file or the repository takes precedence over them.
 
+## Series pools
+
+The `ZC_Series_*` contracts and their client have nine suites, signed offline in both markets:
+
+```text
+sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
+```
+
+| Suite | Covers |
+|---|---|
+| `SeriesMintSpec` | Tree sizes and pins, genesis, counterfeit supply, every term at its bound and one step past it, cancels |
+| `SeriesPurchaseSpec` | Fills of plain, priced and guarded orders, bond purchases, average-rate pricing, late inclusion, caps, inflated reserves |
+| `SeriesLiquiditySpec` | Direct and resting deposits and redemptions, quote heights, rounding, early redemption, close |
+| `SeriesSlotSpec` | Sweeps, pulls, auctions, the borrower's surplus, 30-token lots |
+| `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own new loan |
+| `SeriesRefreshSpec` | Pool and slot refresh |
+| `SeriesLithosOrderSpec` | The protected order: chained checks, sweeps and fills, forged proofs and progress |
+| `SeriesAppSpec` | The CLI end to end, also with every transaction landing 3 blocks late |
+| `SeriesLivePlanSpec` | Signs every step of `sbt livetest-series`, SigUSD track included, in two different orders |
+
+`SeriesMintSpec` fails when the pinned trees or the generated reference stop matching the sources. After an
+intended contract change, run:
+
+```text
+sbt "Test / runMain org.lithosprotocol.sigmafi.specs.series.SeriesReference --write"
+```
+
 ## Experimental series pools
+
+These are the earlier `EXP_*` families.
+
 
 Run `sbt "testOnly *SeriesPool*"` for both families or `sbt "testOnly *ContinuousSeriesPool*"`
 for the continuous contracts alone. Each family runs six suites in the standard offline V6

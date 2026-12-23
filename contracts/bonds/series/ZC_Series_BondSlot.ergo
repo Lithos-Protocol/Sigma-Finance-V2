@@ -1,0 +1,175 @@
+{
+    // Custody of one whole bond for a verified series pool. R9 Byte = holding 0, auction 1, cash 2.
+    // R4..R6 Coll[Byte] EIP-4 on primary issuance, empty on secondary and after pull.
+    // R7 Coll[Byte] LP id ++ borrower script hash.
+    // R8 Coll[Long] = 0 face, 1 principal, 2 pull fee, 3 sweep fee, 4 opening bps, 5 floor bps,
+    //   6 fall length, 7 expiry, 8 fallback length, 9 start (0 until auction), 10 slope,
+    //   11 counted reserve, 12 owed: face, the liquidation charge and the reserve a liquidation spends.
+    // A holding slot contains (bond,1) then (slot token,1). After pull that token is
+    // first, then the settlement's assets. Only currency may remain after a sale.
+    // CONST_REPAYMENT_TOKEN empty for ERG. CONST_VAULT_HASH authenticates BondVault.
+    // CONST_POOL_GUARD_HASH authenticates this market's unique reserve.
+    //
+    // Var 0 Int successor for pull or sale. Var 1 Int pool input for a direct repaid sweep or
+    // cash sweep. Var 9 Int refresh successor. Each selects exactly one path.
+    // Var 2 Int borrower refund output, beside var 0 only.
+    //
+    // BORROWER SURPLUS
+    // After a liquidation the series keeps at most what is owed. Once it holds that, the rest goes to
+    // the borrower's script in one output tagged R4 = this box id, in the lending currency. It is due
+    // when a lot in that currency is pulled or when an auction sells, whichever realizes it. Less
+    // than one box minimum of ERG is not worth an output and stays. In a token market the buyer
+    // funds the refund's box minimum out of the lot. Repayments, overpaid or not, are the series'.
+    // The price a buyer must meet counts the series' part and the refund together, so a borrower
+    // buying their own lot pays what is owed and no less.
+    //
+    // ASSUMPTIONS: the issuing purchase initialized and funded this slot. The bond's own fill paid
+    // the borrower's script, so its bytes are on chain. Only the guard's sweep operation admits slot
+    // inputs and requires ALL their slot tokens and net proceeds.
+    // In a batch, pair non-sweep spends by input index to prevent sharing a successor.
+    // Sale outputs other than the successor and refund are the buyer's. After both phases anyone
+    // may take even worthless dust without payment, but never the held currency.
+
+    val state = SELF.R9[Byte].get
+    val terms = SELF.R8[Coll[Long]].get
+    val ids = SELF.R7[Coll[Byte]].get
+    val holding = state == 0.toByte
+    val marker = if (holding) SELF.tokens(1) else SELF.tokens(0)
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val refresh = getVar[Int](9)
+    val sweep = getVar[Int](1)
+    val output = getVar[Int](0)
+    val valid = marker._2 == 1L && terms.size == 13 && state >= 0.toByte && state <= 2.toByte &&
+        (!holding || (SELF.tokens.size == 2 && SELF.tokens(0)._2 == 1L))
+
+    // Extinguish burns three too. Require the actual two-unit vault on BOTH pull paths.
+    val pulling = holding && !refresh.isDefined
+    val sources = if (pulling) {
+        val asset = SELF.tokens(0)._1
+        INPUTS.filter { (b: Box) =>
+            b.tokens.size > 0 && b.tokens(0) == (asset, 2L) &&
+            blake2b256(b.propositionBytes) == CONST_VAULT_HASH
+        }
+    } else Coll(SELF)
+    val source = sources(0)
+    val settled = if (pulling) {
+        val burned = OUTPUTS.forall { (b: Box) =>
+            b.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != SELF.tokens(0)._1 }
+        }
+        sources.size == 1 && burned && (source.R5[Byte].get == 0.toByte || source.R5[Byte].get == 1.toByte)
+    } else true
+
+    if (!valid || !settled) {
+        sigmaProp(false)
+    } else if (sweep.isDefined) {
+        val pool = INPUTS(sweep.get)
+        sigmaProp(
+            !refresh.isDefined && !output.isDefined &&
+            (state == 2.toByte || (holding && source.R5[Byte].get == 0.toByte)) &&
+            blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
+            pool.tokens(1)._1 == marker._1 && pool.tokens(0)._1 == ids.slice(0, 32) &&
+            pool.tokens(0)._2 > 1000000000000000L
+        )
+    } else {
+        val index = if (refresh.isDefined) refresh.get else output.get
+        val next = OUTPUTS(index)
+        val nextTerms = next.R8[Coll[Long]].get
+        val alone = INPUTS.forall { (b: Box) =>
+            b.id == SELF.id || b.propositionBytes != SELF.propositionBytes
+        }
+        val carried = (alone || index == CONTEXT.selfBoxIndex) &&
+            next.propositionBytes == SELF.propositionBytes && next.R7[Coll[Byte]].get == ids &&
+            nextTerms.size == 13 && nextTerms.slice(0, 9) == terms.slice(0, 9) &&
+            nextTerms.slice(10, 13) == terms.slice(10, 13)
+        // The floor is what a successor must hold. The base is the slot's own funding, returned by a
+        // sweep, so ERG above it is what the bond recovered.
+        val floor = 1000000L + terms(3)
+        val base = 2000000L + terms(3)
+        val empty = SELF.id.slice(0, 0)
+        val stripped = next.R4[Coll[Byte]].get == empty && next.R5[Coll[Byte]].get == empty &&
+            next.R6[Coll[Byte]].get == empty
+
+        if (refresh.isDefined) {
+            val stamp = next.creationInfo._1
+            val keep = if (holding) floor + terms(2) else floor
+            // A bounty must not switch an ERG auction between excess and floor pricing.
+            val sameMode = state != 1.toByte || !erg ||
+                (((SELF.value - base).toBigInt * 10000L.toBigInt >= terms(0).toBigInt * terms(5).toBigInt) ==
+                 ((next.value - base).toBigInt * 10000L.toBigInt >= terms(0).toBigInt * terms(5).toBigInt))
+            sigmaProp(
+                !output.isDefined && carried && sameMode && SELF.creationInfo._1 < HEIGHT - 525600 &&
+                stamp > HEIGHT - 1000 && stamp <= HEIGHT && next.value >= keep &&
+                next.value >= SELF.value - 10000000L && next.tokens == SELF.tokens &&
+                next.R4[Coll[Byte]].get == SELF.R4[Coll[Byte]].get &&
+                next.R5[Coll[Byte]].get == SELF.R5[Coll[Byte]].get &&
+                next.R6[Coll[Byte]].get == SELF.R6[Coll[Byte]].get &&
+                nextTerms == terms && next.R9[Byte].get == state
+            )
+        } else if (state == 2.toByte) {
+            sigmaProp(false)
+        } else {
+            // What this box realizes in the lending currency, split between the series and the borrower.
+            val returning = getVar[Int](2)
+            val refund = if (returning.isDefined) OUTPUTS(returning.get) else SELF
+            val refunded = if (!returning.isDefined) 0L
+                else if (erg) refund.value
+                else if (refund.tokens.size == 1 && refund.tokens(0)._1 == CONST_REPAYMENT_TOKEN) refund.tokens(0)._2
+                else 0L
+            val kept = if (erg) next.value - (if (holding) SELF.value - terms(2) else base)
+                else if (next.tokens.size == 2) next.tokens(1)._2 else 0L
+            val divided = kept - terms(12) < (if (erg) 1000000L else 1L) &&
+                (!returning.isDefined || (kept >= terms(12) && refunded > 0L &&
+                    blake2b256(refund.propositionBytes) == ids.slice(32, 64) &&
+                    refund.R4[Coll[Byte]].get == SELF.id))
+
+            if (holding) {
+                val proceeds = source.tokens.slice(1, source.tokens.size)
+                val liquidated = source.R5[Byte].get == 1.toByte
+                val auction = liquidated && (!erg || proceeds.size > 0)
+                val start = nextTerms(9)
+                val clock = if (auction) {
+                    start > 0L && start >= HEIGHT.toLong - 8L && start <= HEIGHT.toLong
+                } else start == 0L
+                // Only an ERG market gets here with a liquidation and no auction: the lot is all ERG.
+                val credited = if (liquidated && !auction) divided && kept + refunded >= source.value
+                    else next.value - source.value >= SELF.value - terms(2)
+                sigmaProp(
+                    carried && stripped && clock && credited && next.value >= floor &&
+                    next.tokens == Coll(marker).append(proceeds) &&
+                    next.R9[Byte].get == (if (auction) 1.toByte else 2.toByte)
+                )
+            } else {
+                val held = if (erg) SELF.value - base else SELF.tokens.fold(0L, {
+                    (a: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_REPAYMENT_TOKEN) a + t._2 else a
+                })
+                val after = kept + refunded
+                val pure = next.tokens == Coll(marker) ||
+                    (!erg && next.tokens == Coll(marker, (CONST_REPAYMENT_TOKEN, kept)))
+                val elapsed = HEIGHT.toLong - terms(9)
+                val face = terms(0).toBigInt
+                val opening = terms(4)
+                val target = terms(5)
+                val expiry = terms(7)
+                val fallback = terms(8)
+                val priced = if (elapsed <= expiry) {
+                    val length = terms(6)
+                    val since = if (elapsed < length) elapsed else length
+                    val excess = held.toBigInt * 10000L.toBigInt >= face * target.toBigInt
+                    val counted = if (excess) after - held else after
+                    val end = if (excess) 0L else target
+                    counted.toBigInt * 10000L.toBigInt * length.toBigInt >=
+                        face * (opening.toBigInt * length.toBigInt - (opening - end).toBigInt * since.toBigInt)
+                } else {
+                    val left = expiry + fallback - elapsed
+                    left <= 0L || after.toBigInt * 10000L.toBigInt * fallback.toBigInt >=
+                        face * target.toBigInt * left.toBigInt
+                }
+                sigmaProp(
+                    carried && stripped && nextTerms == terms && next.R9[Byte].get == 2.toByte &&
+                    pure && divided && next.value >= floor && elapsed >= 0L && priced && after >= held &&
+                    (after > held || elapsed > expiry + fallback)
+                )
+            }
+        }
+    }
+}

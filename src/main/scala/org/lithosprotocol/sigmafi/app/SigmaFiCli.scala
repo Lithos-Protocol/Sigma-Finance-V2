@@ -205,11 +205,14 @@ object SigmaFiCli {
       |  cancel-wrap <request box id>
       |  unwrap <receipt id>                burn the receipt and take the token back
       |
-      |  batch [--run]                      list every mint, pull, refund, liquidation, refresh and offer match that pays
+      |  ${org.lithosprotocol.sigmafi.standard.SeriesCommands.Usage.trim.replace("\n", "\n|")}
+      |
+      |  batch [--run] [--refill]           list every mint, pull, refund, liquidation, refresh, offer match and series job that pays
       |                                     whoever runs it, and what it passed over because a box does not
       |                                     disclose a script it names. --run does the work in rounds: refunds
       |                                     and liquidations packed together, offers matched best yield first,
       |                                     and a fresh scan after each round (each submitted with --send)
+      |                                     --refill also sells series the ERG they buy, from this wallet
       |
       |First generation (add --old to a command): info, orders, bonds, claims, fill-order [--batching-fee
       |<ERG>], claim, cancel-order, repay, liquidate. New orders use the ZC Standard only.
@@ -428,7 +431,8 @@ case class Args(command: Option[String], positional: Seq[String], options: Map[S
 
 object Args {
   val Flags: Set[String] = Set("send", "mine", "liquidatable", "help", "old", "from-collateral", "dutch", "run",
-    "deliver-shares", "exact-maturity", "mempool", "allow-liquidatable", "no-fill-guard")
+    "deliver-shares", "exact-maturity", "mempool", "allow-liquidatable", "no-fill-guard",
+    "queue", "protected", "lithos-only", "early", "allow-unswept", "gift", "refill")
   val SessionOptions: Set[String] = Set("node", "api-key", "wallet-pass", "address", "fee")
   val Options: Set[String] = SessionOptions ++ Set(
     "principal", "principal-token", "repayment", "collateral-erg", "collateral-token", "batching-fee",
@@ -439,7 +443,9 @@ object Args {
     "price", "min-fill", "refund-fee", "end-yield", "end-height", "end-in",
     "capital", "fees", "yield", "curve", "min-blocks", "max-blocks", "batcher-fee", "batcher-budget", "min-fill-percent",
     "collateral-floor", "min-price", "min-auction-floor", "max-auction-expiry", "order", "ask",
-    "token", "erg", "opening", "floor", "starts-in", "falls-for", "holds-for")
+    "token", "erg", "opening", "floor", "starts-in", "falls-for", "holds-for",
+    "rates", "cutoff", "lend-from", "kink", "cap", "min-loan", "min-deposit", "max-tokens", "loan-charge",
+    "liquidation-charge", "auction-fallback", "fill-fee", "sweep-fee", "erg-reserve", "erg-target", "refill-premium", "units", "min")
 
   /** Splits a shell line on whitespace, keeping "double" or 'single' quoted text together. */
   def tokenize(line: String): Seq[String] = {

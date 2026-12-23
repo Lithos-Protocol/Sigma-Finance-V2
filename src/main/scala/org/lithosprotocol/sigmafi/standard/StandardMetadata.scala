@@ -105,6 +105,14 @@ object StandardMetadata {
       "amount" -> amount.toString, "note" -> str(Verify))),
     "0")
 
+  /** Units of a series pool: what they claim, and the heights a holder needs. */
+  def series(m: Market, t: SeriesTerms): Seq[String] = Seq(
+    s"ZCS-Series-${m.name}-${t.maturity}",
+    json(Seq("zcs" -> Version, "type" -> str("series unit"), "market" -> str(m.name), "maturity" -> t.maturity.toString,
+      "cutoff" -> t.cutoff.toString) ++ (if (t.lendFrom == 0L) Nil else Seq("lendFrom" -> t.lendFrom.toString)) ++
+      Seq("note" -> str(Verify))),
+    SeriesProtocol.unitDecimals(m).toString)
+
   /** The metadata as EIP-4 register bytes. */
   def bytes(metadata: Seq[String]): Seq[Array[Byte]] = metadata.map(_.getBytes("UTF-8"))
 

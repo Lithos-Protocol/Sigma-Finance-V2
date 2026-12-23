@@ -1,0 +1,395 @@
+package org.lithosprotocol.sigmafi
+package standard
+
+import org.ergoplatform.sdk.ErgoId
+import org.lithosprotocol.sigmafi.app.Protocol._
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token}
+import scorex.util.encode.Base16
+import sigma.ast.ErgoTree
+
+/**
+ * The 27 immutable terms of a series, R5 of its pool. Rates are simple yields in basis points per 262800 blocks,
+ * amounts are raw units of the lending currency, and fees are nanoERG.
+ */
+case class SeriesTerms(values: Seq[Long]) {
+  def baseBps: Long = values(0)
+  def minBlocks: Long = values(1)
+  def maturity: Long = values(2)
+  def fillFee: Long = values(3)
+  /** The liquidation reserve a new loan's bond carries, and the most of any bond's that the entry price counts. */
+  def reserve: Long = values(4)
+  def collateralFloorBps: Long = values(5)
+  /** Deposits stop at this height. */
+  def cutoff: Long = values(6)
+  def minLoan: Long = values(7)
+  def oracleAge: Long = values(8)
+  def kinkBps: Long = values(9)
+  def kinkRateBps: Long = values(10)
+  def fullRateBps: Long = values(11)
+  def capBps: Long = values(12)
+  /** The mean of the rate curve over the first `lentBps` of the pool: what the loans that fill it that far pay on average. */
+  def averageRateBps(lentBps: Long): Long = {
+    val low = math.min(lentBps, kinkBps)
+    val high = lentBps - low
+    val below = BigDecimal(low) * (2 * BigDecimal(baseBps) + BigDecimal(kinkRateBps - baseBps) * low / kinkBps) / 2
+    val above = BigDecimal(high) * (2 * BigDecimal(kinkRateBps) + BigDecimal(fullRateBps - kinkRateBps) * high / (10000 - kinkBps)) / 2
+    if (lentBps <= 0L) baseBps else ((below + above) / lentBps).setScale(0, BigDecimal.RoundingMode.HALF_UP).toLong
+  }
+  def minDeposit: Long = values(13)
+  def pullFee: Long = values(14)
+  def sweepFee: Long = values(15)
+  def openingBps: Long = values(16)
+  def floorBps: Long = values(17)
+  def fall: Long = values(18)
+  def expiry: Long = values(19)
+  def fallback: Long = values(20)
+  def maxTokens: Long = values(21)
+  /** First lending height, or 0 to lend at once. */
+  def lendFrom: Long = values(22)
+  def loanCharge: Long = values(23)
+  def liquidationChargeBps: Long = values(24)
+  /** ERG up to which a SigUSD series buys ERG with its SigUSD, and the premium over the oracle price it pays. */
+  def ergTarget: Long = values(25)
+  def refillPremiumBps: Long = values(26)
+
+  /** ERG a new slot holds: two box floors and the fees that pull and sweep it. */
+  def slotFunding: Long = 2L * MinBox + pullFee + sweepFee
+
+  /** Why the mint would refuse these terms at `height`, in the contract's own order. */
+  def problem(height: Long): Option[String] = {
+    val v = values
+    def within(x: Long, lo: Long, hi: Long) = x >= lo && x <= hi
+    if (v.size != SeriesProtocol.TermCount) Some(s"a series has ${SeriesProtocol.TermCount} terms, not ${v.size}")
+    else if (minBlocks < 30L) Some("the shortest loan must be at least 30 blocks")
+    else if (maturity > Int.MaxValue) Some("the maturity is out of range")
+    else if (height >= cutoff) Some(s"deposits would already be closed: the cutoff $cutoff is not above height $height")
+    else if (maturity - cutoff < minBlocks) Some(s"the deposit cutoff $cutoff leaves less than the shortest loan before maturity $maturity")
+    else if ((maturity - cutoff) * 4L < maturity - height)
+      Some(s"the deposit cutoff $cutoff leaves under a quarter of the life still to run before maturity $maturity")
+    else if (lendFrom != 0L && (lendFrom <= height || lendFrom >= cutoff))
+      Some(s"the first lending height $lendFrom must be above height $height and before the deposit cutoff $cutoff")
+    else if (baseBps < 0L || baseBps > kinkRateBps || kinkRateBps > fullRateBps || fullRateBps > 1000000L)
+      Some("the rates must not fall from base to kink to full, and stay within 10,000%")
+    else if (!within(kinkBps, 1L, 9999L) || !within(capBps, kinkBps, 10000L))
+      Some("the kink must lie inside 0% to 100% utilization, and the cap between the kink and 100%")
+    else if (Seq(fillFee, pullFee, sweepFee).exists(!within(_, 2000000L, 1000000000L))) Some("each fee must be 0.002 to 1 ERG")
+    else if (!within(reserve, 0L, 1000000000L)) Some("the liquidation reserve must be at most 1 ERG")
+    else if (!within(collateralFloorBps, 1L, 1000000L)) Some("the collateral floor must be above 0% and at most 10,000%")
+    else if (minLoan < 1L || minDeposit < 1L) Some("the smallest loan and deposit must be at least 1 raw unit")
+    else if (!within(oracleAge, 1L, 100000L)) Some("the oracle age must be 1 to 100000 blocks")
+    else if (!within(maxTokens, 1L, 30L)) Some("a loan may carry at most 1 to 30 collateral tokens")
+    else if (!within(loanCharge, 0L, 1000000000000L)) Some("the loan charge is out of range")
+    else if (!within(liquidationChargeBps, 0L, 5000L)) Some("the liquidation charge must be at most 50%")
+    else if (!within(ergTarget, 0L, 100000000000L) || !within(refillPremiumBps, 0L, 1000L))
+      Some("the ERG target must be at most 100 ERG and the refill premium at most 10%")
+    else if (floorBps < 0L || floorBps > openingBps || openingBps > 1000000L)
+      Some("an auction opens at or above its floor, within 10,000%")
+    else if (fall < 1L || fall > expiry || expiry > 21600L || !within(fallback, 1L, 21600L))
+      Some("an auction falls, then holds, for at most 21600 blocks, and its fallback lasts at most 21600 more")
+    else None
+  }
+}
+
+/**
+ * A live series pool: R4 (unswept positions, their face, principal, slope and reserves), R5 the terms, R6 what it
+ * trusts. The script proves nothing by itself; `StandardSeries.seriesVerified` checks who minted its units.
+ */
+case class SeriesPool(box: InputUTXO, market: Market, state: Seq[Long], terms: SeriesTerms, policyHash: Array[Byte]) {
+  import SeriesProtocol._
+
+  def erg: Boolean = market.token.isEmpty
+  def lpId: ErgoId = box.tokens.head.id
+  def slotToken: ErgoId = box.tokens(1).id
+  def reserveUnits: Long = box.tokens.head.amount
+  def supply: Long = Issued - reserveUnits
+  def count: Long = state(0)
+  def face: Long = state(1)
+  def principal: Long = state(2)
+  def slope: Long = state(3)
+  def reserves: Long = state(4)
+  def empty: Boolean = count == 0L
+  def cash: Long = if (erg) box.value - MinBox else box.tokens.lift(2).map(_.amount).getOrElse(0L)
+  /** ERG a SigUSD pool pays loans' box minimums, reserves and fees from. */
+  def ergReserve: Long = if (erg) 0L else box.value - MinBox
+
+  /**
+   * What the series is worth at `height`, times 10^6: its cash and every claim on a straight line from its price to
+   * its face at maturity. An ERG series adds the reserves and box floors a sweep returns.
+   */
+  def scaledValue(height: Long): BigInt =
+    (BigInt(cash) + face + (if (erg) BigInt(reserves) + BigInt(2L * MinBox) * count else BigInt(0))) * Scale -
+      BigInt(slope) * (terms.maturity - height)
+  def value(height: Long): Long = (scaledValue(height) / Scale).toLong
+
+  /** Units a deposit of `amount` buys, quoted at `height`, rounded down. */
+  def unitsFor(amount: Long, height: Long): Option[Long] = {
+    val v = scaledValue(height)
+    if (v <= 0) None else Some(BigInt(amount) * supply * Scale / v).filter(_.isValidLong).map(_.toLong)
+  }
+  /** What `units` are worth on the same line, in the lending currency. */
+  def worth(units: Long, height: Long): Long = (scaledValue(height) * units / Scale / supply).toLong
+
+  /** ERG that buying `units` of a SigUSD series adds for its share of the pool's ERG, rounded up. */
+  def ergFor(units: Long): Long = if (erg) 0L else {
+    val backing = BigInt(ergReserve) + reserves + BigInt(3L * MinBox) * count
+    ((backing * units + supply - 1) / supply).toLong
+  }
+
+  /** (nanoERG, lending token) that burning `units` takes from the cash held now. */
+  def payout(units: Long): (Long, Long) = {
+    def part(x: Long) = (BigInt(x) * units / supply).toLong
+    (part(box.value - MinBox), if (erg) 0L else part(cash))
+  }
+
+  /** ERG a purchase takes from the pool besides an ERG price. `seller` is the ERG paid beside a token price. */
+  def purchaseErg(primary: Boolean, seller: Long): Long =
+    terms.slotFunding + terms.fillFee + (if (primary) terms.reserve else 0L) + (if (erg) 0L else seller)
+
+  /** Cash plus principal after a purchase: the capital its utilization is measured on. */
+  def capitalAfter(primary: Boolean): BigInt = BigInt(cash) + principal - (if (erg) purchaseErg(primary, 0L) else 0L)
+  def withinCap(price: Long, primary: Boolean): Boolean =
+    (BigInt(principal) + price) * 10000 <= capitalAfter(primary) * terms.capBps
+  /** Deployed principal over capital, in bps. */
+  def utilizationBps: Long = if (principal == 0L) 0L else (BigInt(principal) * 10000 / (BigInt(cash) + principal)).toLong
+
+  /**
+   * What `nano` ERG costs the series in its lending currency, rounded up. `rate` is the oracle's nanoERG per USD, read
+   * only by a SigUSD series, which pays its refill premium on top to buy that ERG back.
+   */
+  def costOf(nano: Long, rate: Long): BigInt = if (erg) BigInt(nano) else {
+    val down = BigInt(rate) * 10000
+    (BigInt(nano) * 100 * (10000L + terms.refillPremiumBps) + down - 1) / down
+  }
+
+  /** Fixed currency cost of one loan: the per-loan charge and the ERG the pool pays for it and never gets back. */
+  def fixedCharge(rate: Long): BigInt =
+    costOf(terms.fillFee + terms.pullFee + terms.sweepFee + (if (erg) 0L else 1000000L), rate) + terms.loanCharge
+
+  /** What the series is owed out of a liquidation: the repayment, the charge on it, and the reserve that was spent. */
+  def owed(face: Long, counted: Long, rate: Long): Long =
+    (BigInt(face) + BigInt(face) * terms.liquidationChargeBps / 10000 + costOf(counted, rate)).toLong
+
+  /** ERG a SigUSD series would still buy at `height`. */
+  def refillGap(height: Long): Long =
+    if (erg || height >= terms.maturity - terms.minBlocks) 0L else math.max(0L, terms.ergTarget - ergReserve)
+
+  /** SigUSD it pays for `nano` ERG at most, rounded down. */
+  def refillPays(nano: Long, rate: Long): Long =
+    (BigInt(nano) * 100 * (10000L + terms.refillPremiumBps) / (BigInt(rate) * 10000)).toLong
+
+  /**
+   * The smallest repayment a purchase at `price` accepts from `start`: the average of the rate curve over the
+   * utilization it uses, for the blocks to maturity, plus the fixed charge at the oracle price `rate`. The curve's exact area, rounded up.
+   */
+  def minimumFace(price: Long, start: Long, primary: Boolean, rate: Long): BigInt = {
+    val total = capitalAfter(primary)
+    val kink = BigInt(terms.kinkBps)
+    val low = 10000 - kink
+    val (rb, ro, rm) = (BigInt(terms.baseBps), BigInt(terms.kinkRateBps), BigInt(terms.fullRateBps))
+    val edge = total * kink
+    def area(x: BigInt): BigInt =
+      if (x <= edge) low * (2 * rb * edge * x + (ro - rb) * x * x)
+      else {
+        val z = x - edge
+        low * (rb + ro) * edge * edge + 2 * ro * z * edge * low + (rm - ro) * z * z * kink
+      }
+    if (total <= 0) return BigInt(Long.MaxValue)
+    val interest = (area((BigInt(principal) + price) * 10000) - area(BigInt(principal) * 10000)) * (terms.maturity - start)
+    val unit = 2 * edge * low * 10000 * StandardProtocol.Year
+    BigInt(price) + fixedCharge(rate) + (interest + unit - 1) / unit
+  }
+}
+
+/** One bond in a series' custody. R9: 0 holding the bond, 1 its collateral at auction, 2 cash for a sweep. */
+case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: Seq[Long], state: Byte) {
+  import SeriesProtocol._
+  def erg: Boolean = market.token.isEmpty
+  def holding: Boolean = state == Holding
+  def auctioning: Boolean = state == Auctioning
+  def ready: Boolean = state == Ready
+  def lpId: ErgoId = new ErgoId(ids.take(32))
+  def borrowerHash: Array[Byte] = ids.drop(32)
+  def asset: Option[ErgoId] = if (holding) Some(box.tokens.head.id) else None
+  def marker: Token = if (holding) box.tokens(1) else box.tokens.head
+  def face: Long = terms(0)
+  def price: Long = terms(1)
+  def pullFee: Long = terms(2)
+  def sweepFee: Long = terms(3)
+  def start: Long = terms(9)
+  def slope: Long = terms(10)
+  def reserve: Long = terms(11)
+  /** The most a liquidation leaves with the series; the rest is the borrower's. */
+  def owed: Long = terms(12)
+  /** The slot's own ERG funding after a pull, which is not proceeds. */
+  def base: Long = 2L * MinBox + sweepFee
+  /** Lending currency already in a pulled slot. */
+  def held: Long = market.token.fold(box.value - base)(id => box.tokens.drop(1).filter(_.id == id).map(_.amount).sum)
+  /** What the auction's buyer takes: every token but the slot's own and the currency. */
+  def lot: Seq[Token] = box.tokens.drop(1).filterNot(t => market.token.contains(t.id))
+  def auctionEnd: Long = start + terms(7) + terms(8)
+
+  /** Currency the slot and the borrower must hold together once the lot sells at `height`. Never rises with height. */
+  def target(height: Long): Long = {
+    val elapsed = height - start
+    val (opening, floor, fall, expiry, fallback) = (terms(4), terms(5), terms(6), terms(7), terms(8))
+    def up(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
+    val asked: BigInt =
+      if (elapsed <= expiry) {
+        val since = math.min(elapsed, fall)
+        val excess = BigInt(held) * 10000 >= BigInt(face) * floor
+        val end = if (excess) 0L else floor
+        up(BigInt(face) * (BigInt(opening) * fall - BigInt(opening - end) * since), BigInt(10000) * fall) + (if (excess) held else 0L)
+      } else {
+        val left = expiry + fallback - elapsed
+        if (left <= 0L) BigInt(0) else up(BigInt(face) * floor * left, BigInt(10000) * fallback)
+      }
+    asked.max(BigInt(held) + (if (elapsed > expiry + fallback) 0 else 1)).toLong
+  }
+
+  /** How `total` recovered splits: (kept by the series, returned to the borrower). Dust is not worth a box. */
+  def split(total: Long): (Long, Long) =
+    if (total - owed < (if (erg) MinBox else 1L)) (total, 0L) else (owed, total - owed)
+}
+
+/** A resting order for a series pool. Action 0 deposits, 1 redeems once every position is swept, 2 redeems early. */
+case class SeriesIntent(box: InputUTXO, market: Market, ownerHash: Array[Byte], lpId: ErgoId, terms: Seq[Long]) {
+  def action: Long = terms(0)
+  def deposit: Boolean = action == 0L
+  def minimum: Long = terms(1)
+  def fee: Long = terms(2)
+  def expiry: Long = terms(3)
+  /** Capital to lend, or units to redeem. */
+  def amount: Long = if (deposit && market.token.isEmpty) box.value - fee - MinBox else box.tokens.head.amount
+  def describe: String = action match {
+    case 0L => "deposit"
+    case 1L => "redemption after every position is swept"
+    case _ => "early redemption"
+  }
+}
+
+/** A series waiting for a batcher to mint it. */
+case class SeriesRequest(box: InputUTXO, market: Market, creatorHash: Array[Byte], terms: SeriesTerms,
+                         policyHash: Array[Byte], mintFee: Long, ergReserve: Long, metadata: Seq[Array[Byte]]) {
+  def slotToken: Token = box.tokens.head
+  def seed: Long = if (market.token.isEmpty) box.value - mintFee - 2L * MinBox else box.tokens(1).amount
+  def units: Long = seed * SeriesProtocol.unitsPerRaw(market)
+}
+
+/** A deposit that a block builder fills only after proving every position was live at the previous block. */
+case class SeriesProtectedOrder(box: InputUTXO, market: Market, ownerHash: Array[Byte], ids: Array[Byte],
+                                terms: Seq[Long], progress: Seq[Long]) {
+  def lpId: ErgoId = new ErgoId(ids.take(32))
+  def minimum: Long = terms(0)
+  def fillFee: Long = terms(1)
+  def refundFee: Long = terms(2)
+  def expiry: Long = terms(3)
+  def lithosOnly: Boolean = terms(4) == 1L
+  def amount: Long = if (market.token.isEmpty) box.value - fillFee - MinBox else box.tokens.head.amount
+}
+
+/** Reads the series boxes over the pinned trees. */
+class SeriesProtocol(val contracts: SeriesContracts) {
+  import SeriesProtocol._
+
+  def market(m: Market): SeriesMarket = contracts.market(m)
+
+  private def marketWhere(tree: ErgoTree, of: SeriesMarket => Contract): Option[Market] =
+    Market.all.find(m => sameTree(tree, of(market(m)).ergoTree))
+
+  private def template(of: SeriesMarket => Contract): String = Base16.encode(templateHash(of(market(Market.Erg)).ergoTree))
+  val poolTemplate: String = template(_.guard)
+  val requestTemplate: String = template(_.mint)
+  val intentTemplate: String = template(_.intent)
+  val protectedTemplate: String = template(_.lithosOrder)
+
+  def asPool(box: InputUTXO): Option[SeriesPool] = for {
+    m <- marketWhere(box.input.getErgoTree, _.guard)
+    if box.tokens.size == 2 || (box.tokens.size == 3 && m.token.contains(box.tokens(2).id))
+    if box.tokens.head.amount > MaxUnits && box.tokens.head.amount < Issued
+    state <- longsReg(box, 4) if state.length == 5
+    terms <- longsReg(box, 5) if terms.length == TermCount
+    pins <- bytesReg(box, 6) if pins.length == 96
+    c = market(m)
+    if pins.slice(32, 64).sameElements(c.slot.hashedPropBytes) && pins.slice(64, 96).sameElements(c.intent.hashedPropBytes)
+  } yield SeriesPool(box, m, state.toSeq, SeriesTerms(terms.toSeq), pins.take(32))
+
+  def asSlot(box: InputUTXO): Option[SeriesSlot] = for {
+    m <- marketWhere(box.input.getErgoTree, _.slot)
+    ids <- bytesReg(box, 7) if ids.length == 64
+    terms <- longsReg(box, 8) if terms.length == 13
+    state <- byteReg(box, 9) if state >= Holding && state <= Ready
+    if box.tokens.size >= (if (state == Holding) 2 else 1)
+  } yield SeriesSlot(box, m, ids, terms.toSeq, state)
+
+  def asIntent(box: InputUTXO): Option[SeriesIntent] = for {
+    m <- marketWhere(box.input.getErgoTree, _.intent)
+    owner <- bytesReg(box, 4) if owner.length == 32
+    id <- bytesReg(box, 5) if id.length == 32
+    terms <- longsReg(box, 6) if terms.length == 4 && terms(0) >= 0L && terms(0) <= 2L
+    if terms(1) >= (if (terms(0) == 2L) 1L else 0L) && terms(2) >= StandardProtocol.MinBatchingFee
+    if box.value - terms(2) >= MinBox
+    lp = new ErgoId(id)
+    if (if (terms(0) != 0L) box.tokens.size == 1 && box.tokens.head.id == lp
+        else if (m.token.isEmpty) box.tokens.isEmpty && box.value - terms(2) > MinBox
+        else box.tokens.size == 1 && m.token.contains(box.tokens.head.id))
+  } yield SeriesIntent(box, m, owner, lp, terms.toSeq)
+
+  def asRequest(box: InputUTXO): Option[SeriesRequest] = for {
+    m <- marketWhere(box.input.getErgoTree, _.mint)
+    creator <- bytesReg(box, 4) if creator.length == 32
+    terms <- longsReg(box, 5) if terms.length == TermCount
+    policy <- bytesReg(box, 6) if policy.length == 32
+    funding <- longsReg(box, 7) if funding.length == 2
+    metadata <- bytesListReg(box, 8) if metadata.size == 3
+    if box.tokens.size == (if (m.token.isEmpty) 1 else 2) && box.tokens.head.amount == Long.MaxValue
+    if m.token.forall(id => box.tokens(1).id == id)
+  } yield SeriesRequest(box, m, creator, SeriesTerms(terms.toSeq), policy, funding(0), funding(1), metadata)
+
+  def asProtected(box: InputUTXO): Option[SeriesProtectedOrder] = for {
+    m <- marketWhere(box.input.getErgoTree, _.lithosOrder)
+    owner <- bytesReg(box, 4) if owner.length == 32
+    ids <- bytesReg(box, 5) if ids.length == 64
+    terms <- longsReg(box, 6) if terms.length == 5
+    progress <- longsReg(box, 8) if progress.length == 3
+    if m.token.fold(box.tokens.isEmpty)(id => box.tokens.size == 1 && box.tokens.head.id == id)
+  } yield SeriesProtectedOrder(box, m, owner, ids, terms.toSeq, progress.toSeq)
+
+  def isSlot(tree: ErgoTree): Boolean = marketWhere(tree, _.slot).isDefined
+  /** Whether `tree` is a series box naming its owner in R4. */
+  def namesOwner(tree: ErgoTree): Boolean =
+    Seq[SeriesMarket => Contract](_.mint, _.intent, _.lithosOrder).exists(marketWhere(tree, _).isDefined)
+
+  def nameOf(tree: ErgoTree): Option[String] =
+    contracts.entries.find(e => !e.expression && sameTree(tree, e.contract.ergoTree)).map(e => s"ZC_Series_${e.name} ${e.market}")
+}
+
+object SeriesProtocol {
+  val TermCount = 27
+  /** The least ERG one refill adds. */
+  val MinRefill = 10000000L
+  /** N: circulating units never pass it, so 2N+1 issued units leave a majority with the genuine pool. */
+  val MaxUnits: Long = 1000000000000000L
+  val Issued: Long = 2L * MaxUnits + 1L
+  val Scale: BigInt = BigInt(1000000L)
+
+  val Holding: Byte = 0
+  val Auctioning: Byte = 1
+  val Ready: Byte = 2
+
+  /** Slots or intents one pool transaction takes. */
+  val BatchLimit = 12
+  /** Blocks a deposit's quote height may lead inclusion, and a purchase's stamp may trail it. */
+  val QuoteAhead = 8L
+
+  /** The mint's smallest seeds, in raw units. */
+  def minimumSeed(m: Market): Long = if (m.token.isEmpty) 100000000L else 1000L
+  /** Units the seed gets per raw unit of the currency, so both markets start with fine enough shares. */
+  def unitsPerRaw(m: Market): Long = if (m.token.isEmpty) 1L else 1000000L
+  def unitDecimals(m: Market): Int = if (m.token.isEmpty) 9 else 8
+
+  def formatUnits(n: Long, m: Market): String =
+    (BigDecimal(n) / BigDecimal(10).pow(unitDecimals(m))).bigDecimal.stripTrailingZeros.toPlainString
+
+  /** The series this client builds with: the pinned trees. */
+  lazy val pinned: SeriesProtocol = new SeriesProtocol(SeriesPins.load)
+}

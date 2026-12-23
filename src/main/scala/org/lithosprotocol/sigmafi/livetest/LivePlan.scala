@@ -21,6 +21,8 @@ object BoxKind {
   case object Offer extends BoxKind
   case object Ask extends BoxKind
   case object Lot extends BoxKind
+  /** A resting or protected series deposit or redemption. */
+  case object SeriesOrder extends BoxKind
 }
 
 /** A condition on the chain a step waits for, beyond the steps it builds on. Names are variables. */
@@ -58,6 +60,31 @@ object Check {
   case class PricedFill(order: String, bond: String, principal: String) extends Check
   /** The historical ask commits to a yield policy moving from `startBps` to `endBps`. */
   case class AskPricing(ask: String, startBps: Long, endBps: Long) extends Check
+  /** The historical series pool in `pool` is genuine and has exactly `loans` unswept. */
+  case class PoolLoans(pool: String, loans: Long) extends Check
+  /** The historical SigUSD series pool in `pool` has exactly `nano` ERG to lend with. */
+  case class PoolErg(pool: String, nano: Long) extends Check
+  /** The historical series position in `slot` is in `state`: 0 holding its bond, 1 at auction, 2 in cash. */
+  case class SlotState(slot: String, state: Int) extends Check
+}
+
+/** A plan the live test runner can walk: its steps, what its setup makes, and what it tells the person first. */
+trait LiveScript {
+  def name: String
+  def steps: Seq[Step]
+  /** The heights the setup binds, given its own height and the maturity option. */
+  def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)]
+  def defaultMaturityBlocks: Int
+  def leastMaturityBlocks: Int
+  /** ERG the setup splits off into separate boxes, so independent steps need not share one. */
+  def splitBoxes: Int
+  /** The least ERG, and raw SigUSD, the wallet should hold before starting. */
+  def minimumBalance: String
+  def minimumSigUsd: Long = 0L
+  /** What the run costs, locks and takes, for the question before the first transaction. */
+  def briefing(transactions: Int, maturityBlocks: Int): String
+  def defaultFile: String
+  final def setupVars: Seq[String] = "token" +: heights(0, defaultMaturityBlocks).map(_._1)
 }
 
 /**
@@ -97,6 +124,9 @@ case class Step(id: String, track: String, title: String, kind: Kind, command: S
     case Check.BondHolds(b, t, _) => Seq(b, t)
     case Check.PricedFill(o, b, p) => Seq(o, b, p)
     case Check.AskPricing(a, _, _) => Seq(a)
+    case Check.PoolLoans(p, _) => Seq(p)
+    case Check.PoolErg(p, _) => Seq(p)
+    case Check.SlotState(b, _) => Seq(b)
     case Check.NoCheck => Seq.empty
   })).distinct
 }
@@ -128,7 +158,7 @@ case class Step(id: String, track: String, title: String, kind: Kind, command: S
  * `T0` (the height the setup ran at), `M` (T0 plus the maturity blocks: when bonds D and E mature) and `V`
  * (T0 plus `WindowMaturityBlocks`: the maturity the lender chooses for window order V).
  */
-object LivePlan {
+object LivePlan extends LiveScript {
 
   import Kind._
   import Gate._
@@ -159,6 +189,22 @@ object LivePlan {
 
   /** The least the wallet should hold before starting: about twice the most the plan locks at once. */
   val MinimumBalance = "4"
+
+  val name = "SigmaFi live test"
+  val defaultFile = "sigmafi-livetest"
+  def defaultMaturityBlocks: Int = DefaultMaturityBlocks
+  val leastMaturityBlocks = 20
+  def splitBoxes: Int = SplitBoxes
+  def minimumBalance: String = MinimumBalance
+  def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)] =
+    Seq("T0" -> setup, "M" -> (setup + maturityBlocks), "V" -> (setup + WindowMaturityBlocks))
+  def briefing(transactions: Int, maturityBlocks: Int): String =
+    s"""Loans are 0.1 ERG. At most about 3.2 ERG sits in contracts at once, and all of it comes back to this
+       |wallet; the cost is the miner fees, about ${transactions + 10} x 0.001 ERG.
+       |
+       |Bonds D and E mature $maturityBlocks blocks after the setup. Bond B is recollateralized 60 blocks
+       |after its fill (the contract's wait), so the whole run takes about 70 blocks, roughly 2.5 hours.
+       |`skip B3` finishes about an hour sooner.""".stripMargin
 
   private val Placeholder = """\{([A-Za-z0-9]+)\}""".r
 

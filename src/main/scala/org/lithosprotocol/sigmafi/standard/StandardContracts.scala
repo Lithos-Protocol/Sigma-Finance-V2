@@ -26,7 +26,8 @@ object Market {
   case object SigUsd extends Market("SigUSD", Some(SigUsdId))
 
   /** The markets this client pins. The oracle rule and collateral policy support only these two. */
-  val all: Seq[Market] = Seq(Erg, SigUsd)
+  // Lazy: SigUsd reads SigUsdId, so touching it first would run this while it is still null.
+  lazy val all: Seq[Market] = Seq(Erg, SigUsd)
 
   def named(name: String): Option[Market] = all.find(_.name.equalsIgnoreCase(name))
   def of(token: Option[ErgoId]): Option[Market] = all.find(_.token == token)

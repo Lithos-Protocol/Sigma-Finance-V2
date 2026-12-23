@@ -3,7 +3,7 @@ package livetest
 
 import org.lithosprotocol.sigmafi.app.{NodeApi, NodeJson}
 import org.lithosprotocol.sigmafi.app.Protocol._
-import org.lithosprotocol.sigmafi.standard.StandardProtocol
+import org.lithosprotocol.sigmafi.standard.{SeriesProtocol, StandardProtocol}
 
 import scala.util.Try
 
@@ -52,6 +52,23 @@ object LiveChecks {
           if (known && protocol.yieldAsk(ask) && ask.yieldLine.exists(l => l.valid && l.startBps == startBps && l.endBps == endBps)) None
           else Some("the ask's pricing policy or yields differ from the planned ones")
         case _ => Some("the historical priced ask could not be read")
+      }
+      case Check.PoolLoans(p, loans) => box(v(p)).flatMap(SeriesProtocol.pinned.asPool) match {
+        case None => Some(s"box ${v(p)} is not a series pool")
+        case Some(pool) if pool.count != loans => Some(s"the series has ${pool.count} loans unswept, not $loans")
+        case Some(pool) if !box(pool.lpId.toString).flatMap(SeriesProtocol.pinned.asRequest).exists(_.slotToken.id == pool.slotToken) =>
+          Some("the pool's units were not minted by the series mint")
+        case _ => None
+      }
+      case Check.PoolErg(p, nano) => box(v(p)).flatMap(SeriesProtocol.pinned.asPool) match {
+        case None => Some(s"box ${v(p)} is not a series pool")
+        case Some(pool) if pool.ergReserve != nano => Some(s"the series holds ${pool.ergReserve} nanoERG, not $nano")
+        case _ => None
+      }
+      case Check.SlotState(b, want) => box(v(b)).flatMap(SeriesProtocol.pinned.asSlot) match {
+        case None => Some(s"box ${v(b)} is not a series position")
+        case Some(slot) if slot.state != want.toByte => Some(s"the position's state is ${slot.state}, not $want")
+        case _ => None
       }
     }
   }.fold(e => Some(s"the check could not read the node: ${e.getMessage}"), identity)

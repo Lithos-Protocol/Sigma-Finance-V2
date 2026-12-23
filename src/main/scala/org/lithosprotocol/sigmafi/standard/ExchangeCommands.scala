@@ -127,7 +127,7 @@ object ExchangeCommands {
       a.opt("share-name"), a.opt("share-description"), decimals, auction)
   }
 
-  private def market(a: Args): Market = a.opt("market").map(n => Market.named(n).getOrElse(
+  private[standard] def market(a: Args): Market = a.opt("market").map(n => Market.named(n).getOrElse(
     throw CliError(s"unknown market $n; known: ${Market.all.mkString(", ")}"))).getOrElse(Market.Erg)
 
   private def expiry(app: StandardApp, a: Args): Long =
@@ -415,10 +415,12 @@ object ExchangeCommands {
       scan.skipped.foreach(s => println(s"  $s"))
     }
     if (a.flag("run") && scan.work.nonEmpty) {
-      val log = app.runBatch { command =>
+      def go(command: String): Boolean = {
         println(s"\n> $command")
         run(command)
       }
+      if (!a.flag("refill") && scan.work.exists(_.ownFunds)) println("\nLeft out: refills, which trade this wallet's own ERG. Add --refill to run them.")
+      val log = app.runBatch(go, refill = a.flag("refill"))
       println(s"\n${log.count(_._2)} of ${log.size} built" + (if (a.flag("send")) " and submitted." else "; run with --send to submit them."))
     }
   }

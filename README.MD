@@ -30,7 +30,7 @@ How it works, in brief:
   circulates (or all 3 burn together directly on the bond's extinguish path when the borrower holds
   the circulating unit). The box holding 2 units is always the bond's state box, so one lookup by
   token id finds it, and one check that the asset's minting box was a standard order proves the
-  asset genuine. Pullable vaults (`FractionalVault`, `DutchAuctionVault`, and experimental series pools)
+  asset genuine. Pullable vaults (`FractionalVault`, `DutchAuctionVault`, and series pools)
   pin `CONST_VAULT_HASH` explicitly.
 - A loan is lent and repaid in one asset, so every bond's simple yield to maturity is defined.
 - Each market (ERG, SigUSD, ...) has one address per contract, and all markets share one template
@@ -39,9 +39,21 @@ How it works, in brief:
   a fee the user committed when posting, and anyone refreshes a bond or vault older than two years for
   a 0.01 ERG bounty, before storage rent could take it.
 
-## Experimental series pools
+## Series pools
 
-Both fixed-maturity pool families fund standard orders and buy whole bonds from asks.
+A series is a shared fund that lends at one maturity. Lenders deposit ERG or SigUSD for fungible units,
+the pool fills standard orders and buys bonds from asks, and holders share what comes back.
+[The guide](./docs/ZC_SERIES_POOLS.md) covers the `ZC_Series_*` contracts, prices, commands and limits, and
+[the reference](./docs/ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The CLI operates them, and
+[a live test](#series-pool-live-test) walks through them. They are tested offline only so far.
+
+Each series has its own rate curve, set by `create-series --rates`. A loan pays the average of the curve over the part
+of the pool it uses, so `4:10:50` earns about 7% with 80% lent, not 10%. See
+[Choosing the rate curve](./docs/ZC_SERIES_POOLS.md#choosing-the-rate-curve) before picking numbers.
+
+### Earlier experiments
+
+The `EXP_*` pool families came first and are kept for comparison. Both fund standard orders and buy whole bonds from asks.
 Each pool issues one fungible asset for lenders. Separate slot tokens authenticate its positions.
 
 - [Cash-only subscriptions](./docs/SERIES_POOLS.md) protect an initial fundraising period.
@@ -51,7 +63,7 @@ Each pool issues one fungible asset for lenders. Separate slot tokens authentica
   positions are swept, so settlement timing can shift value between holders and entrants.
 
 Each family has its own ERG and SigUSD pins and signed [offline specs](./TESTING.md#experimental-series-pools),
-including a native AMM swap. The CLI and live plan do not yet operate these pools.
+including a native AMM swap. The CLI does not operate them.
 
 ## First generation (`contracts/old/`)
 
@@ -218,6 +230,29 @@ paths from scratch; completed steps in an older progress file are not rerun. Eve
 lists whatever of the wallet's is still open, and `cleanup run` closes it. Options: `--no-chain`,
 `--maturity-blocks <n>` (default 40), `--state <file>`, `--log <file>`. SigUSD loans and offers are not
 covered; a SigUSD order and ask are only created and cancelled.
+
+### Series pool live test
+
+`sbt livetest-series` does the same for series pools alone, in the same shell. Your wallet is creator,
+depositor, borrower, buyer and batcher. It needs about 5 ERG, locks at most about 3.5 ERG at once, and
+costs about 0.05 ERG in miner fees. A run takes about 90 blocks, roughly 3 hours.
+
+```bash
+sbt "livetest-series --node http://127.0.0.1:9053 --api-key <key> --wallet-pass <pass>"
+```
+
+- **Track P** is the whole life of an ERG series. It makes four loans: one repaid and swept in one step, one
+  defaulting into an auction, one filled from a window order and defaulting in ERG alone, and one bought from
+  an ask. Deposits are direct, resting, refunded and protected. After maturity it redeems early, sells the
+  collateral, sweeps, fills a resting redemption and closes.
+- **Track Q** collects deposits before its first lending height. **Track X** cancels a request.
+- **Track U** is a SigUSD series with one repaid and one defaulted loan, and a refill of its ERG. Add `--sigusd` to run it; it locks up to 4 ERG and needs
+  25 SigUSD, all of which comes back.
+
+Keep it running for the first hour: loans and deposits must confirm before the cutoff, 40 blocks after the
+setup. The steps after that can wait. Progress is in `sigmafi-livetest-series.json`. The test cannot fill a
+protected deposit (a block builder must), force an oracle liquidation before maturity, or reach a refresh
+(two years); those are covered offline.
 
 ## Development
 - [ZC Standard reference](./docs/ZC_STANDARD_REFERENCE.md): every standard contract's tree hash, template

@@ -47,3 +47,6 @@ addCommandAlias("sigmafi", "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli")
 
 // `sbt livetest` walks the CLI through every ZC Standard command against a live node (see the README).
 addCommandAlias("livetest", "runMain org.lithosprotocol.sigmafi.livetest.LiveTest")
+
+// `sbt livetest-series` does the same for series pools alone; `--sigusd` adds a SigUSD series.
+addCommandAlias("livetest-series", "runMain org.lithosprotocol.sigmafi.livetest.LiveTest --series")
