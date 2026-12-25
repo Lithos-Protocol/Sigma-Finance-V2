@@ -173,6 +173,48 @@ class SeriesPurchaseSpec extends SeriesSuite {
       }
     }
 
+    property(s"$kind secondary: each link from the ask to the order, the slot and the books is the pool's own check") {
+      withCtx { ctx =>
+        val w = World(ctx, kind)
+        val same = Listing(w, w.terms(4))
+        import same.{bond, buy, f, payout}
+        // The pool is input 0. Its script is run alone, so the ask cannot refuse in its place.
+        def no(why: String, tx: UnsignedTransaction): Unit = withClue(s"$why: ")(scriptAllows(tx, 0) shouldBe false)
+        def state(box: UTXO): InputUTXO = inputAt(box, ctx, 31)
+        scriptAllows(buy(), 0) shouldBe true
+        no("paid to another script", buy(paid = payout.setContract(contractOf(w.runner))))
+        no("another ask's tag", buy(paid = payout.withRegNum(4, bytesValue(lpId.getBytes))))
+        no("two units named", buy(paid = payout.withRegNum(5, ErgoValue.of(2L))))
+        no("a settled bond", buy(state = state(f.bond.setContract(scripts(ctx).vault))))
+        no("a look-alike", buy(state = state(f.bond.setContract(otherTree(ctx)))))
+        no("one unit", buy(state = state(f.bond.setTokens(Token(f.asset, 1L) +: f.collateral: _*))))
+        no("a bond of another maturity", buy(state = state(f.bond.withRegNum(9, longsValue(f.fee, f.start, maturity + 1L)))))
+        no("another order's bytes", buy(origin = inputAt(f.order.addValue(1L), ctx, 0).bytes))
+        no("a free oracle", buy(oracle = oracleBox(f, price = 0L)))
+        no("another NFT", buy(oracle = oracleBox(f, nft = otherBondAsset)))
+        no("an oracle from the future", buy(oracle = oracleBox(f, created = w.h + 1)))
+        // The slot: what it holds, and every value a sweep or a sale later trusts.
+        no("a slot under another script", buy(editSlot = _.setContract(otherTree(ctx))))
+        no("an underfunded slot", buy(editSlot = _.subValue(1L)))
+        no("the marker left out", buy(editSlot = b => b.setTokens(b.tokens.head)))
+        no("a slot already sold", buy(editSlot = _.withRegNum(9, ErgoValue.of(2.toByte))))
+        val slot = w.slotFor(f, w.poolIn(), w.basicPrice, w.h, primary = false).parseCollReg[Long](4).toSeq
+        slot.indices.foreach(i => no(s"slot R8($i)", buy(editSlot = _.withRegNum(8, longsValue(slot.updated(i, slot(i) + 1L): _*)))))
+        Seq(4, 5, 6).foreach(r => no(s"slot R$r", buy(editSlot = _.withRegNum(r, bytesValue(lpId.getBytes)))))
+        // The books: every total moves by exactly this loan, and the reserve of units does not move.
+        (0 to 4).foreach(i => no(s"pool R4($i)", buy(editPool = b => { val s = b.parseCollReg[Long](0).toSeq
+          b.withRegNum(4, longsValue(s.updated(i, s(i) + 1L): _*)) })))
+        no("units taken from the reserve", buy(editPool = b => b.setTokens((b.tokens.head - 1L) +: b.tokens.tail: _*)))
+        // Limits of this series.
+        def under(term: Int, v: Long): UnsignedTransaction = { val x = World(ctx, kind, _.updated(term, v)); Listing(x, x.terms(4)).buy() }
+        scriptAllows(under(7, w.basicPrice), 0) shouldBe true
+        no("under the smallest loan", under(7, w.basicPrice + 1L))
+        no("more tokens than the series takes", { val x = World(ctx, kind, _.updated(21, 1L)); val l = Listing(x, x.terms(4))
+          l.buy(state = state(l.f.bond.setTokens(l.bond.tokens :+ Token(stableToken, 1L): _*))) })
+        bond.tokens.size shouldBe 2
+      }
+    }
+
     property(s"$kind a priced order with a fill guard fills beside the pool's own policy") {
       withCtx { ctx =>
         val w = World(ctx, kind)

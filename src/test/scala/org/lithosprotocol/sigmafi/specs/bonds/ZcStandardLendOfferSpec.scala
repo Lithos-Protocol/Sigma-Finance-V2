@@ -354,6 +354,41 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
     }
   }
 
+  for (kind <- kinds) property(s"$kind existing bond: each link from the ask to the order is the offer's own check, whatever the ask allows") {
+    withCtx { ctx =>
+      val l = live(ctx, kind)
+      val (f, offer, price) = (l.f, offerBox(ctx, kind), unitPrice(kind))
+      val ask = saleBox(ctx, kind, f.asset, 1L, price)
+      val askId = inputAt(ask, ctx, 2).id
+      val pay = payoutBox(ctx, kind, askId, 1L, price)
+      // The offer is input 1. Its script is run alone, so the ask cannot refuse in its place.
+      def ok(tx: UnsignedTransaction): Boolean = scriptAllows(tx, 1)
+      def no(why: String, tx: UnsignedTransaction): Unit = withClue(s"$why: ")(ok(tx) shouldBe false)
+      val spare = Seq(Token(f.asset, 1L))
+      ok(buyTx(l, offer, ask, 1L, price)) shouldBe true
+      no("paid to another script", buyTx(l, offer, ask, 1L, price, payout = pay.setContract(contractOf(executor(ctx)))))
+      no("another ask's tag", buyTx(l, offer, ask, 1L, price, payout = pay.withRegNum(4, bytesValue(originOrderId))))
+      no("the payout names more units", buyTx(l, offer, ask, 1L, price, payout = pay.withRegNum(5, ErgoValue.of(2L))))
+      no("another order's bytes", buyTx(l, offer, ask, 1L, price, origin = inputAt(f.order.addValue(1L), ctx, 0).bytes))
+      no("a settled bond", buyTx(l, offer, ask, 1L, price, state = inputAt(l.state.toUTXO.setContract(scripts(ctx).vault), ctx, 31)))
+      no("a bond look-alike", buyTx(l, offer, ask, 1L, price, state = inputAt(l.state.toUTXO.setContract(otherTree(ctx)), ctx, 31)))
+      no("a box with one unit", buyTx(l, offer, ask, 1L, price, state = inputAt(l.state.toUTXO.setTokens(spare ++ f.collateral: _*), ctx, 31)))
+      // A bond asset minted by a box that was no order, with everything else in place.
+      def minted(order: UTXO): UnsignedTransaction = {
+        val fake = inputAt(order, ctx, 0)
+        buyTx(l, offer, saleBox(ctx, kind, fake.id, 1L, price), 1L, price, origin = fake.bytes,
+          state = inputAt(l.state.toUTXO.setTokens(Token(fake.id, 2L) +: f.collateral: _*), ctx, 31))
+      }
+      ok(minted(f.order.addValue(1L))) shouldBe true
+      no("an asset no order minted", minted(f.order.setContract(otherTree(ctx))))
+      val next = continuation(ctx, kind, offer, ergOut(kind, offer, minBox, 0L, price, minBox), price)
+      ok(buyTx(l, offer, ask, 1L, price, offerNext = next)) shouldBe true
+      no("share metadata changed", buyTx(l, offer, ask, 1L, price, offerNext = next.withRegNum(8, textsValue("x"))))
+      no("an old continuation's tag", buyTx(l, offer, ask, 1L, price, offerNext = next.withRegNum(6, bytesValue(
+        next.parseCollReg[Byte](2).take(32) ++ originOrderId))))
+    }
+  }
+
   property("existing bond: a refreshed bond is still its asset's state box, so an offer buys its unit as before") {
     withCtx { ctx =>
       for (kind <- kinds) {
