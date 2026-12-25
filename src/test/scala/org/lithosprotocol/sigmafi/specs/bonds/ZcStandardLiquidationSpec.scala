@@ -285,6 +285,33 @@ class ZcStandardLiquidationSpec extends AnyPropSpec with ZcStandardSpecBase {
     }
   }
 
+  property("the vault takes its currency as one entry: many small ones would make a box no share vault can pull") {
+    withCtx { ctx =>
+      // The node allows a box to list one token id many times. The SDK does not, so the bond's script is run alone.
+      def pieces(t: Token, n: Int): Seq[Token] = Seq.fill(n - 1)(Token(t.id, 1L)) :+ Token(t.id, t.amount - n + 1L)
+      def cut(v: UTXO, n: Int): UTXO = v.setTokens(v.tokens.head +: pieces(v.tokens(1), n): _*)
+      def judged(c: Case, at: Int, vault: UTXO, back: Option[UTXO], data: Seq[InputUTXO] = Nil): Unit = {
+        scriptAllows(c.tx(at, vault, back, data), 0) shouldBe true
+        Seq(2, 80).foreach(n => withClue(s"$n entries: ")(scriptAllows(c.tx(at, cut(vault, n), back, data), 0) shouldBe false))
+      }
+      for ((name, rule, payload) <- rulesOf(ctx)) withClue(s"$name: ") {
+        val sale = shortOf(ctx, TokenBond, rule, payload(None))
+        val s = ruleAt(sale.f, sale.bond, sale.maturity).asInstanceOf[OnSale]
+        judged(sale, sale.maturity, sale.vault(s.debt), Some(sale.back(s.due)))
+        val split = live(flow(ctx, TokenBond, collateral = Seq(Token(SigUSD, 2000L)), liq = rule, extra = payload(None)))
+        judged(split, split.maturity, split.vault(735L), Some(borrowerPart(split.f, split.bond, erg("9.999"), Seq(Token(SigUSD, 1265L)))))
+      }
+      val before = oracleCase(ctx, ErgBond, erg("2"), Seq(Token(SigUSD, 799L)), erg("4"))
+      val (vault, back) = early(before)
+      judged(before, before.f.height, vault, back, Seq(oracleBox(before.f)))
+      // What 80 entries would do: the vault itself fits, and a share vault holding the same tokens does not.
+      val large = cut(vault.setTokens(Token(before.f.asset, 2L), Token(SigUSD, 735L)), 80)
+      val shareVault = large.setContract(exchange(ctx).dutchVault)
+      inputAt(large, ctx, 0).bytes.length should be <= 4096
+      inputAt(shareVault, ctx, 0).bytes.length should be > 4096
+    }
+  }
+
   // ═══ SEVERAL BONDS, EXTREME AMOUNTS ═══════════════════════════════════════
 
   property("two bonds of one borrower need two vaults and two payments") {

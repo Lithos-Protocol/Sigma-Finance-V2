@@ -272,7 +272,8 @@ What the lender still risks:
 - **A reserve over the charge.** The reserve goes to whoever liquidates, so one worth more than 5% of the repayment
   costs the lender the difference.
 
-The collateral policy keeps lend offers and series clear of both. A lender filling an order by hand must check them; the
+The collateral policy keeps lend offers and series clear of both, and of a bond with over 30 collateral tokens, which a
+share vault might not have room to pull. A lender filling an order by hand must check them; the
 CLI refuses the first and warns of the second.
 
 Both parties must inspect the expression: its hash is a commitment, not a proof that it is fair.
@@ -285,8 +286,8 @@ Both parties must inspect the expression: its hash is a commitment, not a proof 
 - **Other outputs.** Tag each with the bond's id, and require its index to differ from the vault's.
 - **A way through.** A bond that never settles locks both sides out, so no term a borrower writes may block every path.
   Hold a bad value to a valid range rather than reject it.
-- **No foreign tokens in the vault.** Share vaults treat every token there as collateral, so a stray one can open an
-  auction or make the box too large to pull.
+- **No foreign tokens in the vault, and no repeated ones.** Share vaults treat every token there as collateral, so a stray
+  one can open an auction. A box may also list one token many times, which can make it too large to pull. Allow one entry.
 - **Variables.** The standard rules use variable 2 for the borrower's output. Variable 9 always selects a refresh, and 64
   to 127 are reserved for off-chain data.
 
@@ -399,17 +400,14 @@ excess auction, or a floor auction expires unsold; both are unavoidable without 
 and the floor is the lenders' own reserve, which offers rely on.
 
 Two operational notes on `DutchAuctionVault`:
-- **Token-currency Dutch vaults with pure-currency collateral:** On a token market (e.g. SigUSD)
-  with `--vault dutch` (threshold `Long` max), merging the holding vault (at least `0.001 ERG` above
-  `pullFee`) and `BondVault` (at least `0.001 ERG`) always leaves at least `0.001 ERG` of lot ERG
-  above the box minimum. A liquidation therefore always opens an auction (state 1 or 4) even if 100%
-  of the collateral was already the currency token, delaying partial claims until the auction's
-  length or expiry (final claim remains open; Selective threshold `100` is unaffected because
-  `1,000,000 >= 100`).
+- **Settlements in the currency alone:** a sale or a split usually leaves the lender only currency. No auction opens
+  then, and holders claim at once. In a token market the settlement's box also holds ERG. Up to 0.01 ERG of it is paid
+  pro rata; more is a lot like any other. Both standard rules pay 105% of the repayment, so a floor above that is
+  never reached this way, and a lend offer should not ask for one.
 - **Collateral token count vs. 4 KB box limit:** Because `DutchAuctionVault`'s ErgoTree is ~2.2 KB,
-  Ergo's 4,096-byte box-size ceiling caps a pulled vault at ~44–50 distinct collateral tokens. Off-chain
-  clients (`zcs1`) cap standard bonds at 30 distinct collateral tokens so a liquidated settlement always
-  fits cleanly on `PULL`.
+  Ergo's 4,096-byte box-size ceiling caps a pulled vault at ~44–50 distinct collateral tokens. The
+  collateral policy and `zcs1` clients cap standard bonds at 30 collateral tokens so a liquidated settlement always
+  fits on `PULL`.
 
 The vault's state is R6: 0 repaid, 1 floor auction open, 2 sold or nothing to sell, 3 paid out in
 kind, 4 excess auction open. Registers are dense, so the mint places R6 to carry R7 and R8, and pins
@@ -578,8 +576,9 @@ to the owner.
 
 The **collateral policy** is an expression the offer pins and runs. `ERG_SigUSD_CollateralPolicy`
 requires the bond to carry the oracle liquidation rule, that rule to fire at or above the lender's
-floor ratio and accept the lender's oracle age, the collateral to be worth the bond's own ratio now, and
-the bond's fee reserve to be worth at most 5% of the repayment. The last two exist because a
+floor ratio and accept the lender's oracle age, the collateral to be worth the bond's own ratio now,
+the bond's fee reserve to be worth at most 5% of the repayment, and at most 30 collateral tokens. The cover and reserve
+checks exist because a
 liquidation pays the lender 105% and no more. Without them a borrower could take a loan already
 below its own ratio and liquidate it in the same block, at a price that lags the market, or for the
 reserve. They also set the smallest loan an offer can fund: 20 times its reserve.
@@ -785,6 +784,21 @@ loan.
 `AuctionLiquidation` replaces `MaturityLiquidation`, and `ERG_SigUSD_Liquidation` and `ERG_SigUSD_CollateralPolicy` were
 rewritten. No order, bond, vault, share, offer, ask or series tree changed. Checked offline only, in the real
 interpreter; not yet run against a node.
+
+## Audit of the changed contracts (2026-12-24)
+
+Changed trees: both liquidation rules, the collateral policy, `DutchAuctionVault`, and through it `DutchAuctionMint` and
+`LendOffer`. In the series: the slot, intent, protected order, default settlement rule and, through them, the mint.
+
+- A sale or split pays the vault its currency as **one token entry**. Many entries could make a vault no share vault can pull.
+- The policy refuses a bond with **over 30 collateral tokens**. Before, only clients did.
+- A Dutch vault opens **no auction for up to 0.01 ERG** beside a settlement in the currency alone.
+- A series lot already in its lending currency is **divided at the pull**, in SigUSD too.
+- A series **buys no bond with a smaller liquidation reserve than its own**, as lend offers already did. The mint sets
+  that reserve's minimum at 0.005 ERG.
+- A protected order trusts neither a **lead order nor a pool at the storage-rent age**. Slots and intents check the pool too.
+
+Checked offline only, in the real interpreter.
 
 ## Pricing extension compatibility (2026-11-14)
 

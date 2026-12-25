@@ -137,7 +137,7 @@ class SeriesPurchaseSpec extends SeriesSuite {
       }
     }
 
-    property(s"$kind secondary: any genuine unit at the price paid, counting at most the pool's own reserve") {
+    property(s"$kind secondary: any genuine unit at the price paid, with at least the pool's own reserve and counting no more") {
       withCtx { ctx =>
         val w = World(ctx, kind)
         val same = Listing(w, w.terms(4))
@@ -164,9 +164,12 @@ class SeriesPurchaseSpec extends SeriesSuite {
         // Over 5% of the repayment the policy refuses the bond whatever is counted.
         rejectsAtSigning(w.runner, Listing(w, Parameters.OneErg).buy())
         rejectsAtSigning(w.runner, padded.buy(reserve = w.terms(4) + 1))
-        val thin = Listing(w, minFee)
-        accepts(w.runner, thin.buy())
-        rejectsAtSigning(w.runner, thin.buy(reserve = w.terms(4)))
+        // Under the pool's own term nobody might be paid enough to liquidate it, whatever the slot records.
+        for (less <- Seq(0L, minFee, w.terms(4) - 1L)) withClue(s"reserve $less: ") {
+          val thin = Listing(w, less)
+          rejectsAtSigning(w.runner, thin.buy())
+          rejectsAtSigning(w.runner, thin.buy(reserve = w.terms(4)))
+        }
       }
     }
 

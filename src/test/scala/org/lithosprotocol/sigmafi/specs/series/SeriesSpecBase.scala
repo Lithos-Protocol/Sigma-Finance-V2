@@ -216,6 +216,18 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
         burn = Seq(Token(slot.tokens.head.id, burn)))
     }
 
+    /**
+     * Someone who would take a mixed lot at the pull: one raw unit of currency for each unit of the token beside it, the
+     * series kept at what it is owed and the borrower paid the rest. A rule that only adds up the vault would allow it.
+     */
+    def snatch(slot: InputUTXO, vault: InputUTXO, height: Int): UnsignedTransaction = {
+      val total = vault.tokens.tail.map(_.amount).sum
+      val debt = slot.parseCollReg[Long](4)(12)
+      val next = pulled(slot, vault, auction = false, height, minBox).setTokens(slot.tokens.last, Token(SigUSD, debt))
+      buildAt(ctx, height, Seq(at(at(slot, 0, 0), 2, 1).withCtxVar(8, liqVar(settlement)), vault, funding(ctx, runner, 12, slack, currency(1000L))),
+        Seq(next, tagged(borrowerTree(ctx), minBox, slot.id, currency(total - debt))), runner.getAddress, burn = Seq(Token(slot.tokens.head.id, 3L)))
+    }
+
     /** A slot past its pull. `held` is currency already in the box beyond the slot's own funding. */
     def settled(state: Byte, face: Long, held: Long, clock: Long = 0L, tail: Seq[Token] = Nil, price: Long = -1L,
                 nano: Long = 2 * minBox, marker: ErgoId = markerId): UTXO = {

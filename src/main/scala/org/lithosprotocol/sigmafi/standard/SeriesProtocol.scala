@@ -76,7 +76,7 @@ case class SeriesTerms(values: Seq[Long]) {
     else if (!within(kinkBps, 1L, 9999L) || !within(capBps, kinkBps, 10000L))
       Some("the kink must lie inside 0% to 100% utilization, and the cap between the kink and 100%")
     else if (Seq(fillFee, pullFee, sweepFee).exists(!within(_, 2000000L, 1000000000L))) Some("each fee must be 0.002 to 1 ERG")
-    else if (!within(reserve, 0L, 1000000000L)) Some("the liquidation reserve must be at most 1 ERG")
+    else if (!within(reserve, SeriesProtocol.MinReserve, 1000000000L)) Some("the liquidation reserve must be 0.005 to 1 ERG")
     else if (!within(collateralFloorBps, 1L, 1000000L)) Some("the collateral floor must be above 0% and at most 10,000%")
     else if (minLoan < 1L || minDeposit < 1L) Some("the smallest loan and deposit must be at least 1 raw unit")
     else if (!within(oracleAge, 1L, 100000L)) Some("the oracle age must be 1 to 100000 blocks")
@@ -234,9 +234,11 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   /** What the auction's buyer takes: every token but the slot's own and the currency. */
   def lot: Seq[Token] = box.tokens.drop(1).filterNot(t => market.token.contains(t.id))
   def auctionEnd: Long = start + terms(7) + terms(8)
+  /** A lot already in the lending currency that waited so long that it was pulled into an auction: it only divides. */
+  def cashLot: Boolean = SeriesProtocol.cashLot(market, box.value - base, box.tokens.drop(1))
 
   /** Currency the slot and the borrower must hold together once the lot sells at `height`. Never rises with height. */
-  def target(height: Long): Long = if (erg && lot.isEmpty) held else {
+  def target(height: Long): Long = if (cashLot) held else {
     val elapsed = height - start
     val (opening, floor, fall, expiry, fallback) = (terms(4), terms(5), terms(6), terms(7), terms(8))
     def up(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
@@ -397,6 +399,14 @@ object SeriesProtocol {
   val SlotTerms = 14
   /** Blocks over which a lot no settlement rule has sold falls to nothing, once its auction has run out. */
   val LastResortBlocks = 21600L
+  /**
+   * Whether a liquidated bond left `nano` ERG and `tokens` that are the series' own currency already. Such a lot is
+   * divided at the pull instead of sold, as the slot and the settlement rule have it.
+   */
+  def cashLot(m: Market, nano: Long, tokens: Seq[Token]): Boolean =
+    tokens.forall(t => m.token.contains(t.id)) && (m.token.isEmpty || nano <= StandardProtocol.SpareLotErg)
+  /** The least liquidation reserve a series may set, which is then the least in any bond it buys. */
+  val MinReserve = 5000000L
   /** The least ERG one refill adds. */
   val MinRefill = 10000000L
   /** N: circulating units never pass it, so 2N+1 issued units leave a majority with the genuine pool. */

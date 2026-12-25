@@ -30,6 +30,8 @@
     //   1000000 nanoERG beside it.
     // T only falls, so a sale built at one height stays valid later.
     //
+    // The currency is one entry of the vault's tokens, never split over several.
+    //
     // DUST: when under 1000000 nanoERG, and no token, is due to the borrower it needs no output. The vault then
     // gets it. One raw unit of a token always needs its output; the sender funds the box minimum.
     //
@@ -75,7 +77,8 @@
 
         val vaultTokens = vault.tokens.slice(1, vault.tokens.size)
         val vaultUnits = vaultTokens.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a })
-        val vaultPure = vaultTokens.forall { (t: (Coll[Byte], Long)) => t._1 == currency }
+        // One entry at most: a box may list one token many times, and a vault that did could be too large to pull.
+        val vaultPure = vaultTokens.size <= 1 && vaultTokens.forall { (t: (Coll[Byte], Long)) => t._1 == currency }
         val refundUnits = if (hasRefund) refund.tokens.fold(0L, {
             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a
         }) else 0L

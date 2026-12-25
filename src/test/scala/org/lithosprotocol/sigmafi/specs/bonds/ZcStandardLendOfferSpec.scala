@@ -634,8 +634,9 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
   /** A new-bond fill under the real policy, with the bond on the oracle rule and one fresh oracle. */
   private def policyTx(ctx: BlockchainContext, kind: Kind, floor: Long = 13000L, maxAge: Long = 30L,
                        extra: Seq[Long] = Seq(14000L, 30L), liq: Contract = null, created: Int = -1,
-                       oracle: Boolean = true, price: Long = 500000000L, repayment: Long = -1L): UnsignedTransaction = {
-    val f = flow(ctx, kind, extra = extra, liq = if (liq == null) oracleRuleOf(ctx, kind) else liq, repayment = repayment)
+                       oracle: Boolean = true, price: Long = 500000000L, repayment: Long = -1L,
+                       collateral: Seq[Token] = defaultCollateral): UnsignedTransaction = {
+    val f = flow(ctx, kind, collateral = collateral, extra = extra, liq = if (liq == null) oracleRuleOf(ctx, kind) else liq, repayment = repayment)
     val policy = marketOf(ctx, kind).policy
     newBondTx(f, offerBox(ctx, kind, Terms(floorBps = floor, maxAge = maxAge), policy = policy), policy = policy,
       data = if (oracle) Seq(oracleBox(f, price, created = if (created < 0) f.height else created)) else Seq.empty)
@@ -715,6 +716,21 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
       rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, created = f.height + 1))
       rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, oracle = false))
       Seq(0L, 100001L).foreach(age => rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, maxAge = age, extra = Seq(14000L, 100000L))))
+    }
+  }
+
+  property("policy: a bond may carry 30 collateral tokens, so a share vault can always pull what it leaves") {
+    withCtx { ctx =>
+      def many(n: Int): Seq[Token] = (1 to n).map(i => Token(ErgoId.create(f"$i%02x" * 32), Long.MaxValue))
+      for (kind <- Seq[Kind](ErgBond, TokenBond)) {
+        accepts(executor(ctx), policyTx(ctx, kind, collateral = many(30)))
+        rejectsAtSigning(executor(ctx), policyTx(ctx, kind, collateral = many(31)))
+        // The largest share vault such a bond can leave behind.
+        val share = UTXO(exchange(ctx).dutchVault, minBox, Token(ErgoId.create("fe" * 32), Long.MaxValue) +: many(30),
+          Seq(bytesValue(Array.fill[Byte](32)(1)), longsValue(1000000000L, 1000000000L, 1000000000L), ErgoValue.of(1.toByte),
+            longsValue(Long.MaxValue, 1000000L, 1000000L, 1000000L, 1000000L, Long.MaxValue, Int.MaxValue.toLong), bytesValue(Array.fill[Byte](32)(1))))
+        inputAt(share, ctx, 0).bytes.length should be <= 4096
+      }
     }
   }
 

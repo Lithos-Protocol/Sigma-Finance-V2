@@ -730,10 +730,13 @@ object StandardProtocol {
   val MaxCurvePoints: Int = 20
 
   /**
-   * Off-chain cap on distinct collateral tokens in a standard bond, leaving safe headroom below Ergo's
+   * The most collateral tokens the collateral policy accepts, and this client writes, leaving safe headroom below Ergo's
    * 4,096-byte box-size limit when a liquidated bond's proceeds are pulled into DutchAuctionVault (~2.2 KB tree).
    */
   val MaxCollateralTokens: Int = 30
+
+  /** ERG beside a settlement in SigUSD alone, up to which neither a Dutch vault nor a series opens an auction for it. */
+  val SpareLotErg: Long = 10000000L
 
   /** Where a lend offer's yield curve starts in R5: after the fixed terms of its market. */
   def offerBase(m: Market): Int = if (m.token.isEmpty) 11 else 15

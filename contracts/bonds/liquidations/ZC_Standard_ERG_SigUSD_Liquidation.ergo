@@ -41,6 +41,7 @@
     // OUTPUTS: context var 1 Int names the vault output, whose script, reserve at tokens(0), R4 tag and path
     // marker the host bond pins. Var 2 Int names the borrower's output, absent when nothing is due to the
     // borrower: at the borrower's script (bond R5) with R4 = SELF.id. Whoever sends keeps the fee reserve.
+    // A split or a sale puts at most one token entry beside the vault's reserve.
     //
     // ASSUMPTIONS AND LIMITS
     // - The lender gets D at the ORACLE's price. If it lags the market by more than the 5% charge, the lender
@@ -90,7 +91,8 @@
 
         val vaultTokens = vault.tokens.slice(1, vault.tokens.size)
         val vaultUnits = vaultTokens.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == divisible) a + t._2 else a })
-        val vaultPure = vaultTokens.forall { (t: (Coll[Byte], Long)) => t._1 == divisible }
+        // One entry at most: a box may list one token many times, and a vault that did could be too large to pull.
+        val vaultPure = vaultTokens.size <= 1 && vaultTokens.forall { (t: (Coll[Byte], Long)) => t._1 == divisible }
         val refundUnits = if (hasRefund) refund.tokens.fold(0L, {
             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == divisible) a + t._2 else a
         }) else 0L

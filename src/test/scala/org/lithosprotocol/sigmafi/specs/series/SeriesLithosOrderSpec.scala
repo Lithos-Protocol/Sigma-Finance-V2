@@ -95,12 +95,12 @@ class SeriesLithosOrderSpec extends SeriesSuite {
   }
 
   /** A pool with n loans copied from one genuinely signed purchase, under distinct bond assets. */
-  private case class Scene(ctx: BlockchainContext, kind: Kind, n: Int) {
+  private case class Scene(ctx: BlockchainContext, kind: Kind, n: Int, later: Int = 1000) {
     val w = World(ctx, kind)
     val (scripts, gate, holding) = TestLithos.compile(ctx)
     val script: Contract = scripts(w.market)
     ContractSpecBase.nameScript(script, s"lithos order $kind")
-    val h: Int = w.h + 1000
+    val h: Int = w.h + later
     val owner = lender(ctx)
     val price: Long = w.seed / 4
     val Position(flow, slot0, bond0, lent, _) =
@@ -271,6 +271,28 @@ class SeriesLithosOrderSpec extends SeriesSuite {
         reject(s.fill(Seq(forged, o), proof = proof))
         val linked = s.order(progress = Seq(s.h, 4, 1), last = ps.last.asset.getBytes, index = 5)
         reject(s.fill(Seq(linked), proof = proof.take(0)))
+      }
+    }
+
+    property(s"$kind an order never follows a lead, nor trusts a pool, old enough to be spent for storage rent") {
+      withCtx { ctx =>
+        // From that age the node may accept an input without running its script, whatever its context variables claim.
+        // A follower leaves the shared checks to the lead, so only its own script is run here.
+        val age = 1051200
+        val s = Scene(ctx, kind, 3, later = age + 1000)
+        def aged(b: InputUTXO, blocks: Int, i: Int): InputUTXO = inputAt(b.toUTXO.setCreationHeight(s.h - blocks), ctx, i, "a6" * 32)
+        val mine = aged(s.order(index = 2), 10, 2)
+        def fill(lead: Int, pool: Int) = s.fill(Seq(aged(s.order(amount = s.w.seed / 20), lead, 1), mine), in = aged(s.pool, pool, 3))
+        Seq((10, 10, true), (age - 1, age - 1, true), (age, 10, false), (10, age, false)).foreach { case (lead, pool, good) =>
+          withClue(s"fill, lead $lead, pool $pool: ") {
+            scriptAllows(fill(lead, pool), 2) shouldBe good
+            // No loan was checked and no proof given, so a lead whose script does run refuses.
+            scriptAllows(fill(lead, pool), 1) shouldBe false
+          }
+        }
+        def check(lead: Int) = s.check(Seq(aged(s.order(amount = s.w.seed / 20), lead, 1), mine), s.positions)
+        scriptAllows(check(age - 1), 1) shouldBe true
+        scriptAllows(check(age), 1) shouldBe false
       }
     }
 

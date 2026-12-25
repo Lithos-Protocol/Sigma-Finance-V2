@@ -425,7 +425,7 @@ A batcher following this profile:
 - **Consensus sizing & collateral token cap.** Clients compute dynamic box minimums (`max(0.001 ERG,
   boxBytes * 360)`) for large continuations/vaults, reject `LendOffer` creations whose post-fill
   continuation (with the 32-byte `R6` suffix) would exceed Ergo's 4,096-byte box limit, and cap
-  standard bonds at 30 distinct collateral tokens so liquidated proceeds always fit inside
+  standard bonds at 30 distinct collateral tokens (as the collateral policy does on chain) so liquidated proceeds always fit inside
   `DutchAuctionVault` (~2.2 KB ErgoTree) on `PULL`.
 - **Wraps.** A capability token (one whose presence among inputs grants authority elsewhere, such as a
   LithosDex position's owner NFT) never goes raw into an order, bond, ask or lot: its receipt does.

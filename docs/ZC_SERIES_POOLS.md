@@ -55,7 +55,7 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | 6 | Deposit cutoff `K` | After the mint, at least the shortest loan before `M`, and at least a quarter of the series' life before `M` |
 | 22 | First lending height `H` | 0 (lend at once), or between the mint and `K` |
 | 3, 14, 15 | Fill, pull and sweep fees | 0.002 to 1 ERG each |
-| 4 | Liquidation reserve put in each new bond | 0 to 1 ERG |
+| 4 | Liquidation reserve put in each new bond | 0.005 to 1 ERG |
 | 5, 8 | Collateral floor and oldest oracle price | Oracle age 1 to 100,000 blocks |
 | 7, 13 | Smallest loan and deposit | Positive |
 | 16, 17 | Auction opening and floor, of the repayment | Floor ≤ opening ≤ 1,000,000 bps |
@@ -100,8 +100,9 @@ it ERG at any time (`--gift`), and an ERG refill adds at least 0.01 ERG. The pri
 
 **Defaults.** The series keeps at most the repayment, the liquidation charge and the liquidation reserve that was
 spent. The rest goes to the borrower in
-one output tagged with the slot's box id. In an ERG series, collateral that is all ERG is split as soon as it is
-pulled. Anything else is auctioned.
+one output tagged with the slot's box id. A lot already in the lending currency is split as soon as it is
+pulled: all ERG in an ERG series, or in a SigUSD series only SigUSD, with at most 0.01 ERG beside it that goes to the series.
+Anything else is auctioned.
 
 ## Choosing the rate curve
 
@@ -132,7 +133,7 @@ Rates are simple yields per 262,800 blocks. `create-series` and `series <id>` pr
 A series is named by the token id of its units. Every command is a dry run without `--send`.
 
 ```text
-create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-opening 250 --auction-floor 110
+create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-opening 250 --auction-floor 100
 mint-series <request id>
 series                                     every open series
 series <series id>                         its terms, loans and resting orders
@@ -184,7 +185,11 @@ The client also refuses some things the contracts allow:
   reserve, which asks for less. Lower `--fee-reserve` for smaller loans.
 - **A bond settles by its own rule first.** The rule pays the series 105% and returns the rest to the borrower, so most
   lots reach the slot as currency. Collateral that needs a buyer is offered for 1,440 blocks from maturity before it can
-  reach the slot, which then auctions it again. In a SigUSD series the slot still auctions the ERG left beside the cash.
+  reach the slot, which then auctions it again.
+- **Keep the auction floor under 105%.** After the bond's own rule, a lot is rarely worth more than that. With a higher floor it
+  waits for the fallback, and the final sweep waits with it. The client notes this when a series is created.
+- **A bought bond needs at least the series' own liquidation reserve** (term 4). The reserve pays whoever liquidates. It is
+  at least 0.005 ERG, and may be worth at most 5% of a repayment, so the smallest loan any series can make repays 0.1 ERG.
 - **One transaction at a time spends the pool.** Deposits, loans and sweeps of one series queue behind each other,
   chained through the mempool or one per block.
 - **No loan size cap.** One loan can use the whole pool up to the lending cap, and its default falls on every holder.

@@ -13,11 +13,11 @@ import org.lithosprotocol.sigmafi.standard.Market
  *    After maturity an early redemption, the sweep, a resting redemption and the close.
  *  - Q: a series that collects deposits before its first lending height, then lends once and closes
  *  - X: a series request cancelled before anyone mints it
- *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated, both on SigUSD collateral, whose
- *    leftover ERG is auctioned; and the ERG its loans use up bought back
+ *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated, both on SigUSD collateral;
+ *    and the ERG its loans use up bought back
  *
  * What it cannot show live: filling a protected order (a block builder's chain, not a wallet's), a liquidation the
- * oracle forces before maturity (the price would have to move), and the two-year refresh, which is only refused.
+ * oracle forces before maturity (the price would have to move), a slot's auction (a bond offers its collateral for two days first), and the two-year refresh, which is only refused.
  *
  * The setup binds `token`, `T0`, `L` (the first lending height of Q), `K` (the deposit cutoff) and `M` (every
  * series' maturity). The mint needs K at least 30 blocks before M, and pools stop lending 30 blocks before M, so everything
@@ -234,14 +234,11 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
     tx("U10", U, "Repay loan 6", "repay {bond6}", "Ordinary repayment.", after = Seq("U5", "U9")),
     tx("U11", U, "Sweep loan 6", "sweep-series {seriesU} {slot6}", "SigUSD and the loan's ERG both return.", after = Seq("U10", "U9g"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 1L)),
     tx("U12", U, "Liquidate loan 7 at maturity", "liquidate {bond7}", "The borrower defaulted. The bond's SigUSD covers the debt, so the borrower gets the test tokens back.", after = Seq("U9"), gate = Reached("M")),
-    tx("U13", U, "Pull it: the auction opens", "pull-slot {slot7}", "In a SigUSD series every default is auctioned, since its box always holds some ERG.", after = Seq("U12"),
-      binds = Seq(out("slot7", 0)), check = Check.SlotState("slot7", 1)),
-    refusal("U13x", U, "An open auction cannot be swept", "sweep-series {seriesU} {slot7}", "The pool takes back only its own currency.",
-      "still selling its collateral", after = Seq("U13")),
-    read("U13r", U, "The auction lists with its price", "series {seriesU}", "Shows what a buyer pays now and gets.", Seq("auction:", "buy-slot"), after = Seq("U13")),
-    tx("U14", U, "Buy the leftover ERG", "buy-slot {slot7}", "Pays SigUSD for the slot's spare ERG. What is over the debt goes to the borrower.", after = Seq("U13", "U13x", "U13r"),
+    refusal("U13x", U, "A default cannot be swept as a repayment", "sweep-series {seriesU} {slot7}", "A liquidated loan is divided by the series' settlement rule first.",
+      "pull it first", after = Seq("U12")),
+    tx("U13", U, "Pull it: SigUSD alone, so it is cash at once", "pull-slot {slot7}", "The 0.001 ERG that carries the SigUSD is not worth an auction, so it goes to the series too.", after = Seq("U12", "U13x"),
       binds = Seq(out("slot7", 0)), check = Check.SlotState("slot7", 2)),
-    tx("U15", U, "Sweep it", "sweep-series {seriesU}", "The last loan returns.", after = Seq("U14", "U11"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 0L)),
+    tx("U15", U, "Sweep it", "sweep-series {seriesU}", "The last loan returns.", after = Seq("U13", "U11"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 0L)),
     tx("U16", U, "Redeem and close series U", "redeem-series {seriesU}", "Takes the SigUSD and the ERG left.", after = Seq("U15"), check = Check.TokenGone("seriesU")))
 
   private val last = Seq(

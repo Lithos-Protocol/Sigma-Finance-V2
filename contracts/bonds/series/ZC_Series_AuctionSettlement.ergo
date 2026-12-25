@@ -1,7 +1,7 @@
 {
     // The default SETTLEMENT rule of a series: a falling auction, with the borrower's surplus returned.
     // The slot runs it with itself as SELF, from var 8, whenever a liquidated lot becomes cash: on the pull
-    // of an all-ERG lot in an ERG series, and on the sale of any other lot. Slot R7 names its hash.
+    // of a lot already in the lending currency, and on the sale of any other lot. Slot R7 names its hash.
     // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
     //
     // WHAT A SETTLEMENT RULE DECIDES
@@ -20,7 +20,12 @@
     // BORROWER SURPLUS
     // The series keeps at most what is owed. Once it holds that, the rest goes to the borrower's script in
     // one output tagged R4 = this box id, in the lending currency. Less than one box minimum of ERG is not
-    // worth an output and stays. In a token market the buyer funds the refund's box minimum out of the lot.
+    // worth an output and stays. In a token market the lot's ERG, or the buyer, funds the refund's box minimum.
+    //
+    // CASH LOTS
+    // A bond's own liquidation usually leaves the lending currency alone. Nothing is for sale then, so the lot only
+    // divides, at the pull. In a token market up to 10000000 nanoERG (0.01 ERG) may sit beside the token: it goes to
+    // the series unsold, less the box minimum of a refund. More than that is worth an auction.
     // The price a buyer must meet counts the series' part and the refund together, so a borrower buying
     // their own lot pays what is owed and no less.
     //
@@ -47,16 +52,25 @@
             refund.R4[Coll[Byte]].get == SELF.id))
 
     val sold = if (holding) {
-        // Nothing to sell: an all-ERG lot in an ERG series only divides. Any other lot goes to auction first.
+        // Nothing to sell: a cash lot only divides. Any other lot goes to auction first.
         val asset = SELF.tokens(0)._1
         val source = INPUTS.filter { (b: Box) => b.tokens.size > 0 && b.tokens(0) == (asset, 2L) }(0)
-        erg && source.tokens.size == 1 && after >= source.value
+        val proceeds = source.tokens.slice(1, source.tokens.size)
+        if (erg) proceeds.size == 0 && after >= source.value
+        else {
+            val paid = proceeds.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => a + t._2 })
+            val box = if (returning.isDefined) 1000000L else 0L
+            proceeds.forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN } &&
+            source.value <= 10000000L && after >= paid &&
+            next.value >= SELF.value - terms(2) + source.value - box
+        }
     } else {
         val held = if (erg) SELF.value - base else SELF.tokens.fold(0L, {
             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_REPAYMENT_TOKEN) a + t._2 else a
         })
-        // An all-ERG lot left so long that it was pulled into an auction still only divides.
-        val cashOnly = erg && SELF.tokens.size == 1
+        // A cash lot left so long that it was pulled into an auction still only divides.
+        val cashOnly = if (erg) SELF.tokens.size == 1 else SELF.value - base <= 10000000L &&
+            SELF.tokens.slice(1, SELF.tokens.size).forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN }
         val elapsed = HEIGHT.toLong - terms(9)
         val face = terms(0).toBigInt
         val opening = terms(4)

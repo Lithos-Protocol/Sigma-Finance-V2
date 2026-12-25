@@ -34,6 +34,8 @@
     //   in this block could stand in for an unswept one.
     // - Progress counts only at the height that produced it. Other orders accept the lead's
     //   result only from the same starting state, which each owner created at zero.
+    // - The lead and the pool are under 1051200 blocks old. From that age the node may spend an input for storage
+    //   rent without running its script, context variables and all, and the lead's checks would not have happened.
     // ASSUMPTIONS: a slot token exists only in a genuine slot or the guard, so its holder needs
     // no script check. The bond script separates a live loan from its two-unit vault. A check
     // says nothing about collateral health or a settlement in this same block.
@@ -73,7 +75,7 @@
             lead.propositionBytes == SELF.propositionBytes && lead.R5[Coll[Byte]].get == ids &&
             CONTEXT.getVarFromInput[Byte](first.toShort, 0.toByte).getOrElse(-1.toByte) == op &&
             CONTEXT.getVarFromInput[Int](first.toShort, 1.toByte).getOrElse(-1) == first &&
-            lead.R6[Coll[Long]].get(4) == terms(4) && leadProgress == progress && leadLast == last &&
+            lead.creationInfo._1 > HEIGHT - 1051200 && lead.R6[Coll[Long]].get(4) == terms(4) && leadProgress == progress && leadLast == last &&
             (!linked || lead.creationInfo._2.slice(0, 32) == birth)
 
         // Live positions named by this transaction.
@@ -113,7 +115,7 @@
                     .forall { (v: Option[Coll[Byte]]) => v.isDefined })
         }
         val genuine = !(filling || sweeping) || (self > 0 &&
-            blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
+            blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH && pool.creationInfo._1 > HEIGHT - 1051200 &&
             pool.tokens(0)._1 == ids.slice(0, 32) && pool.tokens(0)._2 > 1000000000000000L &&
             pool.tokens(1)._1 == ids.slice(32, 64))
 

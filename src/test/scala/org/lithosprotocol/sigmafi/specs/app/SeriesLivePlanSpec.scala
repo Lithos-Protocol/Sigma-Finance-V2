@@ -47,8 +47,9 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
     val without = new SeriesLivePlan(sigUsd = false).steps
     without.exists(_.id.startsWith("U")) shouldBe false
     def run(steps: Seq[Step]) = steps.filter(_.command.nonEmpty).map(_.command.split(" ").head).toSet
-    (SeriesCommands.Commands -- run(plan)) shouldBe empty
-    // Only a SigUSD series needs refilling, and an ERG one auctions nothing whose bond held enough ERG.
+    // A bond offers its collateral for two days before a slot can, so no slot auction fits in the live test.
+    (SeriesCommands.Commands -- run(plan)) shouldBe Set("buy-slot")
+    // Only a SigUSD series needs refilling.
     (SeriesCommands.Commands -- run(without)) shouldBe Set("refill-series", "buy-slot")
   }
 

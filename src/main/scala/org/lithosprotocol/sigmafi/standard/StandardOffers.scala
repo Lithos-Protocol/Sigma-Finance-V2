@@ -197,8 +197,8 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       Some("the fill's fees, box funding and reserve exceed its proportional ERG budget")
     else if (o.market.token.isDefined && BigInt(o.box.value) - ergOut < BigInt(math.max(minContinuationErg(o, price), MinBox + o.batcherFee)))
       Some("the fill would spend the token offer's expiry refund reserve")
-    else if ((shares || (o.delivers && !o.mintHash.sameElements(protocol.contracts.fractionalMint.hashedPropBytes))) &&
-      bond.collateral.size > MaxCollateralTokens)
+    // The offer's policy refuses it, whatever the offer delivers.
+    else if (bond.collateral.size > MaxCollateralTokens)
       Some(s"the bond carries ${bond.collateral.size} distinct collateral tokens (over the $MaxCollateralTokens-token " +
         "limit for Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit)")
     else if (!primary && bond.feeReserve < o.feeReserve)

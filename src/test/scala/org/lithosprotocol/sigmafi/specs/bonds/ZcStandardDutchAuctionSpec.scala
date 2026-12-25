@@ -50,10 +50,10 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   /** A fill whose circulating unit goes straight into a Dutch auction request. */
   private def wrap(ctx: BlockchainContext, kind: Kind = ErgBond, a: Auction = null,
-                   collateral: Seq[Token] = defaultCollateral): Wrapped = {
+                   collateral: Seq[Token] = defaultCollateral, nano: Long = collateralErg): Wrapped = {
     val auction = if (a == null) defaultAuction(kind) else a
     // The lender side is what is tested here, so the bond runs a rule that hands over whatever it holds.
-    val f = flow(ctx, kind, collateral = collateral, liq = alwaysTrue(ctx))
+    val f = flow(ctx, kind, collateralValue = nano, collateral = collateral, liq = alwaysTrue(ctx))
     val fill = accepts(f.holder, standardFillTx(f, unit = requestBox(ctx, kind, f.asset, auction)))
     Wrapped(f, auction, fill, spendOutput(fill, 0))
   }
@@ -215,8 +215,8 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
   }
 
   private def minted(ctx: BlockchainContext, kind: Kind = ErgBond, a: Auction = null,
-                     collateral: Seq[Token] = defaultCollateral): Minted = {
-    val w = wrap(ctx, kind, a, collateral)
+                     collateral: Seq[Token] = defaultCollateral, nano: Long = collateralErg): Minted = {
+    val w = wrap(ctx, kind, a, collateral, nano)
     Minted(w, accepts(executor(ctx), mintTx(w)))
   }
 
@@ -290,6 +290,33 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
           rejectsAtSigning(executor(ctx), pullTx(t, src, pulledBox(t, src, other, startFor(t, other))))
         }
       }
+    }
+  }
+
+  property("pull: a settlement in the currency alone opens no auction for the little ERG beside it") {
+    withCtx { ctx =>
+      // $7 repaid, 105% paid. The floor of 110% can then never be held, and 100% always is. Dutch sells every item.
+      def of(nano: Long, floor: Long, tokens: Seq[Token] = Seq(Token(SigUSD, 735L))) =
+        minted(ctx, TokenBond, Auction(15000L, floor, 500L, 1000000L), tokens, nano)
+      def only(m: Minted, state: Byte): Unit = {
+        val src = liquidated(m.w)
+        accepts(executor(ctx), pullTx(m, src, pulledBox(m, src, state, startFor(m, state)), funded = true))
+        Seq(1.toByte, 2.toByte, 4.toByte).filter(_ != state).foreach { s =>
+          rejectsAtSigning(executor(ctx), pullTx(m, src, pulledBox(m, src, s, startFor(m, s)), funded = true))
+        }
+      }
+      for ((floor, open) <- Seq(11000L -> 1.toByte, 10000L -> 4.toByte)) withClue(s"floor $floor: ") {
+        Seq(minBox, 10000000L).foreach(nano => only(of(nano, floor), 2.toByte))
+        // From there the ERG is worth selling, and any other token always is.
+        only(of(10000001L, floor), open)
+        only(of(minBox, floor, Seq(Token(SigUSD, 735L), Token(collateralToken, 1L))), open)
+      }
+      // Holders are paid at once, both assets pro rata.
+      val m = of(minBox, 11000L)
+      val src = liquidated(m.w)
+      val pulled = spendOutput(accepts(executor(ctx), pullTx(m, src, pulledBox(m, src, 2.toByte, 0L), funded = true)), 0)
+      val claim = accepts(m.w.f.holder, partialTx(m.w, pulled, m.holder, 200L, shares, 2.toByte, m.height))
+      claim.getOutputsToSpend.get(0).getTokens.get(0).getValue.longValue shouldBe 147L
     }
   }
 

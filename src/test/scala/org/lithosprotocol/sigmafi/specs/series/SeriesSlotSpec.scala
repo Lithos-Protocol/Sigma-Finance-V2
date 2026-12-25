@@ -188,6 +188,70 @@ class SeriesSlotSpec extends SeriesSuite {
       }
     }
 
+    property(s"$kind a lot already in the lending currency is divided at the pull, and nobody can auction it") {
+      withCtx { ctx =>
+        // Without a liquidation charge the 105% a bond pays is more than the series is owed.
+        for (charge <- Seq(500L, 0L)) withClue(s"charge $charge: ") {
+          val w = World(ctx, kind, _.updated(24, charge).updated(17, 11000L))
+          val p = w.lend(w.poolIn(), w.basicPrice)
+          val paid = ceilDiv(BigInt(p.face) * 105, 100)
+          def settled(nano: Long, tail: Seq[Token] = Nil): InputUTXO = inputAt(w.liquidate(p).toUTXO
+            .setValue(if (w.erg) paid else nano).setTokens((Token(p.f.asset, 2L) +: w.currency(paid)) ++ tail: _*).setCreationHeight(maturity), ctx, 40)
+          val surplus = paid - w.owed(p.face)
+          val due = if (surplus >= (if (w.erg) minBox else 1L)) surplus else 0L
+          due > 0L shouldBe charge == 0L && w.owed(p.face) < paid
+          def divide(vault: InputUTXO, back: Long = due, less: Long = due, shave: Long = 0L, edit: UTXO => UTXO = identity,
+                     rule: Option[Contract] = Some(w.settlement)): UnsignedTransaction = {
+            // The refund's own box minimum comes out of the ERG the vault brought.
+            val nano = if (w.erg) less else if (back > 0L) minBox else 0L
+            val next = w.pulled(p.slot, vault, auction = false, maturity, nano + shave)
+            val refund = if (back > 0L) Seq(edit(tagged(borrowerTree(ctx), if (w.erg) back else minBox, p.slot.id, w.currency(back)))) else Nil
+            w.pull(p.slot, vault, if (w.erg) next else next.setTokens(next.tokens.head +: w.currency(vault.tokens(1).amount - less): _*),
+              maturity, refund, if (back > 0L) Some(1) else None, rule = rule)
+          }
+          def auction(vault: InputUTXO, height: Int = maturity) =
+            w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = true, height), height)
+
+          val vault = settled(minBox)
+          val slot = output(accepts(w.runner, divide(vault)), 0)
+          rejectsAtSigning(w.runner, auction(vault))
+          rejectsAtSigning(w.runner, divide(vault, rule = None))
+          rejectsAtSigning(w.runner, divide(vault, shave = 1L))
+          if (due > 0L) {
+            rejectsAtSigning(w.runner, divide(vault, back = 0L, less = 0L))
+            rejectsAtSigning(w.runner, divide(vault, back = due - 1L))
+            rejectsAtSigning(w.runner, divide(vault, edit = _.setContract(otherTree(ctx))))
+            rejectsAtSigning(w.runner, divide(vault, edit = _.withRegNum(4, bytesValue(p.bond.id.getBytes))))
+          } else rejectsAtSigning(w.runner, divide(vault, back = if (w.erg) minBox else 1L, less = if (w.erg) minBox else 1L))
+          // Currency can go neither to the puller nor, unasked, to a refund.
+          rejectsAtSigning(w.runner, divide(vault, less = due + 1L))
+          accepts(w.runner, w.sweep(p.pool, Seq(slot), Nil, slot.value - w.terms(15), if (w.erg) 0L else paid - due, maturity))
+
+          // Any other token still has to be sold.
+          val mixed = settled(minBox, defaultCollateral)
+          accepts(w.runner, auction(mixed))
+          rejectsAtSigning(w.runner, divide(mixed))
+          // Not even for more currency than the lot has tokens: a division is no sale.
+          if (!w.erg) rejectsAtSigning(w.runner, w.snatch(p.slot, mixed, maturity))
+          def opened(v: InputUTXO): InputUTXO = output(accepts(w.runner, auction(v)), 0)
+          rejectsAtSigning(w.runner, w.sale(opened(mixed), maturity, paid - due, if (due > 0L) Some(due) else None))
+          if (!w.erg) {
+            // So has ERG worth selling, over 0.01.
+            accepts(w.runner, divide(settled(10000000L)))
+            rejectsAtSigning(w.runner, auction(settled(10000000L)))
+            rejectsAtSigning(w.runner, w.sale(opened(settled(10000001L)), maturity, paid - due, if (due > 0L) Some(due) else None))
+            rejectsAtSigning(w.runner, divide(settled(10000001L)))
+          }
+          // Left for 21,600 blocks, it may take the auction's path instead, where it is still only divided, at once.
+          rejectsAtSigning(w.runner, auction(vault, maturity + 21600))
+          val late = maturity + 21601
+          val held = output(accepts(w.runner, auction(vault, late)), 0)
+          accepts(w.runner, w.sale(held, late, paid - due, if (due > 0L) Some(due) else None))
+          rejectsAtSigning(w.runner, w.sale(held, late, paid - due - 1L, if (due > 0L) Some(due) else None))
+        }
+      }
+    }
+
     property(s"$kind thirty collateral tokens still fit every box from purchase to sale") {
       withCtx { ctx =>
         val w = World(ctx, kind)

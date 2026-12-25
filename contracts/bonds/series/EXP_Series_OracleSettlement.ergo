@@ -34,7 +34,16 @@
     val sold = if (holding) {
         val asset = SELF.tokens(0)._1
         val source = INPUTS.filter { (b: Box) => b.tokens.size > 0 && b.tokens(0) == (asset, 2L) }(0)
-        erg && source.tokens.size == 1 && after >= source.value
+        // A cash lot only divides, as in ZC_Series_AuctionSettlement.
+        val proceeds = source.tokens.slice(1, source.tokens.size)
+        if (erg) proceeds.size == 0 && after >= source.value
+        else {
+            val paid = proceeds.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => a + t._2 })
+            val box = if (returning.isDefined) 1000000L else 0L
+            proceeds.forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN } &&
+            source.value <= 10000000L && after >= paid &&
+            next.value >= SELF.value - terms(2) + source.value - box
+        }
     } else {
         val dollars = SELF.tokens.fold(0L, {
             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == sigUSD) a + t._2 else a

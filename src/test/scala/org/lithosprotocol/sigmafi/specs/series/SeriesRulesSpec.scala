@@ -105,6 +105,34 @@ class SeriesRulesSpec extends SeriesSuite {
       }
     }
 
+    property(s"$kind an oracle-priced settlement divides a lot already in the lending currency at the pull") {
+      withCtx { ctx =>
+        val w = experimental(ctx, kind, _.updated(24, 0L))
+        val price = w.basicPrice
+        val f = w.order(price, flatFace(w, price, w.h))
+        val signed = accepts(w.runner, w.fill(f, w.poolIn()))
+        val p = Position(f, output(signed, 0), output(signed, 1), output(signed, 3), price)
+        val paid = 2 * p.face
+        val surplus = paid - w.owed(p.face)
+        def vault(nano: Long = minBox, tail: Seq[Token] = Nil) = inputAt(w.liquidate(p).toUTXO.setValue(if (w.erg) paid else nano)
+          .setTokens((Token(p.f.asset, 2L) +: w.currency(paid)) ++ tail: _*).setCreationHeight(maturity), ctx, 40)
+        def divide(v: InputUTXO, back: Long = surplus, less: Long = surplus, shave: Long = 0L): UnsignedTransaction = {
+          val next = w.pulled(p.slot, v, auction = false, maturity, (if (w.erg) less else minBox) + shave)
+          w.pull(p.slot, v, next.setTokens(next.tokens.head +: w.currency(paid - less): _*), maturity,
+            Seq(tagged(borrowerTree(ctx), if (w.erg) back else minBox, p.slot.id, w.currency(back))), Some(1), rule = Some(w.settlement))
+        }
+        accepts(w.runner, divide(vault()))
+        rejectsAtSigning(w.runner, divide(vault(), back = surplus - 1L))
+        rejectsAtSigning(w.runner, divide(vault(), shave = 1L))
+        rejectsAtSigning(w.runner, divide(vault(tail = defaultCollateral)))
+        if (!w.erg) {
+          rejectsAtSigning(w.runner, w.snatch(p.slot, vault(tail = defaultCollateral), maturity))
+          accepts(w.runner, divide(vault(10000000L)))
+          rejectsAtSigning(w.runner, divide(vault(10000001L)))
+        }
+      }
+    }
+
     property(s"$kind a lot its rule cannot price is trapped only until the last resort, which pays the series alone") {
       withCtx { ctx =>
         val face = if (kind == ErgBond) 1000000000L else 1000L

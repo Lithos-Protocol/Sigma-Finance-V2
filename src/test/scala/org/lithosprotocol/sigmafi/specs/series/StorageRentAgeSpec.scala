@@ -89,6 +89,29 @@ class StorageRentAgeSpec extends SeriesSuite {
     }
   }
 
+  for (kind <- kinds) property(s"$kind series boxes: a pool at the storage-rent age vouches for no resting order and collects no loan") {
+    withCtx { ctx =>
+      val w = World(ctx, kind)
+      def redeem(age: Int): UnsignedTransaction = {
+        val pool = inputAt(w.pool(shares = maxShares).setCreationHeight(maturity - age), ctx, 1)
+        val ask = w.intent(1L, 1L, 2, minimum = 0L)
+        w.batch(pool, Seq(ask), Seq(tagged(lenderTree(ctx), minBox, ask.id)), Some(pool.toUTXO.addToken(Token(lpId, 1L))), maturity)
+      }
+      accepts(w.runner, redeem(RentAge - 1))
+      rejectsAtSigning(w.runner, redeem(RentAge))
+
+      val face = if (w.erg) 100000000L else 100L
+      val price = face * 9 / 10
+      def sweep(age: Int): UnsignedTransaction = {
+        val pool = inputAt(w.pool(state = Seq(1L, face, price, w.slope(face, price, w.h), w.terms(4))).setCreationHeight(maturity - age), ctx, 0)
+        val slot = inputAt(w.settled(Cash, face, face, price = price), ctx, 2)
+        w.sweep(pool, Seq(slot), Nil, slot.value - w.terms(15), if (w.erg) 0L else face, maturity)
+      }
+      accepts(w.runner, sweep(RentAge - 1))
+      rejectsAtSigning(w.runner, sweep(RentAge))
+    }
+  }
+
   property("sources: every check that takes another input as an owner's consent limits its age") {
     val files = Files.walk(Paths.get("contracts/bonds")).iterator().asScala
       .filter(p => p.getFileName.toString.matches("ZC_(Standard|Series)_.*\\.ergo")).toSeq
@@ -99,6 +122,12 @@ class StorageRentAgeSpec extends SeriesSuite {
         .filter(b => "propositionBytes\\) == [a-z]".r.findFirstIn(b).isDefined).map(p.getFileName.toString -> _)
     }
     checks.map(_._1).toSet.size should be >= 13
+    // The same for a series pool or a lead order whose script another box relies on.
+    Seq("ZC_Series_PoolIntent.ergo" -> "b", "ZC_Series_BondSlot.ergo" -> "pool", "ZC_Series_LithosOrder.ergo" -> "pool",
+      "ZC_Series_LithosOrder.ergo" -> "lead").foreach { case (name, input) =>
+      withClue(s"$name, $input: ")(new String(Files.readAllBytes(Paths.get(s"contracts/bonds/series/$name")), "UTF-8")
+        .replaceAll("//[^\n]*", "") should include(s"$input.creationInfo._1 > HEIGHT - 1051200"))
+    }
     checks.foreach { case (name, body) => withClue(s"$name: ")(body should include("b.creationInfo._1 > HEIGHT - 1051200")) }
   }
 }

@@ -14,6 +14,7 @@
     // off chain. Co-spending an owner input grants unrestricted cancellation authority.
     // The unique reserve can only spend beside this script via its liquidity operation.
     // It checks every intent including its tagged payout, shares, fee, minimum and ERG.
+    // So the pool, too, must be under the storage-rent age, or its script may not have run. Refresh renews it.
     // Action 1 never fills early: a batcher holding shares could otherwise take the difference
     // just before a sweep. Action 2 must name a positive minimum, its owner's price for leaving.
     // Expiry refunds use var 0 (Int output index), independently packable without a pool.
@@ -51,7 +52,8 @@
             val action = (deposit || terms(0) == 1L) && terms(1) >= 0L || terms(0) == 2L && terms(1) > 0L
             val pool = INPUTS.exists { (b: Box) =>
                 blake2b256(b.propositionBytes) == CONST_POOL_GUARD_HASH &&
-                b.tokens(0)._1 == id && b.tokens(0)._2 > 1000000000000000L
+                b.tokens(0)._1 == id && b.tokens(0)._2 > 1000000000000000L &&
+                b.creationInfo._1 > HEIGHT - 1051200
             }
             sigmaProp(funded && pool && action)
         }

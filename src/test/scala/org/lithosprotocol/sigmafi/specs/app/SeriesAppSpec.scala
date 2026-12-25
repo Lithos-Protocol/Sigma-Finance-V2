@@ -167,6 +167,53 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     }
   }
 
+  for (m <- Market.all) property(s"$m a series refuses a bond whose liquidation reserve is under its own, by hand and in a batch") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(m)
+      val (b, l, e) = (borrower(ctx), lender(ctx), executor(ctx))
+      val id = open(w, s, "--fee-reserve 0.02")
+      def ask(reserve: String) = {
+        val held = w.cli(b, s.order(2, Units.amount(s.raw(2) * 104 / 100, m).split(" ").head, if (s.erg) 4 else 300, w.pool(id).terms.maturity)).head
+        w.cli(l, s"fill-order ${held.id} --fee-reserve $reserve")
+        w.cli(l, s"sell ${held.id} --market $m --amount 1 --price ${s.money(2)}").head.id
+      }
+      val thin = ask("0.019")
+      w.no(e, s"lend-series $id --ask $thin") should include("under the series' 0.02 ERG")
+      w.works.exists(_.startsWith(s"lend-series $id")) shouldBe false
+      w.cli(e, s"lend-series $id --ask ${ask("0.02")}")
+      w.pool(id).count shouldBe 1L
+    }
+  }
+
+  for (charge <- Seq("5", "0")) property(s"a SigUSD default that ends in SigUSD is divided at the pull, with a $charge% charge and no auction") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(Market.SigUsd)
+      val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
+      val id = open(w, s, s"--liquidation-charge $charge --fee-reserve 0.005")
+      val order = w.cli(b, s.order(5, "520", 600, w.pool(id).terms.maturity)).head
+      w.cli(e, s"lend-series $id --order ${order.id}")
+      w.at(w.pool(id).terms.maturity.toInt)
+      // Someone buys the ERG from the bond, which leaves the series 546 SigUSD and 0.001 ERG.
+      w.cli(o, s"buy-lot ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      val slot = w.loans(id).head.slot
+      val before = (w.balance(b, Market.SigUsd), w.pool(id))
+      w.works should contain(s"pull-slot ${slot.box.id}")
+      w.cli(e, s"pull-slot ${slot.box.id}")
+      val surplus = 54600L - slot.owed
+      w.loans(id).head.state shouldBe CashPosition
+      surplus > 0L shouldBe charge == "0"
+      (w.balance(b, Market.SigUsd) - before._1) shouldBe surplus.max(0L)
+      w.cli(e, s"sweep-series $id")
+      val after = w.pool(id)
+      after.empty shouldBe true
+      (after.cash - before._2.cash) shouldBe 54600L - surplus.max(0L)
+      // The slot's two boxes come back, and the vault's unless it carried a refund.
+      (after.ergReserve - before._2.ergReserve) shouldBe (if (surplus > 0L) 2 else 3) * MinBox
+    }
+  }
+
   property("before maturity: an oracle liquidation blocks entry until it is swept, by hand or by a batcher") {
     withCtx { ctx =>
       val w = funded(ctx)
@@ -268,6 +315,8 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       w.no(o, s"deposit-series $id --amount 0.01") should include("at least 0.1 ERG")
       w.no(l, "create-series --capital 1 --term 4000 --exact-maturity --rates 4:10:50 --collateral-floor 130 --auction-opening 90 --auction-floor 100") should
         include("opens at or above its floor")
+      w.no(l, "create-series --capital 1 --term 4000 --exact-maturity --rates 4:10:50 --collateral-floor 130 --auction-opening 250 --auction-floor 90 --fee-reserve 0.0049") should
+        include("reserve must be 0.005 to 1 ERG")
       // The same box under the pool script, holding a majority of a token someone minted themselves.
       val real = w.pool(id)
       val fakeId = org.ergoplatform.sdk.ErgoId.create("fe" * 32)

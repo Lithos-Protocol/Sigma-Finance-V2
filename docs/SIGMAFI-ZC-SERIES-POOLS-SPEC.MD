@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 10 · 24 December 2026 · First live run, and a name for the slot token**
+**Revision 11 · 24 December 2026 · Re-audit: cash lots, and the age of every trusted input**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -2542,7 +2542,7 @@ The [`ZC_Series_*` sources](../contracts/bonds/series/) are complete contracts,
 separate from the `EXP_*` families and the prototypes. The
 [guide](ZC_SERIES_POOLS.md) covers boxes, terms and commands. The
 [reference](ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The largest
-is 2,266 bytes.
+is 2,300 bytes.
 
 **What was built as designed.** Accrual entry with five totals in R4 (§4.8).
 Average-rate loans with a fixed charge (§4.9). `H` on both purchase paths. One
@@ -2555,7 +2555,7 @@ action 2. Dedicated slot tokens and the `2N + 1` supply (§3.1).
 |---|---|---|---|
 | Pricing height | Exact inclusion height | A deposit names a quote height, 0 to 8 blocks ahead. A loan runs from its slot's stamp, 0 to 8 blocks old | A node wallet signs at `h` and is mined at `h + 1` or later, so an exact price could not be mined. Eight blocks ahead cost an entrant 27,706 of 1,984,810,435 raw units in the ERG example |
 | Protected order | Same price | Same price at the exact height | Its proof already ties it to one block, so a block builder must assemble it |
-| Counted reserve `r_i` | `bond.R9(0)` | At most the series' own reserve term | A seller picks the reserve in a bond it made. Counting all of it would let the seller raise every later entry price, then take the reserve back by liquidating |
+| Counted reserve `r_i` | `bond.R9(0)` | The series' own reserve term, which is also the least a bought bond may carry | A seller picks the reserve in a bond it made. Counting all of it would let the seller raise every later entry price, then take the reserve back by liquidating |
 | Pool terms | 23, plus the fixed charge | 27, adding the liquidation charge, the ERG target and the refill premium | §1.2 needs a disclosed charge, and a SigUSD pool must be able to replace its ERG |
 | SigUSD loan costs | A fixed SigUSD charge | The ERG a loan uses up, at the oracle price plus the refill premium. The fixed charge is extra and zero by default | A charge fixed at mint falls short when ERG rises. With refills, that shortfall could be farmed |
 | Debt after a default | Repayment plus the liquidation charge | Also the liquidation reserve that was spent. A purchase needs the collateral floor to cover all three | See consequence 6 |
@@ -2593,9 +2593,9 @@ the old charge, nor should it.
 **Borrower surplus.** After a default the series keeps at most the repayment,
 the liquidation charge and the liquidation reserve that was spent. The excess goes to the borrower in one output
 tagged with the slot's box ID, on whichever spend realizes it. That is the
-pull for an ERG series holding only ERG, and the auction sale otherwise. ERG
-excess under one box minimum stays with the series. This binds Series loans
-only. A bond an ordinary lender holds still pays its holder everything. It
+pull for a lot already in the lending currency, and the auction sale otherwise. ERG
+excess under one box minimum stays with the series. Since 24 December
+2026 a bond's own rule already returns the excess over 105%, for any lender, so little is left for the slot to return. It
 is the default settlement rule that enforces it, so a series on another rule
 promises only what that rule does (§8.8).
 
@@ -2603,7 +2603,7 @@ promises only what that rule does (§8.8).
 limits on 23 December 2026. The rest are open to change. `K` is at least 30 blocks, the shortest
 loan and a quarter of the series' life before `M`. The auction's expiry and
 its fallback are each at most 21,600 blocks. The three fees are 0.002 to 1 ERG
-each, and the liquidation charge is at most 50%. Client defaults are an 80%
+each, the liquidation reserve is 0.005 to 1 ERG (Kirat, 24 December 2026), and the liquidation charge is at most 50%. Client defaults are an 80%
 kink, a 95% cap, a cutoff halfway to `M`, a 5% liquidation charge, a 1 ERG
 target with a 2% refill premium, and an
 auction that falls over 720 blocks, holds to 2,160 and then falls to nothing
@@ -2643,9 +2643,9 @@ auction prices.
 **Evidence.** The contract suites cover both markets, including counterfeit
 supply, every mint bound, forged proofs and 30-token lots. A lot with 30
 tokens is 2,928 bytes. The CLI suite runs both markets from mint to close,
-also with each transaction landing three blocks late. The live plan's 65
+also with each transaction landing three blocks late. The live plan's 63
 transactions are signed in two different orders and return every token, for
-miner fees alone. The full repository run passed 841 tests. A Lithos
+miner fees alone. The full repository run passed 893 tests. A Lithos
 check of 200 loans costs about 73,000 units and
 15,500 bytes, and the fill after it about 24,000 units.
 
@@ -2676,6 +2676,30 @@ running its script. On 24 December 2026 every owner check gained that age limit:
 intents and the protected order, whose producer check has it too. Both purchase paths require the issuing
 order to be younger. This changes the guard, and so every series tree that pins it. The live run above used the
 earlier trees.
+
+**Re-audit, 24 December 2026.** After the new liquidation rules the series contracts were read again, with
+every place that relies on another input's script. Four things changed:
+
+- **Cash lots.** A SigUSD series used to auction every default, even one that left only SigUSD, because the
+  settlement's box also holds 0.001 ERG. With an auction floor over 105% nobody would pay for that, and the
+  final sweep waited for the fallback. The slot now treats SigUSD with at most 0.01 ERG beside it as cash.
+  The settlement rule divides it at the pull, and the ERG goes to the series, less 0.001 ERG if the borrower
+  has a refund. Nobody can send such a lot to auction before its vault is 21,600 blocks old, and then it is
+  still only divided.
+- **The lead order.** Protected orders filled together leave the liveness proof to a lead. An input at the
+  storage-rent age is accepted without running its script, and its context variables remain. Anyone with a
+  box that old could post a lead that proved nothing, and every order beside it would have filled without
+  protection. A lead must now be under 1,051,200 blocks old.
+- **The pool as a witness.** A resting intent, a slot's sweep and a protected order rely on the guard's
+  script. They now require the pool to be under the same age. A refresh renews it.
+
+- **Reserve of a bought bond.** It must now be at least the series' own term, as lend offers already require.
+  Before, a borrower could sell a series a bond with no reserve, which nobody is paid to liquidate.
+  The mint requires that term to be at least 0.005 ERG, so a series cannot set it to nothing.
+  Kirat decided both on 24 December 2026.
+
+The slot, intent, protected order, default settlement rule and secondary purchase changed, and with them the
+guard and the mint. The other five operations kept their trees.
 
 **Not shown.** A SigUSD series, a filled protected order and a refresh have not run
 on a node. The Lithos IDs compiled into the
@@ -2728,14 +2752,14 @@ settlement rule from the back, so the two do not collide.
 2. **Last resort.** The slot has one. Once the auction's expiry and fallback
    have both passed, anyone may buy the lot without the rule. They pay the
    currency it holds plus an extra, which falls from the opening price to nothing
-   over 21,600 blocks. All of it goes to the series. An all-ERG lot in an ERG
-   series normally settles at the pull. If its vault is over 21,600 blocks old
+   over 21,600 blocks. All of it goes to the series. A lot already in the lending
+   currency normally settles at the pull. If its vault is over 21,600 blocks old
    it may enter the auction state instead, so a failing rule cannot hold it.
 3. **Borrower's refund.** The settlement rule sets it, so §1.2 holds only for
    rules that keep it. The client knows the default and names it. It lends
    nothing from a series on any other.
 4. **Size and cost.** The purchase operations shrank to at most 1,276 bytes (1,294 with the age limit of §8.7) and
-   the slot to 1,478. The rules are at most 400 and 662 bytes. The largest
+   the slot to 1,521. The rules are at most 400 and 796 bytes. The largest
    purchase measured used 39,554 cost units and 8,368 bytes, the largest pull or
    single sale 34,014 units.
 

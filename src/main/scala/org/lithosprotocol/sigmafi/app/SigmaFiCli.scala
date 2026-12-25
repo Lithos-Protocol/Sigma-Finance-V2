@@ -132,7 +132,8 @@ object SigmaFiCli {
       |      deposits a bond unit you hold; any batcher mints the shares to you. Fees default to 0.005 ERG.
       |      --vault selective (the default) auctions a liquidated bond's collateral only if some item holds
       |      fewer than 100 raw units (an NFT, or a token too thin to split); otherwise holders are paid in kind.
-      |      --vault dutch always auctions it. The auction falls from --auction-opening to --auction-floor
+      |      --vault dutch always auctions it, unless it is all in the repayment asset, with at most 0.01 ERG
+      |      beside SigUSD. The auction falls from --auction-opening to --auction-floor
       |      percent of the repayment (both yours to choose) over --auction-length blocks (default 720), then
       |      holds at the floor until --auction-expiry blocks after it opened (default 2160); only then can
       |      holders take an unsold lot in kind. If the vault already holds the floor, a thin lot is sold in an

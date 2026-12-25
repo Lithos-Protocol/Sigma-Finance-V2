@@ -32,8 +32,11 @@ object SeriesCommands {
        |      (default halfway to maturity). --lend-from opens it to deposits first and to loans at that height.
        |      Prices are yours to choose; everything else has a default, and none of it can change after the mint.
        |      A liquidated loan's collateral is auctioned from --auction-opening percent of its repayment; the borrower
-       |      gets back what is over the repayment, --liquidation-charge (default 5%) and --fee-reserve. Open well above the
-       |      collateral floor, or the first buyer takes that surplus instead of the borrower.
+       |      gets back what is over the repayment, --liquidation-charge (default 5%) and --fee-reserve (default 0.05
+       |      ERG, at least 0.005), which pays whoever liquidates a loan. Open well above the
+       |      collateral floor, or the first buyer takes that surplus instead of the borrower. Keep --auction-floor under
+       |      105%: a bond pays the series 105% and returns the rest, so a lot is rarely worth more. A default already
+       |      in the lending currency (with at most 0.01 ERG beside SigUSD) is not auctioned.
        |      --erg-reserve (default 1 ERG) is what a SigUSD series pays its loans' boxes, reserves and fees from.
        |      It buys more from anyone while it holds under --erg-target (default the same), at the oracle price plus
        |      --refill-premium (default 2%); --erg-target 0 turns that off.

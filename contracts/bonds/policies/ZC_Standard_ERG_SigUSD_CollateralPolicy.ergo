@@ -24,7 +24,7 @@
     // The bond is the box the offer itself authenticated: the data input named by context var 3
     // when buying an existing bond or its shares, otherwise OUTPUTS(1) of a new-bond fill.
     //
-    // FOUR CHECKS
+    // FIVE CHECKS
     // 1. Rule: the bond's R8 is CONST_LIQUIDATION_HASH. Only then do the bond's payload fields mean
     //    what this expression reads them as.
     // 2. Ongoing cover: the bond's own liquidation ratio, borrower R6(7), is at least the lender's
@@ -43,6 +43,8 @@
     //    keeps the reserve. A larger one would cost the lender more than the charge brings in, and
     //    would make defaulting cheaper for the borrower than repaying. So the smallest loan repays
     //    20 times the reserve. It applies to an existing bond too, whoever funded its reserve.
+    // 5. Size: at most 30 collateral tokens. A default can leave all of them in the settlement, and a share vault
+    //    that must take in many more would pass Ergo's 4096-byte box limit and could never be pulled.
     //
     // VALUATION (identical to the liquidation rule)
     // One fresh USD Oracle v2 data input, found by its singleton NFT; R4 Long = nanoERG per USD.
@@ -81,6 +83,7 @@
         val created = pool.creationInfo._1.toLong
         val fresh = created >= 0L && created <= HEIGHT.toLong && HEIGHT.toLong - created <= maxAge
         val collateral = bond.tokens.slice(1, bond.tokens.size)
+        val pullable = collateral.size <= 30
         val collateralUSD = collateral.fold(0L, { (a: Long, t: (Coll[Byte], Long)) =>
             if (t._1 == sigUSD) a + t._2 else a
         })
@@ -93,6 +96,6 @@
             collateralValue * 10000L.toBigInt >= debtValue * borrower(7).toBigInt
         val reserveCovered = lender(0).toBigInt * 1000000L.toBigInt <= debtValue * 500L.toBigInt
 
-        sigmaProp(ruleAgreed && ongoingCover && coverNow && reserveCovered)
+        sigmaProp(ruleAgreed && ongoingCover && coverNow && reserveCovered && pullable)
     }
 }

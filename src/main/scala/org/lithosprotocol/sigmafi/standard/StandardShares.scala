@@ -20,7 +20,7 @@ case class AuctionTerms(openingBps: Long, floorBps: Long, length: Long, expiry: 
   def selective: Boolean = threshold != StandardProtocol.DutchThreshold
   def kind: String = if (selective) "Selective" else "Dutch"
   def describe: String =
-    (if (!selective) "after a liquidation the collateral is always auctioned"
+    (if (!selective) "after a liquidation any collateral not already in the repayment asset is auctioned"
      else if (threshold == StandardProtocol.SelectiveThreshold) "after a liquidation the collateral is auctioned " +
        "only if some item holds fewer than 100 raw units, otherwise holders are paid in kind"
      else s"after a liquidation the collateral is auctioned only if some item holds fewer than $threshold raw units, " +
@@ -256,7 +256,8 @@ trait StandardShares extends AppBase { self: StandardApp =>
         val held = currency.fold(value)(id => source.proceeds.filter(_.id == id).map(_.amount).sum)
         val lotTokens = source.proceeds.filterNot(t => currency.contains(t.id))
         val lotErg = if (currency.isEmpty) 0L else value - MinBox
-        val hasLot = lotTokens.nonEmpty || lotErg > 0L
+        // ERG beside a settlement in the currency alone is sold only above 0.01 ERG, as the vault has it.
+        val hasLot = lotTokens.nonEmpty || (currency.isDefined && source.box.value > SpareLotErg)
         val short = BigInt(held) * 10000 < BigInt(v.auction(0)) * v.auction(2)
         val thin = lotTokens.exists(_.amount < v.threshold) || (currency.isDefined && lotErg < v.threshold)
         val sells = source.liquidated && hasLot && thin

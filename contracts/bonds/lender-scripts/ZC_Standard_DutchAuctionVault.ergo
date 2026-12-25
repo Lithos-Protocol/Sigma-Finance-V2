@@ -49,6 +49,9 @@
     // An auction opens only when some lot item holds fewer raw units than the in-kind threshold:
     // a lot token, or for a token currency the lot's nanoERG. Otherwise every item splits pro
     // rata, and holders are paid in kind.
+    // A settlement in the currency alone opens none: a liquidation rule that sells or splits the collateral leaves
+    // that, and for a token currency the settlement box's ERG beside it. Up to 10000000 nanoERG (0.01 ERG) of it is
+    // not worth the wait of an auction, and holders are paid both assets pro rata.
     // Which auction opens depends on the currency the vault holds after the pull:
     // - Short of the floor target, repayment * floor / 10000 (state 1): the auction above. Its
     //   price stays above zero throughout, so the lot is never given away. The target stays at the
@@ -124,12 +127,11 @@
     // - For an ERG currency, the vault's own box minimum and any pull fee left in it count as
     //   currency held. A puller may add nanoERG to lift the vault over the floor target and turn a
     //   state 1 auction into an excess auction; that only gives holders more of the currency.
-    // - For a token currency (e.g. SigUSD) with the Dutch threshold (Long max), merging the holding
-    //   vault (at least 1000000 above pullFee) and BondVault (at least 1000000) always leaves at
-    //   least 1000000 nanoERG of lot ERG above the box minimum. A liquidation therefore always opens
-    //   an auction (state 1 or 4) even if 100% of collateral was already the currency token, delaying
-    //   partial claims until auction length/expiry (final claim stays open; Selective threshold 100
-    //   is unaffected because 1000000 >= 100).
+    // - For a token currency (e.g. SigUSD), whoever liquidates may add ERG to the settlement and lift it over
+    //   10000000 nanoERG, which opens an auction with the Dutch threshold. That ERG is the holders', and the
+    //   wait is the one any other lot has.
+    // - A rule that pays the lender the repayment and a 5% charge leaves a vault that never holds a floor
+    //   above 10500: with nothing to sell, holders are simply paid what is there.
     // - Ergo's 4,096-byte max box size caps how many distinct collateral tokens can be pulled into
     //   this ~2.2 KB vault (~44-50 tokens). Clients cap collateral token counts off-chain (e.g. 30).
     // - Whoever pulls picks the start height within 8 blocks, so can open the auction up to 8
@@ -231,7 +233,8 @@
                         // no token); with a token currency the nanoERG above the box minimum too.
                         val lotTokens = proceeds.filter { (t: (Coll[Byte], Long)) => t._1 != currency }
                         val lotERG = if (paysERG) 0L else next.value - 1000000L
-                        val hasLot = lotTokens.size > 0 || lotERG > 0L
+                        // ERG that came beside nothing but the currency is worth an auction only above 0.01 ERG.
+                        val hasLot = lotTokens.size > 0 || (!paysERG && source.value > 10000000L)
                         // Currency the vault holds once the pull is done.
                         val held = if (paysERG) next.value else proceeds.fold(0L, {
                             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a

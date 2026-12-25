@@ -40,11 +40,11 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
 | `SeriesMintSpec` | Tree sizes and pins, genesis, counterfeit supply, every term at its bound and one step past it, cancels |
 | `SeriesPurchaseSpec` | Fills of plain, priced and guarded orders, bond purchases, average-rate pricing, late inclusion, caps, inflated reserves |
 | `SeriesLiquiditySpec` | Direct and resting deposits and redemptions, quote heights, rounding, early redemption, close |
-| `SeriesSlotSpec` | Sweeps, pulls, auctions, the borrower's surplus, 30-token lots |
+| `SeriesSlotSpec` | Sweeps, pulls, auctions, lots already in the lending currency, the borrower's surplus, 30-token lots |
 | `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own loan through its real rule |
 | `SeriesRulesSpec` | A second pricing and settlement rule from loan to sweep, rules that allow or refuse everything, and the slot's last resort |
 | `SeriesRefreshSpec` | Pool and slot refresh |
-| `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also searches the sources for an owner check with no age limit |
+| `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also covers a pool that old beside an intent or a sweep, and searches the sources for an owner check with no age limit |
 | `SeriesLithosOrderSpec` | The protected order: chained checks, sweeps and fills, forged proofs and progress |
 | `SeriesAppSpec` | The CLI end to end, also with every transaction landing 3 blocks late |
 | `SeriesLivePlanSpec` | Signs every step of `sbt livetest-series`, SigUSD track included, in two different orders |
@@ -376,3 +376,23 @@ broadcast.
 
 Each condition of the two rules and the policy was removed or loosened in turn, 80 variants, to check that a spec then
 fails. All do but one: `ratioBps <= 0` in the oracle rule is redundant, since no collateral is below such a ratio.
+
+## Audit of the changed contracts (2026-12-24)
+
+Each finding has a spec that failed on the old contracts:
+
+| Suite | Added |
+|---|---|
+| `ZcStandardLiquidationSpec` | A vault whose currency is split over 2 or 80 entries is refused, in a sale, a split and an early split |
+| `ZcStandardLendOfferSpec` | The policy takes 30 collateral tokens and refuses 31, and 30 fit a share vault |
+| `ZcStandardDutchAuctionSpec` | A settlement in the currency alone opens no auction up to 0.01 ERG, at floors above and below 105% |
+| `SeriesSlotSpec`, `SeriesRulesSpec`, `SeriesAppSpec` | Cash lots divided at the pull, with and without a refund, and every way to auction, shave or snatch one refused |
+| `SeriesMintSpec` | A series' reserve of 0.005 ERG mints, and one nanoERG less does not |
+| `SeriesPurchaseSpec`, `SeriesAppSpec` | A bond whose reserve is one unit under the series' own is refused, on chain and by the client |
+| `SeriesLithosOrderSpec`, `StorageRentAgeSpec` | A lead order or a pool one block under the storage-rent age, and at it |
+
+`ContractSpecBase.scriptAllows` runs one input's script alone. Signing cannot reach two of these cases: the SDK refuses to
+balance a box that lists a token twice, though the node allows it, and it cannot skip a script as the node does for storage rent.
+
+Each new condition was removed or shifted by one, 36 variants. A spec fails for all but one: `!paysERG` in the Dutch
+vault's lot test is redundant, since an ERG vault with no token for sale has nothing thin. All 895 tests pass.

@@ -26,12 +26,15 @@
     // A rule that never passes would trap the lot and with it the series' final sweep. Once the auction's
     // expiry and fallback have both run out, anyone may buy the lot without the rule, for its held currency
     // plus an extra that falls from the opening price to nothing over 21600 blocks. All of it is the series'.
-    // An all-ERG lot in an ERG series settles with the rule at the pull. Once its vault is 21600 blocks old
-    // it may enter the auction state instead, so a failing rule cannot hold it either.
+    // A cash lot, already in the lending currency, settles with the rule at the pull: all ERG in an ERG series, or
+    // in a token series only its token, beside at most 10000000 nanoERG (0.01 ERG) that is not worth selling.
+    // Once its vault is 21600 blocks old it may enter the auction state instead, so a failing rule cannot hold
+    // it either.
     //
     // ASSUMPTIONS: the issuing purchase initialized and funded this slot. The bond's own fill paid
     // the borrower's script, so its bytes are on chain. Only the guard's sweep operation admits slot
-    // inputs and requires ALL their slot tokens and net proceeds.
+    // inputs and requires ALL their slot tokens and net proceeds. It must be under 1051200 blocks old: from that
+    // age the node may spend it for storage rent without running its script. A refresh renews it.
     // In a batch, pair non-sweep spends by input index to prevent sharing a successor.
     // Sale outputs other than the successor and the rule's own are the buyer's.
     // Repayments, overpaid or not, are the series' and never meet the rule.
@@ -75,7 +78,7 @@
             (state == 2.toByte || (holding && source.R5[Byte].get == 0.toByte)) &&
             blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
             pool.tokens(1)._1 == marker._1 && pool.tokens(0)._1 == ids.slice(0, 32) &&
-            pool.tokens(0)._2 > 1000000000000000L
+            pool.tokens(0)._2 > 1000000000000000L && pool.creationInfo._1 > HEIGHT - 1051200
         )
     } else {
         val index = if (refresh.isDefined) refresh.get else output.get
@@ -126,8 +129,9 @@
             } else if (holding) {
                 // A repayment turns to cash and a lot to auction, both whole and credited in full.
                 val proceeds = source.tokens.slice(1, source.tokens.size)
-                val auction = liquidated && (!erg || proceeds.size > 0 ||
-                    HEIGHT - source.creationInfo._1 > 21600)
+                val cash = if (erg) proceeds.size == 0 else source.value <= 10000000L &&
+                    proceeds.forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN }
+                val auction = liquidated && (!cash || HEIGHT - source.creationInfo._1 > 21600)
                 val start = nextTerms(9)
                 val clock = if (auction) {
                     start > 0L && start >= HEIGHT.toLong - 8L && start <= HEIGHT.toLong

@@ -23,6 +23,9 @@
     //  belong to the default pricing rule and 16 to 20 to the default settlement rule. 16, 19 and 20 also
     //  set the slot's last resort. All keep their bounds under any rule.
     //
+    //  4 is at least 5000000 nanoERG. It pays whoever liquidates a loan, and is the least a bought bond may carry,
+    //  so no series can be opened whose loans nobody is paid to liquidate.
+    //
     // ASSUMPTIONS
     // Creator verifies the three expressions and fees, chooses metadata and discloses its script.
     // Only an owner co-spend may cancel, and only when no LP units are minted. A request whose
@@ -72,7 +75,7 @@
             terms(10) <= terms(11) && terms(11) <= 1000000L &&
             terms(9) >= 1L && terms(9) < 10000L && terms(9) <= terms(12) && terms(12) <= 10000L
         val limits = terms(3) >= 2000000L && terms(3) <= 1000000000L &&
-            terms(4) >= 0L && terms(4) <= 1000000000L && terms(5) > 0L && terms(5) <= 1000000L &&
+            terms(4) >= 5000000L && terms(4) <= 1000000000L && terms(5) > 0L && terms(5) <= 1000000L &&
             terms(7) >= 1L && terms(8) >= 1L && terms(8) <= 100000L && terms(13) >= 1L &&
             terms(14) >= 2000000L && terms(14) <= 1000000000L &&
             terms(15) >= 2000000L && terms(15) <= 1000000000L && terms(21) >= 1L && terms(21) <= 30L &&

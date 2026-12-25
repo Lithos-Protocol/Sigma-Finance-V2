@@ -171,15 +171,8 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
       w.cli(e, s"pull ${held.box.id}")
       w.as(e).currencyHeld(held) should be >= loan.debt
       val part = held.n / 4
-      if (loan.s.erg || vault == "selective") {
-        // ERG alone, or SigUSD beside an ERG box minimum that splits pro rata: nothing to auction, claims at once.
-        held.state shouldBe Some(2.toByte)
-      } else {
-        // A Dutch vault in SigUSD sells every lot, and its spare 0.001 ERG is one: holders wait for it to end.
-        held.excess shouldBe true
-        w.no(l, s"claim-shares ${request.id} --amount $part") should include("excess auction runs until")
-        w.at(held.claimableFrom.toInt)
-      }
+      // ERG alone, or SigUSD beside an ERG box minimum: nothing worth an auction, so holders claim at once.
+      held.state shouldBe Some(2.toByte)
       val l0 = w.balance(l, m)
       w.cli(l, s"claim-shares ${request.id} --amount $part")
       w.balance(l, m) - l0 should be >= loan.debt / 4 - Parameters.MinFee
@@ -246,13 +239,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
       w.cli(o, s"buy-lot ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
       w.works.filter(_.startsWith("pull-slot")).loneElement
       w.cli(e, s"pull-slot ${w.loans(id).head.slot.box.id}")
-      if (s.erg) w.loans(id).head.state shouldBe CashPosition
-      else {
-        // A SigUSD slot always has some ERG over, and offers it for a price that falls to nothing.
-        w.loans(id).head.state shouldBe AuctionPosition
-        w.at(w.now + 100)
-        w.cli(o, s"buy-slot ${w.loans(id).head.slot.box.id}")
-      }
+      w.loans(id).head.state shouldBe CashPosition
       w.loans(id).head.slot.held should be >= face * 105 / 100 - (if (s.erg) MinBox else 0L)
       w.cli(e, s"sweep-series $id")
       w.pool(id).empty shouldBe true

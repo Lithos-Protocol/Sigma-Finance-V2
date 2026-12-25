@@ -37,8 +37,9 @@
     // START: the slot's own stamp, at most 8 blocks old. Slope and yield run from it, so a purchase
     // signed at one height is still exact when a later block includes it. An older stamp only
     // charges the borrower for more blocks and values the claim a little above its cost.
-    // RESERVE: at most the pool's own term counts. A seller picks the reserve of a bond it made,
-    // and could otherwise raise every later entry price, then take the reserve back by liquidating.
+    // RESERVE: at least the pool's own term, since it is what pays someone to liquidate the bond. Only that term
+    // counts. A seller picks the reserve of a bond it made, and could otherwise raise every later entry price,
+    // then take the reserve back by liquidating.
     val terms = SELF.R5[Coll[Long]].get
     val state = SELF.R4[Coll[Long]].get
     val id = SELF.tokens(0)._1
@@ -47,11 +48,11 @@
     val blocks = terms(2) - start
     val eligible = bond.tokens.size - 1 <= terms(21) &&
         bond.R9[Coll[Long]].get(2) == terms(2) && price >= terms(7) &&
+        bond.R9[Coll[Long]].get(0) >= terms(4) &&
         start <= HEIGHT.toLong && start >= HEIGHT.toLong - 8L &&
         terms(2) - HEIGHT.toLong >= terms(1)
     val slope = ((face - price).toBigInt * 1000000L.toBigInt / blocks.toBigInt).toLong
-    val reserve = bond.R9[Coll[Long]].get(0)
-    val counted = if (reserve < terms(4)) reserve else terms(4)
+    val counted = terms(4)
     // COSTS: nanoERG in the lending currency, rounded up. A token market prices it at the oracle plus the
     // refill premium terms(26), which is what the pool pays to buy that ERG back.
     val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
