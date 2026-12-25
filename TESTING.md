@@ -423,3 +423,7 @@ The pins of ERG, SigUSD and the shared contracts are unchanged, line for line.
 - `ZcOrderShellSpec`: every check `Order` and `PricedOrder` share, broken alone in each. Many of `PricedOrder`'s copies could
   be removed before without a spec failing.
 - `ZcExpressionSpec`: the policy, guards and pricing expressions run alone, so the host's checks cannot refuse in their place.
+- `ZcCustodySpec`: refreshes, vault pulls, sales and claims, share mints, asks and recollateralizing, each script run alone.
+
+Every operand of every `&&` and `||` in the ZC and series contracts was removed in turn, 1,748 variants. The new specs came from what
+survived. 458 still do: most are bounds or conditions another one implies, and they were not proven so one by one. All 1,010 tests pass.
