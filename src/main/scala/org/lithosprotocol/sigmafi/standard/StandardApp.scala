@@ -249,11 +249,12 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (loan.repayment <= 0L) fail("the repayment must be positive")
     if (loan.collateralErg < MinBox) fail("the collateral must hold at least 0.001 ERG")
     if (loan.expiryFee < MinBatchingFee) fail(s"the expiry fee must be at least ${Fmt.erg(MinBatchingFee)}")
-    if (loan.collateralTokens.map(_.id).distinct.size != loan.collateralTokens.size) fail("list each collateral token once")
+    if (repeatsToken(loan.collateralTokens)) fail("list each collateral token once")
     if (loan.collateralTokens.size > MaxCollateralTokens)
       fail(s"at most $MaxCollateralTokens distinct collateral tokens are supported (so a liquidated bond fits " +
         "inside a Dutch/Selective share vault on pull under Ergo's 4,096-byte box limit)")
     if (loan.expiry <= height.toLong + 1L) fail(s"the order's expiry ${loan.expiry} is not above the current height $height")
+    if (myTree.bytes.length > protocol.longestBorrower(m)) fail(longScript(myTree.bytes.length, m))
     val (maturityTerm, mode) = loan.schedule match {
       case FixedMaturity(h) =>
         if (h <= height.toLong + 2L) fail(s"maturity $h is not far enough above the current height $height")
@@ -523,7 +524,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       "Wait for the price or for the borrower to cancel") ++
       order.fillRatio.map(f => s"the order's fill guard (at least ${Units.percent(f)}) runs in this fill").toSeq ++
       reserveNote(prospect) ++ noOracleNotes(m, borrowing = false)
-    val borrower = borrowerTree(order.borrowerHash, order.box)
+    val borrower = fillBorrower(order)
     val asset = order.box.id
 
     val unit = UTXO(Contract(myTree), MinBox, Seq(Token(asset, 1L)), bondMetadata(order, rule, start, maturity))
@@ -611,6 +612,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (o.terms(6) != 0L && o.terms(6) != 1L && !(o.terms(6) == 2L && o.priced))
       fail("the order has an unknown maturity mode")
     if (o.expiryFee < MinBatchingFee || o.expiryFee > o.box.value - MinBox) fail("the order's expiry fee is out of bounds")
+    if (repeatsToken(o.collateral)) fail("the order's collateral lists a token twice, which this client cannot sign for, so it could " +
+      "not settle the loan: it does not fill the order")
     if (height.toLong + 1L >= o.expiry) fail(s"the order expired at height ${o.expiry}")
     if (o.onClose && o.terms(3) < 30L) fail("the order's duration is under the 30-block minimum")
     if (o.terms(6) == 0L && o.terms(3) <= height.toLong + 2L) fail(s"the order matures at ${o.terms(3)}, too close to fill")
@@ -763,6 +766,16 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       found
     }.getOrElse(fail(s"cannot find bond ${b.box.id}'s borrower script: neither the box's creating transaction nor " +
       s"the fill that minted ${b.asset} carries it"))
+
+  /** The script a fill of `o` pays, refused when it is longer than the order's contract accepts. */
+  private[standard] def fillBorrower(o: StdOrder): ErgoTree = {
+    val tree = borrowerTree(o.borrowerHash, o.box)
+    if (tree.bytes.length > protocol.longestBorrower(o.market)) fail(longScript(tree.bytes.length, o.market))
+    tree
+  }
+
+  private def longScript(bytes: Int, m: Market): String = s"the borrower's script is $bytes bytes, over the " +
+    s"${protocol.longestBorrower(m)} a loan in $m allows: a longer one could leave no room to return its collateral"
 
   private[standard] def ownerTree(hash: Array[Byte], box: InputUTXO, who: String): ErgoTree = scriptOf(hash, box, who)
 

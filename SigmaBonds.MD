@@ -132,6 +132,11 @@ units are minted.
 | `OUTPUTS(1)` | The bond: `(asset, 2)` then the order's tokens; value = collateral plus the lender's liquidation fee reserve |
 | `OUTPUTS(2)` | The principal plus the unused expiry fee, to the borrower, tagged R4 = the order's box id |
 
+**The borrower's script may be no longer than the bond's own**: 1,545 bytes for an ERG loan and 1,577 for a token loan, on
+`PricedOrder` too. A normal wallet's is 36. When collateral covers the debt after a default, returning the rest to that script
+is the only settlement, and it must fit in one 4,096-byte box. Everything a bond can hold fits beside a script of that length.
+A longer one could lock the loan for good, so no fill accepts it; the borrower can still cancel or be refunded.
+
 The expiry fee must leave at least 0.001 ERG of collateral, and a fill must land before the expiry
 height. The bond records the start height, which must lie within 8 blocks of the fill's `HEIGHT` (a
 script cannot pin `HEIGHT` exactly), and the maturity: the fixed height in mode 0, or start plus
@@ -273,7 +278,9 @@ What the lender still risks:
   costs the lender the difference.
 
 The collateral policy keeps lend offers and series clear of both, and of a bond with over 30 collateral tokens, which a
-share vault might not have room to pull. A lender filling an order by hand must check them; the
+share vault might not have room to pull. It also refuses collateral that lists one token twice: Ergo allows it, but the SDK
+that wallets and batchers build with cannot sign for such a box, so nobody would liquidate the loan. An order itself does not
+refuse it, so whoever fills one by hand must check. A lender filling an order by hand must check them; the
 CLI refuses the first and warns of the second.
 
 Both parties must inspect the expression: its hash is a commitment, not a proof that it is fair.
@@ -285,7 +292,8 @@ Both parties must inspect the expression: its hash is a commitment, not a proof 
   the rest.
 - **Other outputs.** Tag each with the bond's id, and require its index to differ from the vault's.
 - **A way through.** A bond that never settles locks both sides out, so no term a borrower writes may block every path.
-  Hold a bad value to a valid range rather than reject it.
+  Hold a bad value to a valid range rather than reject it. Nor may an output be too large to make: the orders limit the
+  borrower's script for that reason.
 - **No foreign tokens in the vault, and no repeated ones.** Share vaults treat every token there as collateral, so a stray
   one can open an auction. A box may also list one token many times, which can make it too large to pull. Allow one entry.
 - **Variables.** The standard rules use variable 2 for the borrower's output. Variable 9 always selects a refresh, and 64

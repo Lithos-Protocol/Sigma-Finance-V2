@@ -27,6 +27,7 @@
     //   principal: R6(1) for ERG, R7(0)._2 for a token. Payout ERG less expiry refund equals R6(1),
     //   and payout tokens equal bond R7 exactly. Token loans keep the original nanoERG beside them.
     //   Payout R4 = SELF.id, so another input's payment cannot also count as this principal.
+    //   The borrower script may be no longer than the bond's own, as in Order.
     // Price expressions add a minimum payment; they cannot change repayment, maturity rules,
     //   collateral, borrower, liquidation expression, fees or mint supply. Overpayment is allowed
     //   only when the resolved principal records it, so consumers never read a stale principal P.
@@ -130,8 +131,11 @@
                         maturity - start >= borrower(3) && maturity - start <= payload(0)
                 )
 
+                // A default returns collateral to this script. A script no longer than the bond's leaves room in a
+                // 4096-byte box for everything the bond can hold; a longer one could make that return impossible.
                 val principalPaid =
                     blake2b256(principal.propositionBytes) == borrowerHash &&
+                    principal.propositionBytes.size <= bond.propositionBytes.size &&
                     principal.value >= expiryFee && principal.value - expiryFee == resolved(1) &&
                     principal.tokens == principalTokens &&
                     principal.R4[Coll[Byte]].get == SELF.id

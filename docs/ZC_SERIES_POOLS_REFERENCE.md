@@ -12,26 +12,26 @@ markets share.
 
 | Script | Market | Bytes | blake2b256 | Template hash |
 |---|---|---:|---|---|
-| ZC_Series_PoolMint | ERG | 1753 | `99b5da67e1d3ef1d94d8e27d24582e80edce2b53c15f47bfe3605c3b473a6736` | `e6ddd8b978a12f7568a50de48b45e32f6968d6bedf8afd149234073114a7588d` |
-| ZC_Series_PoolGuard | ERG | 786 | `44cf1b863723b2e1b3ef8c7b4375a8c7bfbe1ab5722aef29514e0ed6afa4d449` | `7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0` |
-| ZC_Series_BondSlot | ERG | 1489 | `1e520855aa9f8b08da274168f6bffcdfc422bc753284453d44df5e87482ce8fd` | `1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a` |
-| ZC_Series_PoolIntent | ERG | 444 | `e170e208021c05bf289f24b8555a5be9687e4a6daee288297809658afbe0c7ef` | `34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94` |
-| ZC_Series_LithosOrder | ERG | 2268 | `0d3496df907b1827879458f883f84c67301cf57cddee3a460720c35cb746c1e5` | `b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9` |
-| ZC_Series_FillPrimary | ERG | 1147 | `d79aa61f5ddef0df0cb964d58349273285c638d061fb432ed462d03566913d4b` | - |
-| ZC_Series_BuySecondary | ERG | 1256 | `8469dcd9c8dfb3191514cecd900e9351c1edf6c90c9f4a2e12e177a36a643f84` | - |
+| ZC_Series_PoolMint | ERG | 1753 | `1a8366b263a1425ef5d740289093817bb188eae7f43b29036b43c783c54edf8c` | `e6ddd8b978a12f7568a50de48b45e32f6968d6bedf8afd149234073114a7588d` |
+| ZC_Series_PoolGuard | ERG | 786 | `ba4f19785f95e46c7736ae9a3d3cbb8fd09df434d9c9009a7fdc763f67103484` | `7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0` |
+| ZC_Series_BondSlot | ERG | 1489 | `13a6f6b01d2d56f399715973edeaac8fdf06dee421280ae4e0fda746f9c09a76` | `1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a` |
+| ZC_Series_PoolIntent | ERG | 444 | `60e6bfc51899ad4abf4c21e5a64c27d8cc0d6a44236cba0fdb5fe3a97ee43a5f` | `34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94` |
+| ZC_Series_LithosOrder | ERG | 2268 | `daa9262409960e8d22c25e2f6417f498fffb2c07fb2c3abee900c0305f18a661` | `b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9` |
+| ZC_Series_FillPrimary | ERG | 1147 | `6bb47f60fac154c7b3239a6dcc105e048b4dc34361bb6334dd7c3090fbb61e4e` | - |
+| ZC_Series_BuySecondary | ERG | 1256 | `b7c19054ead6ac723971cafe3ef421028ce1db92147b2a799015e9bea3270fb6` | - |
 | ZC_Series_DepositRedeem | ERG | 1645 | `e81f659714d3ef730f1293251b79ea8b95dfdc5c5809f50c52f4be1490f2aedc` | - |
 | ZC_Series_SweepSlots | ERG | 639 | `26d0b11bce46a5364b6d52b1086bd149c5f30a97d3df421f39dcb9d98d8fd607` | - |
 | ZC_Series_Refresh | ERG | 81 | `aa0b14eff80e2d487b9a14b233b32797554d56a9edb6b266654eb93d386ee211` | - |
 | ZC_Series_RefillErg | ERG | 391 | `92bb0344b620c881c1fe2d2b9453b322f556867b2c38c6a65d301d6c43673dfd` | - |
 | ZC_Series_CurvePricing | ERG | 368 | `fdf14cf82600f03f94d56cc7b9984d0b470b7cf1c4ad3d7718ac7aedb2d4dc3e` | - |
 | ZC_Series_AuctionSettlement | ERG | 764 | `faa39df8457249174792c5cb06b62ecbe0a4103b40cd2cc87c3b1f8e4a73eea1` | - |
-| ZC_Series_PoolMint | SigUSD | 1785 | `cfd41147c7776408f6664012342ec911a78ab7327b18bda285ea21d461480f78` | `e6ddd8b978a12f7568a50de48b45e32f6968d6bedf8afd149234073114a7588d` |
-| ZC_Series_PoolGuard | SigUSD | 818 | `a06f507e4f32c6bb8ba41185717b0ecb279e370dad9d6ee6c971a7f29457c0eb` | `7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0` |
-| ZC_Series_BondSlot | SigUSD | 1521 | `6b0a8e59b1b2dc30d8e88fd7aa3306b30b08f2a31160ac0f9bc1bf0018226d10` | `1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a` |
-| ZC_Series_PoolIntent | SigUSD | 476 | `7ae3e17f0347da0ae7b6686c64ec2d8b5c65b41f6a62d5bd03ec18544bbb925c` | `34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94` |
-| ZC_Series_LithosOrder | SigUSD | 2300 | `a46c16ad837a13bcb764119e53ee2af60d539068989d8972a5c7ba8130489642` | `b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9` |
-| ZC_Series_FillPrimary | SigUSD | 1179 | `d80bd948da856003ca57b10a44ac5321d656ed6e65ec18388e8dc895c02319a3` | - |
-| ZC_Series_BuySecondary | SigUSD | 1288 | `63a8289d7848580028d8a254bab3fe8f9d7efeee9582929677f264a712e3348c` | - |
+| ZC_Series_PoolMint | SigUSD | 1785 | `81259eb99c73514004871a20926bd29e9ccad9b19cf9b526659afdcb8a4ad7c9` | `e6ddd8b978a12f7568a50de48b45e32f6968d6bedf8afd149234073114a7588d` |
+| ZC_Series_PoolGuard | SigUSD | 818 | `2eb75c2207eabbf07390a8e314961bcfef348e12de73850bc06b40e5e4f4c3bf` | `7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0` |
+| ZC_Series_BondSlot | SigUSD | 1521 | `186fb7b2309ee62f2c9631ba3205951e78927bc4288e469f51a6f65d456dbfb8` | `1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a` |
+| ZC_Series_PoolIntent | SigUSD | 476 | `70c203ef5df2cbaeda4a289415c73a56793c5e327edd59f2602f7937f0d7e377` | `34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94` |
+| ZC_Series_LithosOrder | SigUSD | 2300 | `74201a4d3738c5d377e4f5e517be69adb677fda8036f00d840446669f255de1b` | `b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9` |
+| ZC_Series_FillPrimary | SigUSD | 1179 | `9e245432b1d4b4c27ef0ebbfdc6cf427da47481fb8e1f40f52eb6001e7edf15d` | - |
+| ZC_Series_BuySecondary | SigUSD | 1288 | `217fd6d68f66d1a511af28b59ce94d26cbb567bcd1c93e4f6390ab3d3e4fc4cd` | - |
 | ZC_Series_DepositRedeem | SigUSD | 1677 | `d3ccf11e30c20bbb4059dd0a07188f4faa2aa2d5ba4a6f515fd942a0d53c28ea` | - |
 | ZC_Series_SweepSlots | SigUSD | 671 | `8a202b8a5e054be8027f4385ec44c608ebf25ce17bd4ae5d49320d39d5cf3b2c` | - |
 | ZC_Series_Refresh | SigUSD | 81 | `aa0b14eff80e2d487b9a14b233b32797554d56a9edb6b266654eb93d386ee211` | - |

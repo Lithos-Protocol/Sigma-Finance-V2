@@ -207,6 +207,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     else if (bond.collateral.size > MaxCollateralTokens)
       Some(s"the bond carries ${bond.collateral.size} distinct collateral tokens (over the $MaxCollateralTokens-token " +
         "limit for Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit)")
+    else if (repeatsToken(bond.collateral)) Some("the bond's collateral lists a token twice, which the offer's policy refuses")
     else if (!primary && bond.feeReserve < o.feeReserve)
       Some(s"the bond's liquidation reserve ${Fmt.erg(bond.feeReserve)} is under the offer's ${Fmt.erg(o.feeReserve)}")
     else if (!bond.liqHash.sameElements(rule)) Some("the bond's liquidation rule is not the oracle rule the offer's policy requires")
@@ -387,7 +388,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       Seq(bytesValue(asset.getBytes), bytesValue(order.borrowerHash), longsValue(order.terms: _*),
         tokensValue(order.principalTokens), bytesValue(order.liqHash), longsValue(o.feeReserve, start, maturity)),
       Some(start.toInt))
-    val principal = UTXO(Contract(borrowerTree(order.borrowerHash, order.box)),
+    val principal = UTXO(Contract(fillBorrower(order)),
       addAmount(order.expiryFee, order.principalErg), order.principalTokens, Seq(bytesValue(order.box.id.getBytes)))
     val fee = o.fillFee(order.principal)
     val ergOut = fee + funding + o.feeReserve + (if (o.market.token.isEmpty) order.principal else order.principalErg)

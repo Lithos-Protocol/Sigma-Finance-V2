@@ -367,6 +367,9 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   def market(m: Market): MarketContracts = contracts.market(m)
   def loan(m: Market): LoanContracts = contracts.loan(m)
 
+  /** The longest borrower script an order of `m` fills for: the bond's own, so a settlement can always pay it in one box. */
+  def longestBorrower(m: Market): Int = loan(m).bond.propBytes.length
+
   val bondTemplateHash: Array[Byte] = templateHash(market(Market.Erg).bond.ergoTree)
   val orderTemplateHash: Array[Byte] = templateHash(market(Market.Erg).order.ergoTree)
   val pricedOrderTemplateHash: Array[Byte] = templateHash(market(Market.Erg).pricedOrder.ergoTree)
@@ -755,6 +758,12 @@ object StandardProtocol {
    * 4,096-byte box-size limit when a liquidated bond's proceeds are pulled into DutchAuctionVault (~2.2 KB tree).
    */
   val MaxCollateralTokens: Int = 30
+
+  /**
+   * Whether a token is listed twice. Ergo allows such a box and this client's SDK cannot sign for one, so a loan on that
+   * collateral could not be liquidated. The collateral policy refuses it too.
+   */
+  def repeatsToken(tokens: Seq[Token]): Boolean = tokens.map(_.id).distinct.size != tokens.size
 
   /** ERG beside a settlement in SigUSD alone, up to which neither a Dutch vault nor a series opens an auction for it. */
   val SpareLotErg: Long = 10000000L

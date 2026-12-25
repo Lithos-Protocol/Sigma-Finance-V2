@@ -251,6 +251,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     else if (t.maturity - late < t.minBlocks) Some(s"under ${t.minBlocks} blocks are left to maturity, the series' shortest loan")
     else if (price < t.minLoan) Some(s"the series lends at least ${Units.amount(t.minLoan, m)}, not ${Units.amount(price, m)}")
     else if (bond.collateral.size > t.maxTokens) Some(s"the bond carries ${bond.collateral.size} collateral tokens, over the series' ${t.maxTokens}")
+    else if (StandardProtocol.repeatsToken(bond.collateral)) Some("the bond's collateral lists a token twice, which the series' policy refuses")
     else if (bond.feeReserve < t.reserve)
       Some(s"the bond's liquidation reserve ${Fmt.erg(bond.feeReserve)} is under the series' ${Fmt.erg(t.reserve)}")
     else if (BigInt(p.box.value) - cost < MinBox || (!p.erg && p.cash < price))
@@ -318,7 +319,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val bondOut = UTXO(protocol.market(p.market).bond, addAmount(order.collateralErg, p.terms.reserve), Token(asset, 2L) +: order.collateral,
       Seq(bytesValue(asset.getBytes), bytesValue(order.borrowerHash), longsValue(order.terms: _*),
         tokensValue(order.principalTokens), bytesValue(order.liqHash), longsValue(p.terms.reserve, start, bond.maturity)), Some(height))
-    val principal = UTXO(Contract(borrowerTree(order.borrowerHash, order.box)), addAmount(order.expiryFee, order.principalErg),
+    val principal = UTXO(Contract(fillBorrower(order)), addAmount(order.expiryFee, order.principalErg),
       order.principalTokens, Seq(bytesValue(asset.getBytes)))
     val spend = purchaseInput(p, _.fillPrimary).withCtxVar(4.toByte, intValue(3))
     prepare(s"Lend from series $seriesId to order $orderId",
@@ -861,6 +862,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       val loans: Seq[Loan] = if (!alone(p.terms.fillFee) || now >= p.terms.maturity) Nil else
         orders.filter(o => o.market == p.market && !used(o.box.id.toString)).flatMap(o => Try[Option[Loan]] {
           val (order, bond) = seriesOrder(p, o)
+          fillBorrower(order)
           lending(o.box.id.toString, bond, order.principal, order.principalErg, primary = true, guardRefusal(order, bond, price), "--order")
         }.toOption.flatten.toSeq) ++
         asks.filter(a => a.market == p.market && a.token.amount == 1L && !used(a.box.id.toString)).flatMap(a => Try[Option[Loan]] {

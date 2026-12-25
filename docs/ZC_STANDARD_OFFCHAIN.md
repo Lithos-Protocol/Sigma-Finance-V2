@@ -355,6 +355,11 @@ profile:
 - **Counts the oracle rule as protection only when it can fire**: a ratio above 0 and an oracle age of 1 to 100,000 blocks.
   With any other value the contract never liquidates before maturity, so the client does not fill the order, shows no
   ratio, and liquidates such a bond from maturity only.
+- **Refuses a borrower script longer than the bond's own** (1,545 bytes in ERG, 1,577 in a token market), before posting an
+  order and before filling one. The order's contract refuses the fill, so posting such an order only locks the collateral
+  until the borrower cancels or it expires.
+- **Lists each collateral token once, and does not fill an order or buy a claim on a bond that repeats one.** The contracts
+  allow it outside a lend offer or series, but common wallet software cannot sign for such a box.
 - **Checks a guard before building**, so a fill or sale the guard would refuse is never sent.
 - **Gives a fixed-maturity order an expiry within half its term** by default (and at most a week),
   so a fill leaves the borrower at least half the term. It warns when a chosen expiry leaves less.

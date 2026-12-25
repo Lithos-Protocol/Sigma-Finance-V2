@@ -418,3 +418,8 @@ The pins of ERG, SigUSD and the shared contracts are unchanged, line for line.
 - `SecondReviewAppSpec`: malformed offers and orders in a batch scan, offers the client cannot serve, oracle terms the rule
   never fires on, claims on a bond with an unknown rule, the no-oracle warnings on a purchase, a series loan missing from the
   index, and a hand-made vault in a listing. Each failed on the client before its fix.
+- `ZcSecondReviewSpec`: the borrower script limit at its boundary in all twelve markets and in priced orders, why it is needed, and
+  that the most collateral a bond can hold still returns beside the longest script. The policy refuses a repeated token.
+- `ZcOrderShellSpec`: every check `Order` and `PricedOrder` share, broken alone in each. Many of `PricedOrder`'s copies could
+  be removed before without a spec failing.
+- `ZcExpressionSpec`: the policy, guards and pricing expressions run alone, so the host's checks cannot refuse in their place.

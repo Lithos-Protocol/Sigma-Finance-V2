@@ -61,6 +61,25 @@ class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
     }
   }
 
+  property("every token market's order holds the borrower's script to its own bond's length") {
+    withCtx { ctx =>
+      val s = ZcStandardSpecBase.compiled(ctx)
+      StdMarket.all.filterNot(_.hasOracle).foreach { m =>
+        withClue(s"$m: ") {
+          def fill(size: Int): Flow = {
+            val lent = Seq(Token(m.token.get, 600L))
+            val f0 = flow(ctx, TokenBond, principalAssets = lent)
+            borrowedBy(f0.copy(order = f0.order.setContract(s.loan(m).order), bond = f0.bond.setContract(s.loan(m).bond)), scriptOf(size))
+          }
+          val limit = s.loan(m).bond.propBytes.length
+          val (at, over) = (fill(limit), fill(limit + 1))
+          accepts(at.holder, standardFillTx(at))
+          rejectsAtSigning(over.holder, standardFillTx(over))
+        }
+      }
+    }
+  }
+
   for (kind <- kinds) property(s"$kind: with a longer script, a bond holding its debt could never settle; at the limit every split fits") {
     withCtx { ctx =>
       for ((name, rule, payload) <- Seq(("auction", scripts(ctx).auction, Seq.empty[Long]), ("oracle", scripts(ctx).oracle, Seq(15000L, 30L))))
@@ -84,9 +103,15 @@ class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
           // At the limit: the most tokens a bond can hold, and the borrower's box is still smaller than the bond.
           val script = scriptOf(bondOf(ctx, kind).propBytes.length)
           val most = (1 to 100).takeWhile(n => bytesOf(bondWith(script, n)._1.bond, ctx) <= MaxBox).last
-          val (g, _, _, largest) = bondWith(script, most)
+          val (g, held, paid, largest) = bondWith(script, most)
           most should be > 30
-          bytesOf(largest, ctx) should be < bytesOf(g.bond, ctx)
+          // A node also wants 360 nanoERG a byte. Whoever settles may add it: the rule sets only the least the borrower gets.
+          val valued = largest.setValue(math.max(largest.value, 360L * MaxBox))
+          bytesOf(valued, ctx) should be < bytesOf(g.bond, ctx)
+          valued.value should be >= 360L * bytesOf(valued, ctx)
+          accepts(executor(ctx), settleTx(g, held, g.maturity.toInt, paid, Some(valued)))
+          // The order that carries this much fits its own box too.
+          bytesOf(g.order, ctx) should be <= MaxBox
         }
     }
   }

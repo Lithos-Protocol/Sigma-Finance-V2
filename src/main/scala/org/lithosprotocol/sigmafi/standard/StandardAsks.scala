@@ -254,6 +254,8 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     // An order takes any liquidation rule, so a genuine bond may name one that gives its collateral to anybody.
     live.filter(b => protocol.ruleOf(b.liqHash).isEmpty).foreach(b => fail(s"bond ${b.asset} names a liquidation expression this client " +
       "does not know, which may leave its holder with nothing. This client does not buy a claim on it"))
+    live.filter(b => repeatsToken(b.collateral)).foreach(b => fail(s"bond ${b.asset}'s collateral lists a token twice, which this client " +
+      "cannot sign for, so it could not settle or claim it. This client does not buy a claim on it"))
     val coverNotes = live.toSeq.flatMap(b => noOracleNotes(b.market, borrowing = false)) ++ live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
       s"Liquidate it instead (`liquidate ${b.box.id}`): its holder, the seller, then claims all the collateral"))
     val (paid, bond) = askPrice(ask, n)

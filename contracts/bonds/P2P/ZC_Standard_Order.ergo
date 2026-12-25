@@ -65,6 +65,9 @@
     //   nanoERG + lender fee reserve bond R9(0), funded by the lender above the collateral.
     // OUTPUTS(2): principal + expiry-fee refund, at the borrower script, R4 = SELF.id. The tag
     //   prevents another input's refund, collateral return or sale payout from paying this claim.
+    //   The borrower script may be no longer than the bond's own. A default returns collateral to it, and
+    //   when the collateral covers the debt that return is the only settlement: a script too long to fit
+    //   in one box with the collateral would lock the bond for good.
     //
     // START AND MATURITY
     // Bond R9(1), the start height, must lie in [HEIGHT - 8, HEIGHT]: a script cannot pin HEIGHT
@@ -172,8 +175,11 @@
                     else borrower(3) >= 30L && maturity == start + borrower(3)
                 )
 
+                // A default returns collateral to this script. A script no longer than the bond's leaves room in a
+                // 4096-byte box for everything the bond can hold; a longer one could make that return impossible.
                 val principalPaid =
                     blake2b256(principal.propositionBytes) == borrowerHash &&
+                    principal.propositionBytes.size <= bond.propositionBytes.size &&
                     principal.value >= expiryFee && principal.value - expiryFee >= borrower(1) &&
                     principal.tokens == principalTokens &&
                     principal.R4[Coll[Byte]].get == SELF.id

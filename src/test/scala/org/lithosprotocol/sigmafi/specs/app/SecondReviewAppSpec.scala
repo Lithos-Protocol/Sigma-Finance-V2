@@ -4,9 +4,10 @@ package specs.app
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.app.Protocol._
-import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 import org.lithosprotocol.sigmafi.standard._
 import org.scalatest.propspec.AnyPropSpec
+import sigma.ast.{BoolToSigmaProp, ByteArrayConstant, EQ, ErgoTree}
 
 /** Regressions from the second review (2026-12-25): boxes strangers post that the client must read as the contracts do. */
 class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
@@ -72,6 +73,60 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
           w.runBatch().map(_._2) shouldBe Seq(true)
         }
       }
+    }
+  }
+
+  // ═══ LOANS NOBODY COULD SETTLE ════════════════════════════════════════════
+
+  property("an order whose collateral repeats a token is not filled by hand, by an offer or by a batch, nor its bond's claim bought") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val twice = Seq(Token(SigUsd, 60L), Token(SigUsd, 60L))
+      val order = w.cli(borrower(ctx), orderLine(w)).head
+      w.chain.unspent.remove(order.id.toString)
+      val bad = w.seedFrom(borrower(ctx), order.toUTXO.setTokens(twice: _*))
+      val offer = w.cli(other(ctx), offerLine).head
+      w.no(lender(ctx), s"fill-order ${bad.id}") should include("lists a token twice")
+      w.no(executor(ctx), s"match-offer ${offer.id} --order ${bad.id}") should include("lists a token twice")
+      w.works shouldBe empty
+
+      val live = protocol.asBond(w.cli(lender(ctx), s"fill-order ${w.cli(borrower(ctx), orderLine(w)).head.id}")(1)).get
+      w.chain.unspent.remove(live.box.id.toString)
+      val odd = protocol.asBond(w.seedFrom(borrower(ctx), live.box.toUTXO.setTokens(live.box.tokens.head +: twice: _*))).get
+      val ask = w.cli(lender(ctx), s"sell ${live.asset} --amount 1 --price 1").head
+      w.no(other(ctx), s"buy ${ask.id}") should include("lists a token twice")
+      w.no(executor(ctx), s"match-offer ${offer.id} --ask ${ask.id}") should include("lists a token twice")
+      val pool = w.pool(open(w, Scene(Market.Erg)))
+      w.as(executor(ctx)).purchaseRefusal(pool, odd.copy(maturity = pool.terms.maturity), erg("5"), 0L, primary = false,
+        w.as(executor(ctx)).oracle()).get should include("lists a token twice")
+      w.no(borrower(ctx), orderLine(w) + s" --collateral-token $SigUsd:5 --collateral-token $SigUsd:5") should include("list each collateral token once")
+    }
+  }
+
+  property("an order whose borrower's script is longer than the bond's is not filled, and neither an offer nor a series waits on it") {
+    withCtx { ctx =>
+      val limit = protocol.longestBorrower(Market.Erg)
+      (limit, protocol.longestBorrower(Market.Lit)) shouldBe ((1545, 1577))
+      def script(size: Int): Contract = {
+        def of(pad: Int) = Contract(ErgoTree.fromProposition(ErgoTree.defaultHeaderWithVersion(0),
+          BoolToSigmaProp(EQ(ByteArrayConstant(Array.fill(pad)(7.toByte)), ByteArrayConstant(Array[Byte](1))))))
+        of(size - (of(1000).propBytes.length - 1000))
+      }
+      val w = funded(ctx)
+      val s = Scene(Market.Erg)
+      val id = open(w, s)
+      val order = w.cli(borrower(ctx), s.order(5, "5.15", 9, w.pool(id).terms.maturity)).head
+      w.works shouldBe Seq(s"lend-series $id --order ${order.id}")
+      val offer = w.cli(other(ctx), offerLine).head
+      w.chain.unspent.remove(order.id.toString)
+      def posted(size: Int): InputUTXO = w.seedDisclosing(borrower(ctx), order.toUTXO.withRegNum(6, bytesValue(hashOf(script(size).ergoTree))), script(size))
+      val long = posted(limit + 1)
+      Seq(s"fill-order ${long.id}" -> lender(ctx), s"match-offer ${offer.id} --order ${long.id}" -> executor(ctx),
+        s"lend-series $id --order ${long.id}" -> executor(ctx)).foreach { case (line, who) =>
+        w.no(who, line) should include(s"${limit + 1} bytes, over the $limit")
+      }
+      w.works shouldBe empty
+      w.cli(lender(ctx), s"fill-order ${posted(limit).id}")
     }
   }
 
