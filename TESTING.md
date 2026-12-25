@@ -427,3 +427,23 @@ The pins of ERG, SigUSD and the shared contracts are unchanged, line for line.
 
 Every operand of every `&&` and `||` in the ZC and series contracts was removed in turn, 1,748 variants. The new specs came from what
 survived. 458 still do: most are bounds or conditions another one implies, and they were not proven so one by one. All 1,010 tests pass.
+
+## Series checks, each alone (2026-12-25)
+
+The second review left 92 conditions in five series contracts that could be removed without a spec failing. Another contract, or
+the wallet that balances a transaction, refused the same case first.
+
+- `SeriesChecksSpec` runs the mint, the intent and the pool's purchase, deposit and redemption alone: once on a transaction the
+  script accepts, then with one thing wrong. Purchases use a series whose policy and pricing rule accept everything.
+- `SeriesLithosOrderSpec` does the same for the protected order: its lead, its successor, a swept slot's proof, the beacon, the
+  config and the producer's box.
+
+Each of the 92 was removed again. 80 now make a spec fail. The other 12 cannot matter, since another line of the same script, or
+the pool's guard, already refuses the case:
+
+| Contract | Conditions |
+|---|---|
+| `PoolMint` | `terms.size >= 27`, `shares >= 1`, the request is input 0, the slot token is not the currency |
+| `BuySecondary` | the ask is not the pool, `rate > 0`, the pool has three tokens |
+| `DepositRedeem` | `delta < supply`, `closed` in the last line |
+| `LithosOrder` | `size >= 0`, `slots.size == size`, `shares > 0` |

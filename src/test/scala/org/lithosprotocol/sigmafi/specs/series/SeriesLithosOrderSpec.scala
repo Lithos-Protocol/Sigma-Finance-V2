@@ -148,7 +148,7 @@ class SeriesLithosOrderSpec extends SeriesSuite {
     def fill(orders: Seq[InputUTXO], in: InputUTXO = pool, proof: Array[Byte] = null, ps: Seq[Loan] = Nil,
              height: Int = h, extra: Long = 0L, bump: Long = 0L, tag: Boolean = true, short: Long = 0L,
              data: Seq[InputUTXO] = Nil, vars: Seq[(Byte, Int)] = Nil,
-             runner: ErgoProver = w.runner): UnsignedTransaction = {
+             runner: ErgoProver = w.runner, wallet: InputUTXO => InputUTXO = identity): UnsignedTransaction = {
       val units = orders.map(o => share(in, o, height) + bump)
       val amount = orders.map(value).sum + extra
       val sum = units.sum + (if (extra > 0) w.sharesFor(in, extra, height) else 0L)
@@ -164,7 +164,7 @@ class SeriesLithosOrderSpec extends SeriesSuite {
       val first = vars.foldLeft(proven) { case (o, (k, v)) => o.withCtxVar(k, ErgoValue.of(v)) }
       val more = if (extra > 0) Seq(UTXO(contractOf(runner), minBox, Seq(Token(in.tokens.head.id, sum - units.sum)))) else Nil
       buildAt(ctx, height, Seq(at(op(in, w.c.depositRedeem), 4, 0).withCtxVar(5, ErgoValue.of(height)), first) ++ orders.tail.map(lead(_, 1, 1)) :+
-        funding(ctx, runner, 41, slack, w.currency(extra)), (next +: outs) ++ more, runner.getAddress,
+        wallet(funding(ctx, runner, 41, slack, w.currency(extra))), (next +: outs) ++ more, runner.getAddress,
         dataInputs = ps.map(_.slot) ++ ps.map(_.bond) ++ data)
     }
 
@@ -418,6 +418,102 @@ class SeriesLithosOrderSpec extends SeriesSuite {
         rejectsAtSigning(s.w.runner, refund(s.h + 99))
         rejectsAtSigning(s.w.runner, refund(s.h + 100, refundFee + 1))
         rejectsAtSigning(s.w.runner, refund(s.h + 100, tag = Array.fill[Byte](32)(3)))
+      }
+    }
+  }
+
+  // ═══ EACH CHECK ALONE ═════════════════════════════════════════════════════
+
+  private def yes(what: String, tx: UnsignedTransaction, input: Int = 1): Unit = withClue(s"$what: ")(scriptAllows(tx, input) shouldBe true)
+  private def no(what: String, tx: UnsignedTransaction, input: Int = 1): Unit = withClue(s"$what: ")(scriptAllows(tx, input) shouldBe false)
+
+  for (kind <- kinds) {
+    property(s"$kind checking loans: what an order demands of the step, of its lead and of its own successor") {
+      withCtx { ctx =>
+        val s = Scene(ctx, kind, 3)
+        val last = s.positions.last.asset.getBytes
+        val done = Seq(s.h.toLong, 3L, 0L)
+        val (good, mine) = (s.order(), s.order(index = 2))
+        def step(lead: InputUTXO = good, op: Int = 0, first: Int = 0, follower: UTXO => UTXO = identity): UnsignedTransaction =
+          buildAt(ctx, s.h, Seq(
+            lead.withCtxVar(0, ErgoValue.of(op.toByte)).withCtxVar(1, ErgoValue.of(first)).withCtxVar(2, ErgoValue.of(3)),
+            mine.withCtxVar(0, ErgoValue.of(op.toByte)).withCtxVar(1, ErgoValue.of(0)), funding(ctx, s.w.runner, 40)),
+            Seq(s.advanced(lead, last, done), follower(s.advanced(mine, last, done))), s.w.runner.getAddress,
+            dataInputs = s.positions.map(_.slot) ++ s.positions.map(_.bond))
+        yes("the lead", step(), 0)
+        yes("the follower", step())
+        no("an unknown operation", step(op = 4), 0)
+        no("a follower of an unknown operation", step(op = 4))
+        // Once it follows a pool, an order counts no more loans: the pool has moved on.
+        no("an order already linked to a pool", step(lead = s.order(progress = Seq(s.h, 0, 1))), 0)
+        no("a lead that follows another", step(first = 1))
+        no("a lead with another count", step(lead = s.order(progress = Seq(s.h, 1, 0))))
+        no("a last loan other than the lead's", step(follower = _.withRegNum(7, bytesValue(Array.fill[Byte](32)(1)))))
+        no("a count other than the lead's", step(follower = _.withRegNum(8, longsValue(s.h, 2L, 0L))))
+        if (!s.w.erg) {
+          def refund(tokens: Seq[Token]) = buildAt(ctx, s.h + 100, Seq(good.withCtxVar(0, ErgoValue.of(2.toByte)), funding(ctx, s.w.runner, 9)),
+            Seq(UTXO(contractOf(s.owner), good.value - refundFee, tokens, Seq(bytesValue(good.id.getBytes)))), s.w.runner.getAddress)
+          yes("refunded", refund(good.tokens), 0)
+          no("refunded short of currency", refund(Seq(good.tokens.head - 1L)), 0)
+        }
+      }
+    }
+
+    property(s"$kind orders linked to a pool fill together only when one transaction linked them") {
+      withCtx { ctx =>
+        val s = Scene(ctx, kind, 0)
+        def fill(linked: Long, tx: String) = s.fill(Seq(s.order(progress = Seq(s.h, 0, linked)),
+          s.order(progress = Seq(s.h, 0, linked), index = 2, txId = tx)))
+        yes("linked together", fill(1L, "a4" * 32), 2)
+        no("linked by another transaction", fill(1L, "a7" * 32), 2)
+        yes("not linked, from two transactions", fill(0L, "a7" * 32), 2)
+      }
+    }
+
+    property(s"$kind joining a sweep: the pool is genuine, and it and every settled loan stood in the parent block") {
+      def cashSlot(s: Scene): InputUTXO =
+        inputAt(s.w.settled(Cash, s.face, s.face, marker = otherBondAsset).setCreationHeight(s.w.h), s.ctx, 9, "a8" * 32)
+      def fake(s: Scene): InputUTXO = inputAt(s.pool.toUTXO.setContract(otherTree(s.ctx)), s.ctx, 3, "a9" * 32)
+      run(kind, 0, s => Seq(s.pool, cashSlot(s), fake(s))) { (s, u) =>
+        val o = s.order()
+        // The order alone is run, so nothing here has to be a real sweep.
+        def join(proved: Seq[ErgoId], slots: Seq[InputUTXO] = Nil, pool: InputUTXO = s.pool, counted: Long = 0L) =
+          buildAt(s.ctx, s.h, Seq(pool, o.withCtxVar(0, ErgoValue.of(3.toByte)).withCtxVar(1, ErgoValue.of(1))
+            .withCtxVar(3, bytesValue(if (proved.isEmpty) Array[Byte](0) else u.prove(proved)))) ++ slots :+ funding(s.ctx, s.w.runner, 42),
+            Seq(UTXO(contractOf(s.w.runner), minBox), s.advanced(o, Array.emptyByteArray, Seq(s.h, counted, 1))), s.w.runner.getAddress)
+        yes("the pool proved", join(Seq(s.pool.id)))
+        // Even a pool with no loans: only a fill may skip the proof.
+        no("nothing proved", join(Nil))
+        no("a pool under another script", join(Seq(fake(s).id), pool = fake(s)))
+        no("a count it never made", join(Seq(s.pool.id), counted = 1L))
+        val slot = cashSlot(s)
+        yes("a cash slot proved with the pool", join(Seq(slot.id, s.pool.id), Seq(slot)))
+        no("a cash slot left unproved", join(Seq(s.pool.id), Seq(slot)))
+      }
+    }
+
+    property(s"$kind Lithos mode: the beacon, the config and the producer's consent are each the order's own check") {
+      withCtx { ctx =>
+        val producer = other(ctx)
+        val vars = Seq(4.toByte -> 0, 5.toByte -> 1, 6.toByte -> 2)
+        val s = Scene(ctx, kind, 0)
+        val Seq(beacon, config, holding) = s.block(producer)
+        def tx(b: InputUTXO = beacon, c: InputUTXO = config) =
+          s.fill(Seq(s.order(mode = 1L)), data = Seq(b, c, holding), vars = vars, runner = producer)
+        def other1(box: InputUTXO, edit: UTXO => UTXO, index: Int, txId: String) = inputAt(edit(box.toUTXO), ctx, index, txId)
+        yes("this block", tx())
+        no("a beacon under another script", tx(b = other1(beacon, _.setContract(otherTree(ctx)).setCreationHeight(s.h), 5, "b1" * 32)))
+        no("a beacon of an earlier height", tx(b = other1(beacon, _.setCreationHeight(s.h - 1), 5, "b1" * 32)))
+        no("a config without its NFT", tx(c = other1(config, _.setTokens(Token(otherBondAsset, 1L)), 0, "b2" * 32)))
+
+        // A box at the producer's script proves consent only while the node must run that script.
+        val age = 1051200
+        val old = Scene(ctx, kind, 0, later = age + 1000)
+        def recent(b: InputUTXO, blocks: Int, i: Int): InputUTXO = inputAt(b.toUTXO.setCreationHeight(old.h - blocks), ctx, i, "a6" * 32)
+        def consent(blocks: Int) = old.fill(Seq(recent(old.order(mode = 1L), 10, 1)), in = recent(old.pool, 10, 3),
+          data = old.block(producer), vars = vars, runner = producer, wallet = recent(_, blocks, 41))
+        yes("a producer's box under the age", consent(age - 1))
+        no("a producer's box at the age", consent(age))
       }
     }
   }
