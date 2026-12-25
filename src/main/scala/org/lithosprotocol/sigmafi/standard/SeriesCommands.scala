@@ -109,6 +109,7 @@ object SeriesCommands {
   private def create(app: StandardApp, a: Args): Unit = {
     if (a.positional.nonEmpty) throw CliError("create-series takes only options")
     val m = ExchangeCommands.market(a)
+    app.series.market(m) // Refuses a market without an oracle.
     val now = app.height.toLong
     val maturity = schedule(a, app.height) match {
       case FixedMaturity(h) => if (a.flag("exact-maturity")) h else StandardProtocol.snapMaturity(h, now)

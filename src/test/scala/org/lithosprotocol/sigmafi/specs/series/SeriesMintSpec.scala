@@ -24,7 +24,7 @@ class SeriesMintSpec extends SeriesSuite {
           info(s"${e.label}: ${if (e.expression) e.contract.valueBytes.length else e.contract.propBytes.length} bytes")
         }
       }
-      Market.all.foreach { m =>
+      Market.withOracle.foreach { m =>
         val c = set.market(m)
         c.entries.zip(set.market(Market.Erg).entries).foreach { case ((_, a), (_, b)) =>
           a.ergoTree.template.toSeq shouldBe b.ergoTree.template.toSeq

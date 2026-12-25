@@ -142,7 +142,7 @@ trait StandardShares extends AppBase { self: StandardApp =>
           "Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit)")
       }
     }
-    val script = if (t.auction.isDefined) protocol.market(market).dutchMint else protocol.contracts.fractionalMint
+    val script = if (t.auction.isDefined) protocol.loan(market).dutchMint else protocol.contracts.fractionalMint
     // zcs1 names the bond in the shares' metadata when the writer knows it, as here.
     val standard = StandardMetadata.shares(market, t.auction, bondFacts(asset))
     val metadata = t.metadata(standard)

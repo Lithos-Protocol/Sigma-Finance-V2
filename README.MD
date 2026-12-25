@@ -36,7 +36,7 @@ How it works, in brief:
 - An owner consents by spending one of their own boxes, which must be under four years old. Past that age a box can be
   taken for storage rent without its script running, so it no longer proves who spent it. An order that vouches for a
   bond asset has the same limit.
-- Each market (ERG, SigUSD, ...) has one address per contract, and all markets share one template
+- Each market (ERG, SigUSD, RSN, LIT, ...) has one address per contract, and all markets share one template
   hash, so the Ergo indexed node lists them directly.
 - Nobody has to come back online: mints, pulls, liquidations and expiry refunds are run by anyone for
   a fee the user committed when posting, and anyone refreshes a bond or vault older than two years for
@@ -105,7 +105,8 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
 `src/main/resources/zc-standard/contracts.tsv`, never from a fresh compile.
 - Look around: `info`, `orders`, `bonds` (oracle ratios, recollateralize timing, and whether each bond
   asset was really minted by a standard order), `claims`
-- Borrower: `create-order` (ERG or SigUSD market; maturity or oracle-ratio liquidation; a fixed
+- Borrower: `create-order` (`--market ERG`, `SigUSD`, or one of ten tokens without a price oracle, listed
+  below; maturity or oracle-ratio liquidation; a fixed
   maturity at least 21,600 blocks out snaps to the grid unless `--exact-maturity`; any order
   (maturity or oracle liquidation) accepts optional `--yield <percent> [--end-yield <percent>]` to
   create a `PricedOrder` that prices principal at a simple yield, moving in a straight line to
@@ -128,6 +129,11 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
   order to its borrower for its expiry fee, `refresh`, which re-creates bonds and vaults more than two
   years old for up to 0.01 ERG each, and `pack`, which refunds expired orders, offers, asks and lots,
   liquidates bonds and refreshes old ones in one transaction with one miner fee
+- Markets without a price oracle: RSN, LIT, CYPX, SigRSV, rsBTC, rsFIRO, rsADA, HNS, MEOW and QUACKS. They have
+  borrow orders at a fixed repayment, maturity liquidation, Selective and Dutch
+  shares whose vaults auction for the token, and resale at a fixed price in the
+  token, ERG or SigUSD. Lend offers, series, the oracle rule, guards and yields are refused
+  ([rules](./docs/ZC_STANDARD_OFFCHAIN.md#markets-without-a-price-oracle-required))
 - Wraps: `wraps`, `wrap <token id>` (a capability token, such as a LithosDex position's owner NFT, goes
   into a vault for a receipt; put the receipt, never the raw token, into orders and asks), `mint-wrap`
   (anyone, for the mint fee), `cancel-wrap`, `unwrap`

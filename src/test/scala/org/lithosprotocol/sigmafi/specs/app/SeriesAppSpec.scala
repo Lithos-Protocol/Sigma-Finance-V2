@@ -13,7 +13,7 @@ import org.scalatest.propspec.AnyPropSpec
 class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
   import SeriesProtocol._
 
-  for (m <- Market.all; lag <- Seq(0, 3)) {
+  for (m <- Market.withOracle; lag <- Seq(0, 3)) {
     val s = Scene(m)
     val timing = if (lag == 0) "" else s" (each transaction lands $lag blocks late)"
 
@@ -167,7 +167,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     }
   }
 
-  for (m <- Market.all) property(s"$m a series refuses a bond whose liquidation reserve is under its own, by hand and in a batch") {
+  for (m <- Market.withOracle) property(s"$m a series refuses a bond whose liquidation reserve is under its own, by hand and in a batch") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(m)
@@ -244,7 +244,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     withCtx { ctx =>
       val w = funded(ctx)
       val (e, o) = (executor(ctx), other(ctx))
-      for (m <- Market.all) {
+      for (m <- Market.withOracle) {
         val s = Scene(m)
         val id = open(w, s)
         val second = open(w, s)
@@ -454,7 +454,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
   }
 
   /** Reads names as a wallet does: from R4 to R6 of the first output that holds the new token. */
-  for (m <- Market.all) property(s"$m series: every token it issues has an EIP-4 name, description and decimals") {
+  for (m <- Market.withOracle) property(s"$m series: every token it issues has an EIP-4 name, description and decimals") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(m)
@@ -539,7 +539,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     }
   }
 
-  for (m <- Market.all) property(s"$m a lot under an unknown settlement rule: not for sale here until the contract's last resort, then swept") {
+  for (m <- Market.withOracle) property(s"$m a lot under an unknown settlement rule: not for sale here until the contract's last resort, then swept") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(m)

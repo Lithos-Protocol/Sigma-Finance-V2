@@ -49,9 +49,18 @@ object StandardCommands {
 
   private def loan(a: Args, app: StandardApp): StdLoan = {
     if (a.opt("principal-token").isDefined)
-      throw CliError("a ZC Standard loan is lent in its market's asset: use --market SigUSD --principal <amount>")
+      throw CliError("a ZC Standard loan is lent in its market's asset: use --market <name> --principal <amount>")
     val market = a.opt("market").map(n => Market.named(n).getOrElse(
       throw CliError(s"unknown market $n; known: ${Market.all.mkString(", ")}"))).getOrElse(Market.Erg)
+    if (!market.hasOracle) {
+      if (a.opt("liquidation").exists(_.toLowerCase != "maturity") ||
+        Seq("ratio", "oracle-age", "fill-ratio").exists(a.opt(_).isDefined) || a.flag("no-fill-guard") || a.flag("allow-liquidatable"))
+        throw CliError(s"no oracle prices $market, so a loan in it can only be liquidated from maturity: --liquidation oracle, " +
+          "--ratio, --oracle-age, --fill-ratio, --no-fill-guard and --allow-liquidatable do not apply")
+      if (Seq("yield", "curve", "window", "end-yield", "end-height", "end-in").exists(a.opt(_).isDefined))
+        throw CliError(s"a loan in $market has a fixed principal and repayment: give --maturity, --term or --duration, and no " +
+          "--yield, --curve, --window or --end-*")
+    }
     // zcs1: a fixed maturity snaps to the 21,600-block grid unless --exact-maturity keeps it.
     val asked = SigmaFiCli.schedule(a, app.height)
     val schedule = asked match {
@@ -144,16 +153,16 @@ object StandardCommands {
     }
     show("BondVault", c.vault)
     Market.all.foreach { m =>
-      show(s"Bond ($m)", c.market(m).bond)
-      show(s"Order ($m)", c.market(m).order)
-      show(s"PricedOrder ($m)", c.market(m).pricedOrder)
+      show(s"Bond ($m)", c.loan(m).bond)
+      show(s"Order ($m)", c.loan(m).order)
+      if (m.hasOracle) show(s"PricedOrder ($m)", c.market(m).pricedOrder)
     }
     println(s"Bond template hash:  ${Base16.encode(app.protocol.bondTemplateHash)}")
     println(s"Order template hash: ${Base16.encode(app.protocol.orderTemplateHash)}")
     println(s"PricedOrder template hash: ${Base16.encode(app.protocol.pricedOrderTemplateHash)}")
     app.protocol.rules.foreach(r => println(s"Liquidation ${r.name}: ${Base16.encode(r.expression.hashedValueBytes)}"))
     println("Every pinned tree, with addresses: docs/ZC_STANDARD_REFERENCE.md")
-    Market.all.foreach { m =>
+    Market.withOracle.foreach { m =>
       show(s"Series pool ($m)", app.series.market(m).guard)
       show(s"Series mint ($m)", app.series.market(m).mint)
     }
@@ -188,7 +197,7 @@ object StandardCommands {
         case None => s"height ${o.terms(3)} (${o.terms(3) - app.height} blocks from now)"
       }))
       println(s"  collateral:  ${Fmt.contents(o.collateralErg, o.collateral)}")
-      println(s"  liquidation: ${app.protocol.ruleOf(o.liqHash).fold(app.protocol.ruleName(o.liqHash))(app.describeRule(_, o.payload))}")
+      println(s"  liquidation: ${app.protocol.ruleOf(o.liqHash).fold(app.protocol.ruleName(o.liqHash))(app.describeRule(_, o.payload, m))}")
       o.guardHash.foreach { h =>
         println("  fill guard:  " + (if (!app.protocol.isFillGuard(h, m)) "UNKNOWN: this client cannot fill it"
           else o.fillRatio.fold("MALFORMED: no fill can pass it")(f => s"fills only at ${Units.percent(f)} cover or more")))
@@ -225,9 +234,9 @@ object StandardCommands {
       println(s"  principal:   ${Units.amount(b.principal, m)}; started at height ${b.start}")
       println(s"  collateral:  ${Fmt.contents(b.collateralErg, b.collateral)}; lender fee reserve ${Fmt.erg(b.feeReserve)}")
       val rule = app.protocol.ruleOf(b.liqHash)
-      println(s"  liquidation: ${rule.fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload))}")
+      println(s"  liquidation: ${rule.fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload, m))}")
       (rule, oracle) match {
-        case (Some(OracleRatio(_)), Some(o)) =>
+        case (Some(OracleRatio(_)), Some(o)) if m.hasOracle =>
           println(s"  ratio now:   ${app.protocol.ratioBps(b, o.price).fold("?")(Units.percent)} at the oracle price from " +
             s"height ${o.created}" + (if (oracleBelow(b)) " (BELOW its ratio: liquidatable)" else ""))
         case _ =>

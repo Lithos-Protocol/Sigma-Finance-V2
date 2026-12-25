@@ -61,11 +61,14 @@ object SigmaFiCli {
       |  create-order --principal <amount> --repayment <amount> --collateral-erg <ERG>
       |               (--maturity <height> | --term <blocks> | --duration <blocks> |
       |                --window <min blocks>:<max blocks>) [--exact-maturity]
-      |               [--market ERG|SigUSD] [--collateral-token <token id>:<n> ...]
+      |               [--market <name>] [--collateral-token <token id>:<n> ...]
       |               [--liquidation maturity|oracle] [--ratio <percent>] [--oracle-age <blocks>]
       |               [--fill-ratio <percent> | --no-fill-guard] [--allow-liquidatable]
       |               [--auction-opening <percent>] [--expires-in <blocks>] [--expiry-fee <ERG>]
-      |      Amounts are in the market's unit (ERG, or SigUSD with 2 decimals); a loan is lent and repaid in
+      |      Markets: ${org.lithosprotocol.sigmafi.standard.Market.all.mkString(", ")}.
+      |      Those after SigUSD have no price oracle: a loan in one has a fixed principal and repayment and
+      |      is liquidated from maturity only, so --liquidation oracle, the fill guard, --yield, --curve and
+      |      --window do not apply. Amounts are in the market's own unit; a loan is lent and repaid in
       |      that one asset. A --maturity or --term at least 21600 blocks (about 30 days) out snaps to the
       |      nearest multiple of 21600, so bonds maturing the same month share one height; nearer ones and
       |      --exact-maturity keep the height. --duration makes an on-close order: the bond matures that many
@@ -133,7 +136,7 @@ object SigmaFiCli {
       |      --vault selective (the default) auctions a liquidated bond's collateral only if some item holds
       |      fewer than 100 raw units (an NFT, or a token too thin to split); otherwise holders are paid in kind.
       |      --vault dutch always auctions it, unless it is all in the repayment asset, with at most 0.01 ERG
-      |      beside SigUSD. The auction falls from --auction-opening to --auction-floor
+      |      beside a token loan's own token. The auction falls from --auction-opening to --auction-floor
       |      percent of the repayment (both yours to choose) over --auction-length blocks (default 720), then
       |      holds at the floor until --auction-expiry blocks after it opened (default 2160); only then can
       |      holders take an unsold lot in kind. If the vault already holds the floor, a thin lot is sold in an
@@ -163,7 +166,7 @@ object SigmaFiCli {
       |
       |  Asks (sell any token, paid in a market's asset):
       |  asks [--mine]
-      |  sell <token id> --amount <n> [--market ERG|SigUSD] (--price <total> | --yield <percent>
+      |  sell <token id> --amount <n> [--market <name>] (--price <total> | --yield <percent>
       |               [--end-yield <percent>] [--end-height <h> | --end-in <blocks>] [--price <floor total>])
       |               [--min-fill <n>] [--expires-in <blocks>] [--refund-fee <ERG>]
       |               [--min-cover <percent> [--oracle-age <blocks>]]
@@ -171,6 +174,7 @@ object SigmaFiCli {
       |      262800 blocks, fees excluded. With --end-yield it moves in a straight line from --yield now to
       |      --end-yield at the end (default: the ask's expiry). With --yield, --price is an optional floor for
       |      the total amount.
+      |      A claim on a loan in a market without a price oracle sells at a fixed --price only, in any market.
       |      Shares' --min-fill defaults to the least lot that claims a raw unit of the repayment.
       |      --min-cover adds a sale guard to a bond unit or its shares, at either price: the ask sells only
       |      while the bond's collateral is worth at least that share of its repayment at an oracle price at

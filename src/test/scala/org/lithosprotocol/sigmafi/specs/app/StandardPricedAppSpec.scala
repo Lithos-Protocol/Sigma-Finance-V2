@@ -58,7 +58,7 @@ class StandardPricedAppSpec extends AnyPropSpec with StandardSpecSupport with Lo
     }
   }
 
-  for (m <- Market.all; moving <- Seq(true, false); viaOffer <- Seq(true, false)) {
+  for (m <- Market.withOracle; moving <- Seq(true, false); viaOffer <- Seq(true, false)) {
     property(s"$m ${if (moving) "rising" else "fixed"} yield PricedOrder fills ${if (viaOffer) "from an offer" else "from a wallet"}, then resells through a guarded yield ask") {
       withCtx { ctx =>
         val w = new World(ctx)

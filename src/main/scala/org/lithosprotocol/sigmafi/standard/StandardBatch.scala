@@ -94,7 +94,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
 
   /** The oracle price an early liquidation of `b` reads: None from maturity on, or when the bond has no oracle terms. */
   private def liquidationOracle(b: StdBond): Option[OracleState] = protocol.ruleOf(b.liqHash) match {
-    case Some(OracleRatio(_)) if height.toLong < b.maturity && b.payload.size >= 2 =>
+    case Some(OracleRatio(_)) if b.market.hasOracle && height.toLong < b.maturity && b.payload.size >= 2 =>
       val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
       if (height.toLong + 1L - price.created > b.payload(1))
         fail(s"the oracle price is from height ${price.created}, older than bond ${b.box.id} accepts (${b.payload(1)} blocks)")

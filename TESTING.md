@@ -396,3 +396,17 @@ balance a box that lists a token twice, though the node allows it, and it cannot
 
 Each new condition was removed or shifted by one, 36 variants. A spec fails for all but one: `!paysERG` in the Dutch
 vault's lot test is redundant, since an ERG vault with no token for sale has nothing thin. All 895 tests pass.
+
+## Token markets without an oracle (2026-12-25)
+
+- `ZcTokenMarketSpec`: the ten token ids and decimals, written out again; what each of the 40 new trees pins, and the templates
+  they share with SigUSD. In every market an order takes no other token or bond, a bond is repaid in no other token, and an
+  ask is paid in no other token. A share mint takes only its own market's bond, at that bond's repayment, and makes only a
+  vault that auctions for its token.
+- `TokenMarketAppSpec`: the CLI end to end. Order, fill, repayment and claim in all ten markets. In SigRSV (no decimals) and LIT
+  (nine): on-close and expired orders, the maturity auction, splits and unsold collateral, resale for the token, ERG and
+  SigUSD, shares sold in part, Selective and Dutch vaults (auctioned, repaid, already in the token, unsold), the warnings, and a refusal by name of everything that needs an oracle.
+- The same suite makes orders and a bond by hand on the oracle rule. The client prices neither as SigUSD, and the contract
+  refuses an early liquidation even with a fresh oracle.
+
+The pins of ERG, SigUSD and the shared contracts are unchanged, line for line.

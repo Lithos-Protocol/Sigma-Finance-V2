@@ -37,7 +37,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
       else s"--collateral-erg 1 --collateral-token $SigUsd:100000 --collateral-token $collateralToken:50"
   }
 
-  for (m <- Market.all) property(s"$m maturity: the collateral is sold for a falling price, the lender claims 105% and the borrower gets the rest") {
+  for (m <- Market.withOracle) property(s"$m maturity: the collateral is sold for a falling price, the lender claims 105% and the borrower gets the rest") {
     withCtx { ctx =>
       val w = funded(ctx)
       val loan = Loan(m)
@@ -72,7 +72,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
-  for (m <- Market.all) property(s"$m maturity: unsold after 1440 blocks, a batcher sends all the collateral to the lender") {
+  for (m <- Market.withOracle) property(s"$m maturity: unsold after 1440 blocks, a batcher sends all the collateral to the lender") {
     withCtx { ctx =>
       val w = funded(ctx)
       val loan = Loan(m)
@@ -89,7 +89,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
-  for (m <- Market.all) property(s"$m maturity: collateral holding enough of the currency is split at once by a batcher") {
+  for (m <- Market.withOracle) property(s"$m maturity: collateral holding enough of the currency is split at once by a batcher") {
     withCtx { ctx =>
       val w = funded(ctx)
       val loan = Loan(m)
@@ -122,7 +122,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
-  for (m <- Market.all) property(s"$m before maturity: the oracle splits the collateral between lender and borrower, in a batch") {
+  for (m <- Market.withOracle) property(s"$m before maturity: the oracle splits the collateral between lender and borrower, in a batch") {
     withCtx { ctx =>
       val w = funded(ctx)
       val loan = Loan(m)
@@ -156,7 +156,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
 
   // ═══ SHARE VAULTS ═════════════════════════════════════════════════════════
 
-  for (m <- Market.all; vault <- Seq("selective", "dutch")) property(
+  for (m <- Market.withOracle; vault <- Seq("selective", "dutch")) property(
     s"$m $vault shares of a bond whose sale paid the debt: a vault holding only currency") {
     withCtx { ctx =>
       val w = funded(ctx)
@@ -203,7 +203,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
 
   // ═══ LEND OFFERS AND SERIES ═══════════════════════════════════════════════
 
-  for (m <- Market.all) property(s"$m a lend offer funds a loan on the new rules, and refuses one it could be drained through") {
+  for (m <- Market.withOracle) property(s"$m a lend offer funds a loan on the new rules, and refuses one it could be drained through") {
     withCtx { ctx =>
       val w = funded(ctx)
       val loan = Loan(m)
@@ -223,7 +223,7 @@ class StandardLiquidationAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
-  for (m <- Market.all) property(s"$m a series' loan sold at maturity settles for 105%, and the series is whole") {
+  for (m <- Market.withOracle) property(s"$m a series' loan sold at maturity settles for 105%, and the series is whole") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(m)

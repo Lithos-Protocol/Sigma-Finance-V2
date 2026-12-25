@@ -68,7 +68,7 @@ object AccrualPrototype {
       def hash(c: Contract) = Colls.fromArray(c.hashedPropBytes)
       val vault = "CONST_VAULT_HASH" -> hash(zc.vault)
       val refresh = build(shared("EXP_Pool_Refresh"))
-      val result = (for (market <- Market.all; accrual <- Seq(false, true)) yield {
+      val result = (for (market <- Market.withOracle; accrual <- Seq(false, true)) yield {
         val c = zc.market(market)
         val asset = "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(market.tokenBytes)
         val primary = build(primarySource, asset, "CONST_ORDER_HASH" -> hash(c.order),
@@ -106,7 +106,7 @@ object LithosOrderPrototype {
       val pools = AccrualPrototype.compile(ctx)
       val src = Source.fromFile("src/test/resources/series-pools/accrual/LithosOrder.ergo")
       val source = try src.mkString finally src.close()
-      val result = Market.all.map { market =>
+      val result = Market.withOracle.map { market =>
         val constants = ConstantsBuilder.create()
           .item("CONST_REPAYMENT_TOKEN", Colls.fromArray(market.tokenBytes))
           .item("CONST_POOL_GUARD_HASH", Colls.fromArray(pools((market, true)).guard.hashedPropBytes))

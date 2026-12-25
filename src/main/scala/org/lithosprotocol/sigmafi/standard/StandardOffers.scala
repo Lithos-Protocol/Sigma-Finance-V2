@@ -40,6 +40,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
 
   def createOffer(s: OfferSpec): Prepared = {
     val m = s.market
+    protocol.market(m) // Refuses a market without an oracle before anything else.
     if (s.capital <= 0L) fail("the offer's capital must be positive")
     if (s.yieldBps < 0L) fail("the yield cannot be negative")
     if (s.minBlocks < 1L || s.maxBlocks < s.minBlocks) fail("the maturity window needs 1 <= min blocks <= max blocks")

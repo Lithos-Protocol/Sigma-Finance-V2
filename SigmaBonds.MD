@@ -75,7 +75,7 @@ yield to maturity is defined for every bond, and readers need no asset filter.
 
 **Constants for markets, registers for terms.** The SigmaFi API is the Ergo indexed node, which
 looks boxes up by ErgoTree, template hash and token id but not by register. The repayment asset is
-compiled in as a constant, so each market (ERG, SigUSD, ...) has one address, and every market of
+compiled in as a constant, so each market (ERG, SigUSD, RSN, ...) has one address, and every market of
 a contract shares one template hash. Per-loan terms are registers, so all orders of a market share
 that one address and other contracts can read the terms. Comparisons against the asset constant
 use a runtime value (`CONST == SELF.id.slice(0, 0)`), because a constant-only test is folded at
@@ -719,6 +719,25 @@ input. In brief:
   paid the principal to it, so a refresh by anyone, zcs1-aware or not, never hides a borrower.
 - **Wraps.** A raw capability token never goes into an order, bond or ask; its receipt does. Receipts
   are named `ZCS-Wrap-<id6 of the token>`, with a JSON description of the token and amount.
+
+## Markets
+
+| Markets | Compiled for each |
+|---|---|
+| ERG, SigUSD | Every per-market contract and expression |
+| RSN, LIT, CYPX, SigRSV, rsBTC, rsFIRO, rsADA, HNS, MEOW, QUACKS | `Bond`, `Order`, `SaleOrder` and `DutchAuctionMint` |
+
+The bond vault, liquidation rules, `DutchAuctionVault`, `FractionalMint`, `FractionalVault` and wraps have no market, so they serve all twelve. The
+second group has no price oracle. A loan there is protected by its collateral alone until maturity, and is then auctioned
+by `AuctionLiquidation` like any other. Shares may then auction what nobody bought a second time: the bond's own auction
+stops at 105% of the repayment, and a share vault's may fall lower. Both are paid in the loan's token.
+
+`ERG_SigUSD_Liquidation` reads a price only for ERG and SigUSD. An order in another market can still name it, or a guard,
+since an order does not check either hash. Such a bond is liquidated from maturity only, whatever ratio it shows. Clients
+must not value it as SigUSD. The off-chain rules are in
+[ZC_STANDARD_OFFCHAIN.md](./docs/ZC_STANDARD_OFFCHAIN.md#markets-without-a-price-oracle-required).
+
+A token with few or no decimals rounds coarsely. The debt after a default is rounded up, so 1 SigRSV owed becomes 2.
 
 ## Limits and assumptions
 

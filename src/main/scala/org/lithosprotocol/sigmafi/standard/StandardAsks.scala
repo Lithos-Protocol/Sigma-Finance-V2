@@ -100,6 +100,10 @@ trait StandardAsks extends AppBase { self: StandardApp =>
       s"WARNING: fills under $l shares claim less than one raw unit of the bond's repayment, which rounds to nothing").toSeq
     if (expiry <= height.toLong + 1L) fail("the ask's expiry must be above the current height")
     if (refundFee < 0L) fail("the refund fee cannot be negative")
+    if (guard.isDefined || price.isInstanceOf[YieldPrice])
+      (market +: bondOf(token).flatMap { case (asset, _) => assetMarket(asset) }.toSeq).find(!_.hasOracle).foreach(m =>
+        fail(s"a claim on a loan in $m, or an ask paid in it, sells at a fixed price only: yield asks and sale guards are for " +
+          s"loans in ${Market.withOracle.mkString(" and ")}"))
     val seller = bytesValue(hashOf(myTree))
     guard.foreach { g =>
       if (g.minBps <= 0L) fail("the sale guard's minimum cover must be positive")
@@ -122,7 +126,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val (script, regs, note) = price match {
       case FixedPrice(total) if guard.isEmpty =>
         if (total <= 0L) fail("the price must be positive")
-        (protocol.market(market).saleOrder, Seq(seller, longsValue(total, amount, minFill, expiry)),
+        (protocol.loan(market).saleOrder, Seq(seller, longsValue(total, amount, minFill, expiry)),
           s"price: ${Units.amount(total, market)} for all $amount units")
       case FixedPrice(total) =>
         if (total <= 0L) fail("the price must be positive")
@@ -290,6 +294,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
    */
   def sellLot(market: Market, tokens: Seq[Token], erg: Long, opening: Long, floor: Long, start: Long, end: Long,
               expiry: Long, refundFee: Long): Prepared = {
+    protocol.market(market) // Refuses a market without an oracle before anything else.
     if (tokens.isEmpty && (market.token.isEmpty || erg <= 0L))
       fail("name at least one token to sell" + market.token.fold("")(_ => ", or some ERG"))
     if (tokens.map(_.id).distinct.size != tokens.size) fail("list each token once")

@@ -139,7 +139,7 @@ trait StandardSpecSupport extends ContractSpecBase with Assertions {
       }
       val terms = Seq(repayment, principalErg, floor, maturity, start + 10L, erg("0.005"), 0L) ++ payload
       // Made by a transaction of the borrower's, which is how a liquidator finds where to send their part.
-      seedFrom(borrower(ctx), UTXO(protocol.market(m).bond, collateralErg + reserve, Token(asset, 2L) +: collateral,
+      seedFrom(borrower(ctx), UTXO(protocol.loan(m).bond, collateralErg + reserve, Token(asset, 2L) +: collateral,
         Seq(bytesValue(asset.getBytes), bytesValue(hashOf(Contract.fromAddress(borrower(ctx).getAddress).ergoTree)),
           longsValue(terms: _*), tokensValue(principalTokens), bytesValue(rule.hashedValueBytes),
           longsValue(reserve, start, maturity)), Some(moved)))

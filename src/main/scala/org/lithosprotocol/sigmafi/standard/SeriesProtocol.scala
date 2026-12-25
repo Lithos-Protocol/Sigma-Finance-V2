@@ -316,7 +316,7 @@ class SeriesProtocol(val contracts: SeriesContracts) {
   def market(m: Market): SeriesMarket = contracts.market(m)
 
   private def marketWhere(tree: ErgoTree, of: SeriesMarket => Contract): Option[Market] =
-    Market.all.find(m => sameTree(tree, of(market(m)).ergoTree))
+    Market.withOracle.find(m => sameTree(tree, of(market(m)).ergoTree))
 
   private def template(of: SeriesMarket => Contract): String = Base16.encode(templateHash(of(market(Market.Erg)).ergoTree))
   val poolTemplate: String = template(_.guard)

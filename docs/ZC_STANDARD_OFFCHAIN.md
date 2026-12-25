@@ -176,7 +176,7 @@ description.
 | `type` | `"bond unit"`, `"shares"` (plain fractional), `"selective shares"` or `"auction shares"` (Dutch) | every description |
 | `shares` | `100`, the whole share supply in display units, so each share is 1% of the bond | shares |
 | `bond` | id6 of the bond asset | shares whose bond the writer knows |
-| `market` | `"ERG"` or `"SigUSD"`, the unit of every amount | every description |
+| `market` | The market's name, the unit of every amount: `"ERG"`, `"SigUSD"`, `"RSN"`, `"LIT"`, `"CYPX"`, `"SigRSV"`, `"rsBTC"`, `"rsFIRO"`, `"rsADA"`, `"HNS"`, `"MEOW"` or `"QUACKS"`, in that case | every description |
 | `via` | `"lend offer"` | shares whose bond the writer does not know |
 | `principal`, `repayment` | amounts in the market's unit | bond units, shares whose bond is known |
 | `start`, `maturity` | heights | the same |
@@ -203,7 +203,7 @@ share token. An offer's metadata is fixed before it buys anything, so shares it 
 market and any auction.
 
 **Formatting**, so that every client writes the same bytes: ASCII only, encoded as EIP-4 `Coll[Byte]`.
-Amounts are JSON numbers in the market's unit (ERG has 9 decimals, SigUSD 2), with trailing zeros and
+Amounts are JSON numbers in the market's unit (its decimals are under "Display"), with trailing zeros and
 a trailing point removed, no exponent and no thousands separators. Percentages are basis points over
 100, formatted the same way (`90`, `90.5`). Heights and block counts are plain integers. Strings are
 written without escapes, since every one is ASCII without quotes or backslashes.
@@ -357,6 +357,46 @@ profile:
 The user can override the off-chain refusals for their own transaction; the CLI's flag is
 `--allow-liquidatable`. Nothing overrides a guard.
 
+## Markets without a price oracle (required)
+
+Only ERG and SigUSD have a price that contracts and clients can read. RSN, LIT, CYPX, SigRSV, rsBTC, rsFIRO, rsADA, HNS,
+MEOW and QUACKS do not. Their token ids are compiled into their trees in
+[the pins](../src/main/resources/zc-standard/contracts.tsv); identify a market by its tree, never by a token's name.
+
+**Record for each market whether it has an oracle, and check that.** "Not ERG" does not mean SigUSD. A client that takes
+it to would value the loan at the wrong price and could call a sound bond liquidatable.
+
+| Has | Does not have |
+|---|---|
+| `Order` with a fixed maturity or a set duration, `Bond` | `PricedOrder`: no yield, curve or maturity window |
+| `AuctionLiquidation`, from maturity | The oracle rule, fill guards and sale guards |
+| `SaleOrder` paid in the token; a claim may also sell for ERG or SigUSD | `PricedAsk`, lot auctions, lend offers and series |
+| Selective and Dutch shares, whose vaults auction for the loan's own token | A vault that pays in ERG or SigUSD |
+| Wraps, refresh, refunds | |
+
+A client:
+
+1. **Writes only `AuctionLiquidation`** into an order, and no guard (R8 absent). It refuses the rest by name, before building.
+2. **Does not fill an order that names the oracle rule or a guard** in one of these markets. The contracts allow the oracle
+   rule, but it never reads a price there, so its ratio promises a protection that does not exist.
+3. **Shows no collateral ratio, cover or crossing price**, and does not say that a loan is safe or liquidatable before
+   maturity. It shows what the collateral is. It cannot tell whether a fee reserve is over the 5% charge, and says so.
+4. **Serves these boxes like any other when no price is needed**: maturity liquidations, auctions, expiry refunds,
+   refreshes, share mints, pulls and vault auctions. A bond on the oracle rule is served from maturity too.
+5. **Shows a price as a share of face, or as a yield, only when the ask is paid in the currency the bond repays.**
+
+It tells the borrower, before they post:
+
+- They must hold the same token again before maturity. It may be costly or impossible to find.
+- If they do not repay, they get back only what a buyer pays above the debt, and nothing if no buyer comes.
+- A use that locks the borrowed token, such as a permit, must release it before maturity.
+
+It tells the lender, before they fill or buy:
+
+- A fall in the collateral's price never triggers a liquidation. The collateral agreed at the start is the protection.
+- After a default they may wait 1,440 blocks past maturity, and get the collateral if nobody buys it. Shares can auction it
+  again at a lower price, but their holders wait for that too, and still get the collateral if nobody buys.
+
 ## Batching
 
 A batcher following this profile:
@@ -504,7 +544,8 @@ opening and floor of a lot.
 
 ## Display
 
-- Amounts in the market's unit: ERG with 9 decimals, SigUSD with 2.
+- Amounts in the market's unit. Decimals: ERG and LIT 9; rsBTC and rsFIRO 8; rsADA, HNS and QUACKS 6; CYPX 4; RSN 3;
+  SigUSD and MEOW 2; SigRSV 0.
 - Yields as simple return normalized over 262,800 blocks, never an exact calendar rate or compounded
   APY. Display the block normalization wherever a yield is shown; fee treatment is described in the pricing guide.
 - Heights with an approximate date at 2 minutes per block.

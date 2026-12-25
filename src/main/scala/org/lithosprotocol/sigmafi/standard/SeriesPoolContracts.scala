@@ -49,7 +49,7 @@ sealed abstract class SeriesPoolCompiler(directory: String, prefix: String) {
       def hash(tree: Contract) = Colls.fromArray(tree.hashedPropBytes)
       val vault = "CONST_VAULT_HASH" -> hash(zc.vault)
       val refresh = build("Pool_Refresh")
-      val result = Market.all.map { market =>
+      val result = Market.withOracle.map { market =>
         val c = zc.market(market)
         val asset = "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(market.tokenBytes)
         def purchase(name: String) = build(name, asset, "CONST_ORDER_HASH" -> hash(c.order),

@@ -192,6 +192,7 @@ object ExchangeCommands {
 
   private def sellLot(app: StandardApp, a: Args): Prepared = {
     val m = market(a)
+    app.protocol.market(m) // Refuses a market without an oracle.
     val start = app.height.toLong + a.opt("starts-in").map(parseLong(_, "--starts-in")).getOrElse(0L)
     val end = start + a.opt("falls-for").map(parseLong(_, "--falls-for")).getOrElse(DefaultLotFall)
     val expiry = end + a.opt("holds-for").map(parseLong(_, "--holds-for")).getOrElse(DefaultLotHold)
@@ -202,6 +203,7 @@ object ExchangeCommands {
 
   private def offerSpec(app: StandardApp, a: Args): OfferSpec = {
     val m = market(a)
+    app.protocol.market(m) // Refuses a market without an oracle.
     if (m.token.isDefined && a.opt("batcher-fee").isDefined)
       throw CliError("token offers use --batcher-budget for proportional rewards; --refund-fee sets their expiry refund fee")
     if (m.token.isEmpty && Seq("batcher-budget", "min-fill-percent").exists(a.opt(_).isDefined))
@@ -305,7 +307,10 @@ object ExchangeCommands {
       println(s"Ask ${a.box.id}  ${a.token.amount} of ${a.token.id}  (${if (fixed) "fixed price" else if (!known) "unknown pricing" else "block yield"}" +
         s"${if (guard.isDefined) ", guarded" else ""}, paid in ${a.market})")
       val price = Try(app.askPrice(a, a.token.amount)._1).toOption
-      val face = price.flatMap(p => app.faceBps(a.token.id, p, a.token.amount))
+      val claim = app.bondOf(a.token.id)
+      // A share of face means something only when the ask is paid in what the bond repays.
+      val face = price.filter(_ => claim.exists { case (asset, _) => app.assetMarket(asset).contains(a.market) })
+        .flatMap(p => app.faceBps(a.token.id, p, a.token.amount))
       val now = app.height.toLong
       println("  price:  " + price.fold("not fillable now (its bond is not live)")(p => s"${Units.amount(p, a.market)} for all") +
         face.fold("")(f => s" (${Units.percent(f)} of face)") +
@@ -319,8 +324,10 @@ object ExchangeCommands {
       }
       println(s"  minimum fill ${a.minFill}; expires at height ${a.expiry}" +
         (if (app.height.toLong >= a.expiry) " (EXPIRED: anyone may refund-ask it)" else ""))
-      app.bondOf(a.token.id).foreach { case (asset, n) =>
+      claim.foreach { case (asset, n) =>
         println(s"  a claim on bond $asset" + (if (n > 1L) s" ($n shares per bond)" else ""))
+        app.liveBondOf(a.token.id).foreach(b => println(s"    it repays ${Units.amount(b.repayment, b.market)} before height ${b.maturity}, on " +
+          s"${Fmt.contents(b.collateralErg, b.collateral)}" + (if (b.market.hasOracle) "" else s"; no oracle prices ${b.market}")))
       }
       if (app.unverifiedShares(a.token.id))
         println("  WARNING: a share vault names a bond for this token, but no standard share mint minted it: it claims nothing")

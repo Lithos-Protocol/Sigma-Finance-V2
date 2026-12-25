@@ -50,7 +50,7 @@ class ZcStandardProbeSpec extends AnyPropSpec with ContractSpecBase {
       pins(s.dutchVault, s.vault.hashedPropBytes) shouldBe true
       pins(s.fractionalMint, s.fractionalVault.hashedPropBytes) shouldBe true
       pins(s.wrapMint, s.wrapVault.hashedPropBytes) shouldBe true
-      Market.all.foreach { m =>
+      Market.withOracle.foreach { m =>
         withClue(s"$m: ") {
           val c = s.market(m)
           pins(c.bond, s.vault.hashedPropBytes) shouldBe true

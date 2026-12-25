@@ -32,7 +32,7 @@ private object TestLithos {
       val gate = script(ctx, "{ sigmaProp(HEIGHT > 5) }")
       val ids = SeriesContracts.LithosIds(collateralToken, configNft, gate.hashedPropBytes)
       val set = SeriesContracts.compile(ctx)
-      val result = (Market.all.map(m => m -> SeriesContracts.compileLithosOrder(ctx, m, set.market(m).guard, ids)).toMap,
+      val result = (Market.withOracle.map(m => m -> SeriesContracts.compileLithosOrder(ctx, m, set.market(m).guard, ids)).toMap,
         gate, script(ctx, "{ sigmaProp(HEIGHT > 6) }"))
       cache = Some(result)
       result

@@ -363,17 +363,22 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
 
   import StandardProtocol._
 
+  /** The full set of a market with an oracle; any other is refused. `loan` serves every market. */
   def market(m: Market): MarketContracts = contracts.market(m)
+  def loan(m: Market): LoanContracts = contracts.loan(m)
 
   val bondTemplateHash: Array[Byte] = templateHash(market(Market.Erg).bond.ergoTree)
   val orderTemplateHash: Array[Byte] = templateHash(market(Market.Erg).order.ergoTree)
   val pricedOrderTemplateHash: Array[Byte] = templateHash(market(Market.Erg).pricedOrder.ergoTree)
 
   private def marketWhere(tree: ErgoTree, of: MarketContracts => Contract): Option[Market] =
-    Market.all.find(m => sameTree(tree, of(market(m)).ergoTree))
+    Market.withOracle.find(m => sameTree(tree, of(market(m)).ergoTree))
 
-  def bondMarket(tree: ErgoTree): Option[Market] = marketWhere(tree, _.bond)
-  def orderMarket(tree: ErgoTree): Option[Market] = marketWhere(tree, _.order).orElse(marketWhere(tree, _.pricedOrder))
+  private def loanWhere(tree: ErgoTree, of: LoanContracts => Contract): Option[Market] =
+    Market.all.find(m => sameTree(tree, of(loan(m)).ergoTree))
+
+  def bondMarket(tree: ErgoTree): Option[Market] = loanWhere(tree, _.bond)
+  def orderMarket(tree: ErgoTree): Option[Market] = loanWhere(tree, _.order).orElse(marketWhere(tree, _.pricedOrder))
 
   // ─── liquidation rules ───────────────────────────────────────────────────
 
@@ -393,7 +398,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
     borrower <- bytesReg(box, 6) if borrower.length == 32
     liq <- bytesReg(box, 7) if liq.length == 32
   } yield {
-    val priced = sameTree(box.input.getErgoTree, market(m).pricedOrder.ergoTree)
+    val priced = marketWhere(box.input.getErgoTree, _.pricedOrder).isDefined
     val policies = if (priced) bytesListReg(box, 8).getOrElse(Seq.empty) else Seq.empty
     StdOrder(box, m, terms.toSeq, principal, borrower, liq,
       if (priced) policies.lift(1).filter(_.nonEmpty) else bytesReg(box, 8),
@@ -425,8 +430,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
     if (!yieldOrder(order) || order.pricingTerms.size != 4) None
     else Some(YieldLine(order.pricingTerms(0), order.pricingTerms(1), order.pricingTerms(2), order.pricingTerms(3)))
 
-  /** Whether `hash` is the standard fill guard compiled for `m`. */
-  def isFillGuard(hash: Array[Byte], m: Market): Boolean = hash.sameElements(market(m).fillGuard.hashedValueBytes)
+  /** Whether `hash` is the standard fill guard compiled for `m`. A market without an oracle has none. */
+  def isFillGuard(hash: Array[Byte], m: Market): Boolean = m.hasOracle && hash.sameElements(market(m).fillGuard.hashedValueBytes)
 
   /** Whether a priced ask's R6 names a guarded pricing expression, which also holds a sale to a minimum cover. */
   def isGuarded(ask: StdAsk): Boolean = ask.pricingHash.exists(h =>
@@ -473,7 +478,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
 
   def asShareRequest(box: InputUTXO): Option[StdShareRequest] = {
     val tree = box.input.getErgoTree
-    val dutch = marketWhere(tree, _.dutchMint)
+    val dutch = loanWhere(tree, _.dutchMint)
     for {
       _ <- if (dutch.isDefined || sameTree(tree, contracts.fractionalMint.ergoTree)) Some(()) else None
       if box.tokens.size == 1 && box.tokens.head.amount == 1L
@@ -499,7 +504,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
 
   def asAsk(box: InputUTXO): Option[StdAsk] = {
     val tree = box.input.getErgoTree
-    val sale = marketWhere(tree, _.saleOrder)
+    val sale = loanWhere(tree, _.saleOrder)
     val nav = marketWhere(tree, _.pricedAsk)
     for {
       m <- sale.orElse(nav)
@@ -549,7 +554,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
 
   /** Whether a script is one of the share mint requests: ZC_Standard_FractionalMint or a Dutch mint. */
   def isShareMint(tree: ErgoTree): Boolean =
-    sameTree(tree, contracts.fractionalMint.ergoTree) || marketWhere(tree, _.dutchMint).isDefined
+    sameTree(tree, contracts.fractionalMint.ergoTree) || loanWhere(tree, _.dutchMint).isDefined
 
   /**
    * The register in which a box under `tree` names a script by its hash, which zcs1 script disclosure
@@ -559,7 +564,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   def namedScriptRegister(tree: ErgoTree): Option[Int] =
     if (orderMarket(tree).isDefined) Some(6)
     else if (bondMarket(tree).isDefined) Some(5)
-    else if (Seq[MarketContracts => Contract](_.offer, _.saleOrder, _.pricedAsk, _.lotAuction).exists(marketWhere(tree, _).isDefined)) Some(4)
+    else if (loanWhere(tree, _.saleOrder).isDefined ||
+      Seq[MarketContracts => Contract](_.offer, _.pricedAsk, _.lotAuction).exists(marketWhere(tree, _).isDefined)) Some(4)
     else if (sameTree(tree, contracts.wrapMint.ergoTree)) Some(4)
     else if (isShareMint(tree)) Some(7)
     else None
@@ -576,7 +582,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
       case _ => None
     }
 
-  /** Collateral value and debt in the oracle rule's common unit for `bond.market`; None when the price is unusable. */
+  /** Collateral value and debt in the oracle rule's common unit; None without a usable price for `bond.market`. */
   def cover(bond: StdBond, price: Long): Option[(BigInt, BigInt)] =
     coverOf(bond.market, bond.collateralErg, bond.collateral, bond.repayment, price)
 
@@ -584,9 +590,9 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   def ratioBps(bond: StdBond, price: Long): Option[Long] =
     cover(bond, price).map { case (c, d) => (c * 10000 / d).min(BigInt(Long.MaxValue)).toLong }
 
-  /** The bond's own early-liquidation ratio, when its rule is the oracle rule and it carries one. */
+  /** The bond's own early-liquidation ratio, when its rule is the oracle rule, reads a price for it, and it carries one. */
   def ownRatio(bond: StdBond): Option[Long] = ruleOf(bond.liqHash) match {
-    case Some(OracleRatio(_)) if bond.payload.nonEmpty => Some(bond.payload.head)
+    case Some(OracleRatio(_)) if bond.market.hasOracle && bond.payload.nonEmpty => Some(bond.payload.head)
     case _ => None
   }
 
@@ -638,6 +644,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
       case Some(AtMaturity(_)) if height < bond.maturity =>
         Left(s"it matures at height ${bond.maturity}; it can be liquidated from then on")
       case Some(OracleRatio(_)) if height < bond.maturity => price match {
+        case _ if !bond.market.hasOracle =>
+          Left(s"no oracle prices ${bond.market}, so its rule waits for maturity; it can be liquidated from height ${bond.maturity}")
         case _ if bond.payload.size < 2 => Left(s"it has no oracle terms; it can be liquidated from maturity, height ${bond.maturity}")
         case None => Left("the oracle price is needed before maturity")
         case Some(p) if !belowOwnRatio(bond, p) => Left(s"it is at ${ratioBps(bond, p).fold("?")(Units.percent)}, not below its " +
@@ -777,11 +785,12 @@ object StandardProtocol {
 
   /**
    * Collateral value and debt in the oracle rule's common unit: C = 100 * nanoERG + price * SigUSD raw, and
-   * L = 100 * repayment nanoERG or price * repayment raw. Other tokens count as zero. None for an unusable price.
+   * L = 100 * repayment nanoERG or price * repayment raw SigUSD. Other tokens count as zero. None for an unusable
+   * price, and for a loan in a market without an oracle, whose repayment nothing can value.
    */
   def coverOf(market: Market, collateralErg: Long, collateral: Seq[Token], repayment: Long,
               price: Long): Option[(BigInt, BigInt)] =
-    if (price <= 0L) None
+    if (price <= 0L || !market.hasOracle) None
     else {
       val sigUsd = collateral.filter(_.id == Market.SigUsdId).map(t => BigInt(t.amount)).sum
       val value = BigInt(collateralErg) * 100 + BigInt(price) * sigUsd
@@ -792,12 +801,14 @@ object StandardProtocol {
   /**
    * Where collateral crosses `ratioBps` of the repayment, as an oracle price in nanoERG per USD, and which way:
    * `belowWhenHigher` is true when prices above it (ERG cheaper) put the collateral below the ratio. None when
-   * no price moves it across: all-ERG collateral against an ERG repayment, or SigUSD that covers it alone.
+   * no price moves it across: all-ERG collateral against an ERG repayment, or SigUSD that covers it alone,
+   * or a loan in a market without an oracle.
    */
   def crossingPrice(market: Market, collateralErg: Long, collateral: Seq[Token], repayment: Long,
                     ratioBps: Long): Option[(BigInt, Boolean)] = {
     val sigUsd = collateral.filter(_.id == Market.SigUsdId).map(t => BigInt(t.amount)).sum
-    if (market.token.isEmpty) {
+    if (!market.hasOracle) None
+    else if (market.token.isEmpty) {
       // (100 E + P U) 10000 < 100 R ratio  <=>  P < 100 (R ratio - 10000 E) / (10000 U)
       val gap = BigInt(100) * (BigInt(repayment) * ratioBps - BigInt(10000) * collateralErg)
       if (sigUsd <= 0 || gap <= 0) None else Some((gap / (sigUsd * 10000)) -> false)

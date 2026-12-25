@@ -46,8 +46,9 @@ object SeriesRules {
  * slot and intent into a new pool's state.
  */
 case class SeriesContracts(markets: Map[Market, SeriesMarket]) {
-  def market(m: Market): SeriesMarket = markets(m)
-  def entries: Seq[SeriesContracts.Entry] = Market.all.flatMap(m =>
+  def market(m: Market): SeriesMarket = markets.getOrElse(m, throw app.CliError(
+    s"a series lends in a currency with a price oracle, ${Market.withOracle.mkString(" or ")}: $m has none"))
+  def entries: Seq[SeriesContracts.Entry] = Market.withOracle.flatMap(m =>
     market(m).entries.map { case (name, c) => SeriesContracts.Entry(name, m, c) })
 }
 
@@ -106,7 +107,7 @@ object SeriesContracts {
       val vault = "CONST_VAULT_HASH" -> hash(zc.vault)
       val refresh = build(ctx, "Refresh")
       val refill = build(ctx, "RefillErg")
-      val result = SeriesContracts(Market.all.map { m =>
+      val result = SeriesContracts(Market.withOracle.map { m =>
         val c = zc.market(m)
         val asset = "CONST_REPAYMENT_TOKEN" -> Colls.fromArray(m.tokenBytes)
         def purchase(name: String) = build(ctx, name, asset, "CONST_ORDER_HASH" -> hash(c.order),
@@ -131,7 +132,7 @@ object SeriesContracts {
     }
   }
 
-  def fromEntries(entries: Seq[Entry]): SeriesContracts = SeriesContracts(Market.all.map { m =>
+  def fromEntries(entries: Seq[Entry]): SeriesContracts = SeriesContracts(Market.withOracle.map { m =>
     def of(name: String): Contract = entries.find(e => e.name == name && e.market == m).map(_.contract)
       .getOrElse(throw new IllegalStateException(s"the pinned series set has no $name $m"))
     m -> SeriesMarket(of("PoolMint"), of("PoolGuard"), of("BondSlot"), of("PoolIntent"), of("LithosOrder"),
