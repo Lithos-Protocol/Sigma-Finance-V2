@@ -22,3 +22,6 @@ project/metals.sbt
 /sigmafi-livetest-series.json
 /sigmafi-livetest-series.json.tmp
 /sigmafi-livetest-series.log
+/sigmafi-livetest-lit.json
+/sigmafi-livetest-lit.json.tmp
+/sigmafi-livetest-lit.log

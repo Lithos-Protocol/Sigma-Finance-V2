@@ -34,7 +34,7 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
   val leastMaturityBlocks = 60
   val splitBoxes = 8
   val minimumBalance = "5"
-  override val minimumSigUsd: Long = if (sigUsd) 2500L else 0L
+  override val minimumToken: Option[(Market, Long)] = if (sigUsd) Some(Market.SigUsd -> 2500L) else None
   def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)] = Seq("T0" -> setup, "L" -> (setup + LendWait),
     "K" -> (setup + maturityBlocks - CutoffGap), "M" -> (setup + maturityBlocks))
   def briefing(transactions: Int, maturityBlocks: Int): String =

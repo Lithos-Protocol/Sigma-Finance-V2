@@ -267,6 +267,24 @@ setup. The steps after that can wait. Progress is in `sigmafi-livetest-series.js
 protected deposit (a block builder must), force an oracle liquidation before maturity, or reach a refresh
 (two years); those are covered offline.
 
+### LIT market live test
+
+`sbt livetest-lit` tests a market without a price oracle, in LIT. It needs about 3 ERG and 6 LIT, all of which comes back
+except about 0.04 ERG in miner fees.
+
+```bash
+sbt "livetest-lit --node http://127.0.0.1:9053 --api-key <key> --wallet-pass <pass>"
+```
+
+- **Track N** resells a loan in LIT, splits it into Selective shares, sells some of them, then repays and claims.
+- **Track T** defaults, and its collateral is bought from the bond's own auction.
+- **Track C** defaults holding enough LIT to be split at once, in one transaction with an expired order's refund.
+- **Track D** defaults with no buyer. Its collateral reaches a Dutch vault, which auctions it for LIT.
+- **Track X** shows what these markets refuse, and cancels an order.
+
+Most of it takes about 2 hours. The end of track D comes about two days later, since the bond's own auction must first run
+its 1,440 blocks. `exit` and start again then: progress is in `sigmafi-livetest-lit.json`.
+
 ## Development
 - [ZC Standard reference](./docs/ZC_STANDARD_REFERENCE.md): every standard contract's tree hash, template
   hash and addresses, and each expression's hash, generated from the compiler alongside the pinned trees

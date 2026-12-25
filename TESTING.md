@@ -409,4 +409,6 @@ vault's lot test is redundant, since an ERG vault with no token for sale has not
 - The same suite makes orders and a bond by hand on the oracle rule. The client prices neither as SigUSD, and the contract
   refuses an early liquidation even with a fresh oracle.
 
+- `LitLivePlanSpec`: signs every step of `sbt livetest-lit` in two different orders, from the 6 LIT its briefing asks for.
+
 The pins of ERG, SigUSD and the shared contracts are unchanged, line for line.

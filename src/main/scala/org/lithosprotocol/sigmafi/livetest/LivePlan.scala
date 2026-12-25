@@ -78,9 +78,9 @@ trait LiveScript {
   def leastMaturityBlocks: Int
   /** ERG the setup splits off into separate boxes, so independent steps need not share one. */
   def splitBoxes: Int
-  /** The least ERG, and raw SigUSD, the wallet should hold before starting. */
+  /** The least ERG, and raw units of the token its loans use, the wallet should hold before starting. */
   def minimumBalance: String
-  def minimumSigUsd: Long = 0L
+  def minimumToken: Option[(standard.Market, Long)] = None
   /** What the run costs, locks and takes, for the question before the first transaction. */
   def briefing(transactions: Int, maturityBlocks: Int): String
   def defaultFile: String

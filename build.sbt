@@ -50,3 +50,6 @@ addCommandAlias("livetest", "runMain org.lithosprotocol.sigmafi.livetest.LiveTes
 
 // `sbt livetest-series` does the same for series pools alone; `--sigusd` adds a SigUSD series.
 addCommandAlias("livetest-series", "runMain org.lithosprotocol.sigmafi.livetest.LiveTest --series")
+
+// `sbt livetest-lit` does the same for a market without a price oracle, in LIT.
+addCommandAlias("livetest-lit", "runMain org.lithosprotocol.sigmafi.livetest.LiveTest --lit")

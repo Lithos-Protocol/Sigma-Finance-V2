@@ -24,7 +24,8 @@ import scala.util.{Failure, Success, Try}
  *   sbt "livetest [node options] [--no-chain] [--maturity-blocks <n>] [--state <file>] [--log <file>]"
  *
  * `--series` walks the series pool plan (SeriesLivePlan) instead, with its own progress file and log; `--sigusd` adds
- * its SigUSD track. `sbt livetest-series` is the short form.
+ * its SigUSD track. `--lit` walks the plan of a market without an oracle (LitLivePlan). `sbt livetest-series` and
+ * `sbt livetest-lit` are the short forms.
  */
 object LiveTest {
 
@@ -63,7 +64,11 @@ object LiveTest {
     }
 
   def main(args: Array[String]): Unit = {
-    val script: LiveScript = if (args.contains("--series")) new SeriesLivePlan(args.contains("--sigusd")) else LivePlan
+    if (args.contains("--lit") && args.exists(Set("--series", "--sigusd"))) {
+      System.err.println("--lit is a live test of its own: run it without --series and --sigusd")
+      sys.exit(1)
+    }
+    val script: LiveScript = if (args.contains("--lit")) LitLivePlan else if (args.contains("--series")) new SeriesLivePlan(args.contains("--sigusd")) else LivePlan
     var stateFile = script.defaultFile + ".json"
     var logFile = script.defaultFile + ".log"
     var chain = true
@@ -74,7 +79,7 @@ object LiveTest {
       case "--state" :: f :: tail => stateFile = f; it = tail
       case "--log" :: f :: tail => logFile = f; it = tail
       case "--no-chain" :: tail => chain = false; it = tail
-      case ("--series" | "--sigusd") :: tail => it = tail
+      case ("--series" | "--sigusd" | "--lit") :: tail => it = tail
       case "--maturity-blocks" :: n :: tail =>
         maturity = Try(n.toInt).filter(_ >= script.leastMaturityBlocks)
           .getOrElse { System.err.println(s"--maturity-blocks takes ${script.leastMaturityBlocks} or more"); sys.exit(1) }
@@ -514,20 +519,20 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     say("\nChecking the node, the wallet and the oracle before anything is submitted...")
     val pre = Try(session.withStandard(launch, mempool = false) { (app, _) =>
       (app.networkType, app.myAddress.toString, app.walletBoxes.map(_.value).sum, Try(app.oracle()).toOption.flatten,
-        app.height, app.walletBoxes.flatMap(_.tokens).filter(_.id == Market.SigUsdId).map(_.amount).sum)
+        app.height, script.minimumToken.map { case (m, _) => app.walletBoxes.flatMap(_.tokens).filter(t => m.token.contains(t.id)).map(_.amount).sum })
     })
     pre match {
       case Failure(e) =>
         SigmaFiCli.report(e)
         false
-      case Success((network, address, balance, oracle, height, sigUsd)) =>
+      case Success((network, address, balance, oracle, height, held)) =>
         val problems = Seq(
           if (network != NetworkType.MAINNET) Some("the live test needs mainnet: the oracle rule reads the mainnet USD oracle pool")
           else None,
           if (balance < parseErg(script.minimumBalance)) Some(s"the wallet's spendable boxes hold ${Fmt.erg(balance)}; " +
             s"the live test wants at least ${script.minimumBalance} ERG") else None,
-          if (sigUsd < script.minimumSigUsd) Some(s"the wallet holds ${Units.amount(sigUsd, Market.SigUsd)}; the SigUSD " +
-            s"track wants at least ${Units.amount(script.minimumSigUsd, Market.SigUsd)}") else None,
+          for ((m, least) <- script.minimumToken; has <- held if has < least) yield
+            s"the wallet holds ${Units.amount(has, m)}; the loans in $m want at least ${Units.amount(least, m)}",
           if (oracle.isEmpty) Some("the node's index has no single USD oracle pool box") else None).flatten
         if (problems.nonEmpty) {
           problems.foreach(p => say(s"Cannot start: $p."))

@@ -552,7 +552,7 @@ blake2b256 over UTF-8 source text after normalizing CRLF to LF; these fingerprin
 | `contracts/old/MaturityLiquidation.ergo` | `ba5f0f3647f5f73c3d81a61ffb599119731c89efab5dc1c65d125144520af19e` |
 | `src/main/scala/org/lithosprotocol/sigmafi/client/ScriptGenerator.scala` | `9dec8e2738406a0388102fb24b5d7f21347585293eeb928b5e62a6439d5a7444` |
 | `src/main/scala/org/lithosprotocol/sigmafi/mutations/Contract.scala` | `7ac5bba4dbb39a6d2eebdaf0b77c12cb02870894522ff8bae437b8ea7d2ec70b` |
-| `build.sbt` | `5f36e7003f462bd523a0a91b2f063fc6902521e8b785f50e40dd9b4a750dad65` |
+| `build.sbt` | `edc7e479f12399065a3812f185f254e3feffda2597a220c4aea69bcc9adfa5d2` |
 | `project/build.properties` | `e6023cb99f0ff57fdcb183b400632402e711320ee722372eb7a6a844ba9f4897` |
 
 <!-- END GENERATED CONTRACT REFERENCE -->
