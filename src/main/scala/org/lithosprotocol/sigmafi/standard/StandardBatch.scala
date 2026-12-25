@@ -92,9 +92,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
       s"returns lot ${lot.box.id} to its seller, for its ${Fmt.erg(taken)} refund fee")
   }
 
-  /** The oracle price an early liquidation of `b` reads: None from maturity on, or when the bond has no oracle terms. */
+  /** The oracle price an early liquidation of `b` reads: None from maturity on, or when the bond has no terms its rule accepts. */
   private def liquidationOracle(b: StdBond): Option[OracleState] = protocol.ruleOf(b.liqHash) match {
-    case Some(OracleRatio(_)) if b.market.hasOracle && height.toLong < b.maturity && b.payload.size >= 2 =>
+    case Some(OracleRatio(_)) if height.toLong < b.maturity && oracleTerms(b.market, b.payload).isDefined =>
       val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
       if (height.toLong + 1L - price.created > b.payload(1))
         fail(s"the oracle price is from height ${price.created}, older than bond ${b.box.id} accepts (${b.payload(1)} blocks)")
@@ -382,7 +382,8 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     val taken = mutable.Set.empty[String]
     allOffers.filter(o => next < o.expiry && alone(o.fillFee(o.capital)) && served(o.ownerHash, o.box, "lend offer", "owner"))
       .sortBy(o => (-o.fillFee(o.capital), o.box.id.toString)).foreach { o =>
-        val fromOrders = orderSources.filter(x => x.market == o.market && !taken(x.box.id.toString)).flatMap { original =>
+        // Anyone can post an offer or an order with any terms, so one that cannot be read is no match, never an end to the scan.
+        val fromOrders = orderSources.filter(x => x.market == o.market && !taken(x.box.id.toString)).flatMap { original => Try {
           // A window order matches at the maturity zcs1's rule picks for this offer, if any maturity in it suits both.
           val chosen = if (original.window) windowMaturity(o, original, usableOracle) else Some(orderMaturity(original, height.toLong))
           chosen.flatMap { maturity =>
@@ -395,7 +396,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
                 s"match-offer ${o.box.id} --order ${order.box.id}" + (if (original.window) s" --maturity $maturity" else ""),
                 o.fillFee(order.principal), Set(o.box.id.toString, order.box.id.toString))))
           }
-        }
+        }.toOption.flatten.toSeq }
         val fromAsks = askSources.filter(a => a.market == o.market && !taken(a.box.id.toString)).flatMap { a =>
           Try[Option[(BigInt, String, Work)]] {
             val (asset, whole) = bondOf(a.token.id).get

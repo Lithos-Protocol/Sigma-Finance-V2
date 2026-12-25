@@ -251,7 +251,10 @@ trait StandardAsks extends AppBase { self: StandardApp =>
       fail(s"bond ${live.get.asset} carries ${live.get.collateral.size} distinct collateral tokens (over the " +
         s"$MaxCollateralTokens-token limit for Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit); " +
         "this client does not buy its shares")
-    val coverNotes = live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
+    // An order takes any liquidation rule, so a genuine bond may name one that gives its collateral to anybody.
+    live.filter(b => protocol.ruleOf(b.liqHash).isEmpty).foreach(b => fail(s"bond ${b.asset} names a liquidation expression this client " +
+      "does not know, which may leave its holder with nothing. This client does not buy a claim on it"))
+    val coverNotes = live.toSeq.flatMap(b => noOracleNotes(b.market, borrowing = false)) ++ live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
       s"Liquidate it instead (`liquidate ${b.box.id}`): its holder, the seller, then claims all the collateral"))
     val (paid, bond) = askPrice(ask, n)
     // A guarded ask's expression reads the confirmed oracle after the bond; refuse here what it would refuse.

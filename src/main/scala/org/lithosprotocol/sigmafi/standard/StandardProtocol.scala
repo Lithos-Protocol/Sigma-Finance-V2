@@ -590,9 +590,9 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   def ratioBps(bond: StdBond, price: Long): Option[Long] =
     cover(bond, price).map { case (c, d) => (c * 10000 / d).min(BigInt(Long.MaxValue)).toLong }
 
-  /** The bond's own early-liquidation ratio, when its rule is the oracle rule, reads a price for it, and it carries one. */
+  /** The bond's own early-liquidation ratio, when its rule is the oracle rule and can fire before maturity (`oracleTerms`). */
   def ownRatio(bond: StdBond): Option[Long] = ruleOf(bond.liqHash) match {
-    case Some(OracleRatio(_)) if bond.market.hasOracle && bond.payload.nonEmpty => Some(bond.payload.head)
+    case Some(OracleRatio(_)) => oracleTerms(bond.market, bond.payload).map(_._1)
     case _ => None
   }
 
@@ -646,7 +646,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
       case Some(OracleRatio(_)) if height < bond.maturity => price match {
         case _ if !bond.market.hasOracle =>
           Left(s"no oracle prices ${bond.market}, so its rule waits for maturity; it can be liquidated from height ${bond.maturity}")
-        case _ if bond.payload.size < 2 => Left(s"it has no oracle terms; it can be liquidated from maturity, height ${bond.maturity}")
+        case _ if oracleTerms(bond.market, bond.payload).isEmpty =>
+          Left(s"it has no oracle terms its rule accepts; it can be liquidated from maturity, height ${bond.maturity}")
         case None => Left("the oracle price is needed before maturity")
         case Some(p) if !belowOwnRatio(bond, p) => Left(s"it is at ${ratioBps(bond, p).fold("?")(Units.percent)}, not below its " +
           s"${Units.percent(bond.payload.head)}; it can be liquidated at maturity, height ${bond.maturity}")
@@ -692,6 +693,18 @@ object StandardProtocol {
   val MinAuctionOpening: Long = 30000L
   val MaxAuctionOpening: Long = 100000L
   val AuctionBlocks: Long = 1440L
+
+  /** The oldest price, in blocks, the oracle rule and the guards may be told to accept. */
+  val MaxOracleAge: Long = 100000L
+
+  /**
+   * The oracle rule's (ratio bps, oldest oracle in blocks) from a borrower payload, when it can fire before maturity. The
+   * rule reads any other value as "never", so terms outside its range promise a protection that does not exist.
+   */
+  def oracleTerms(m: Market, payload: Seq[Long]): Option[(Long, Long)] = payload match {
+    case Seq(ratio, age, _*) if m.hasOracle && ratio > 0L && age >= 1L && age <= MaxOracleAge => Some(ratio -> age)
+    case _ => None
+  }
 
   private def ceil(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
 

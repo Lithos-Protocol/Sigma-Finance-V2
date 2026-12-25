@@ -509,8 +509,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       case OracleRatio(_) if !m.hasOracle =>
         fail(s"the order names the oracle rule, but no oracle prices $m: the bond could only be liquidated from maturity, " +
           "whatever ratio the order shows, so this client does not fill it")
-      case OracleRatio(_) if order.payload.size < 2 =>
-        fail("the order's oracle rule has no ratio or oracle age, so it could never liquidate before maturity")
+      case OracleRatio(_) if oracleTerms(m, order.payload).isEmpty =>
+        fail("the order's oracle rule has no ratio or oracle age it accepts, so it could never liquidate before maturity")
       case _ =>
     }
     val start = height.toLong
@@ -559,7 +559,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
   }
 
   /** What each side of a loan in a market without an oracle must know (update plan, 3.4). Empty in the others. */
-  private def noOracleNotes(m: Market, borrowing: Boolean): Seq[String] =
+  private[standard] def noOracleNotes(m: Market, borrowing: Boolean): Seq[String] =
     if (m.hasOracle) Seq.empty
     else if (borrowing) Seq(
       s"WARNING: you must hold $m again before maturity to repay. It may be costly or impossible to find by then, and a loan " +
@@ -783,9 +783,9 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
   def describeRule(rule: LiquidationRule, payload: Seq[Long], m: Market): String = rule match {
     case OracleRatio(_) if !m.hasOracle => s"auctioned from maturity only: its oracle rule has no price for $m"
     case AtMaturity(_) => "auctioned from maturity"
-    case OracleRatio(_) if payload.size >= 2 =>
-      s"split below ${Units.percent(payload(0))} at an oracle price at most ${payload(1)} blocks old, auctioned from maturity"
-    case OracleRatio(_) => "oracle rule without terms: auctioned from maturity only"
+    case OracleRatio(_) => oracleTerms(m, payload).fold("oracle rule without terms it accepts: auctioned from maturity only") { case (ratio, age) =>
+      s"split below ${Units.percent(ratio)} at an oracle price at most $age blocks old, auctioned from maturity"
+    }
   }
 }
 

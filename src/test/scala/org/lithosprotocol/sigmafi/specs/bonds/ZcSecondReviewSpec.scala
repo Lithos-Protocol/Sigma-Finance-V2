@@ -1,0 +1,119 @@
+package org.lithosprotocol.sigmafi
+package specs.bonds
+
+import org.ergoplatform.appkit._
+import org.ergoplatform.sdk.ErgoId
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
+import org.lithosprotocol.sigmafi.standard.{Market => StdMarket}
+import org.scalatest.propspec.AnyPropSpec
+import sigma.ast.{BoolToSigmaProp, ByteArrayConstant, EQ, ErgoTree}
+
+import scala.util.Try
+
+/** Regressions from the second review (2026-12-25): loans a borrower could make that nobody can liquidate. */
+class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
+  import BondSpecBase._
+  import ZcStandardSpecBase._
+
+  private val kinds = Seq[Kind](ErgBond, TokenBond)
+  private val MaxBox = 4096
+
+  /** A script of exactly `size` bytes. What it says does not matter: only that a box paying it must hold all of it. */
+  private def scriptOf(size: Int): Contract = {
+    def of(pad: Int) = Contract(ErgoTree.fromProposition(ErgoTree.defaultHeaderWithVersion(0),
+      BoolToSigmaProp(EQ(ByteArrayConstant(Array.fill(pad)(7.toByte)), ByteArrayConstant(Array[Byte](1))))))
+    val tree = of(size - (of(1000).propBytes.length - 1000))
+    tree.propBytes.length shouldBe size
+    tree
+  }
+
+  private def tokens(n: Int): Seq[Token] = (1 to n).map(i => Token(ErgoId.create(f"$i%02x" * 32), 1000000L))
+
+  private def bytesOf(box: UTXO, ctx: BlockchainContext): Int = inputAt(box, ctx, 0).bytes.length
+
+  /** The base's flow with `script` as the borrower. */
+  private def borrowedBy(f: Flow, script: Contract, priced: Boolean = false): Flow = {
+    val hash = bytesValue(hashOf(script))
+    val fixed = f.order.withRegNum(6, hash)
+    val order = if (!priced) fixed else {
+      val m = if (f.kind == ErgBond) StdMarket.Erg else StdMarket.SigUsd
+      val policies = ErgoValue.of(sigma.Colls.fromArray(Array(alwaysTrue(f.ctx).hashedValueBytes, Array.emptyByteArray)
+        .map(sigma.Colls.fromArray(_)))(sigma.collRType(sigma.ByteType)),
+        ErgoType.collType(org.ergoplatform.appkit.scalaapi.scalaByteType))
+      fixed.setContract(ZcStandardSpecBase.compiled(f.ctx).market(m).pricedOrder).withRegNum(8, policies).withRegNum(9, longsValue())
+    }
+    val made = inputAt(order, f.ctx, 0)
+    val in = if (priced) made.withCtxVar(2.toByte, liqVar(alwaysTrue(f.ctx))) else made
+    f.copy(order = order, orderIn = in, unit = f.unit.setTokens(Token(in.id, 1L)),
+      bond = f.bond.setTokens(Token(in.id, 2L) +: f.collateral: _*).withRegNum(4, bytesValue(in.id.getBytes)).withRegNum(5, hash),
+      principal = f.principal.setContract(script).withRegNum(4, bytesValue(in.id.getBytes)))
+  }
+
+  for (kind <- kinds; priced <- Seq(false, true)) property(
+    s"$kind priced=$priced order: the borrower's script is at most as long as the bond's, so a settlement can always pay it") {
+    withCtx { ctx =>
+      val limit = bondOf(ctx, kind).propBytes.length
+      def fill(size: Int) = { val f = borrowedBy(flow(ctx, kind), scriptOf(size), priced); (f, standardFillTx(f)) }
+      val (f, tx) = fill(limit)
+      accepts(f.holder, tx)
+      val (over, refused) = fill(limit + 1)
+      rejectsAtSigning(over.holder, refused)
+    }
+  }
+
+  for (kind <- kinds) property(s"$kind: with a longer script, a bond holding its debt could never settle; at the limit every split fits") {
+    withCtx { ctx =>
+      for ((name, rule, payload) <- Seq(("auction", scripts(ctx).auction, Seq.empty[Long]), ("oracle", scripts(ctx).oracle, Seq(15000L, 30L))))
+        withClue(s"$name: ") {
+          val own = if (kind == ErgBond) Nil else Seq(Token(SigUSD, 2000L))
+          def bondWith(script: Contract, n: Int): (Flow, InputUTXO, UTXO, UTXO) = {
+            val f = borrowedBy(flow(ctx, kind, collateral = tokens(n) ++ own, liq = rule, extra = payload), script)
+            val bond = inputAt(f.bond, ctx, 31)
+            val s = ruleAt(f, bond, f.maturity.toInt).asInstanceOf[org.lithosprotocol.sigmafi.standard.SettleNow]
+            (f, bond, vaultBox(f, bond.id, s.vaultErg, s.proceeds, 1.toByte), tagged(script, s.back.get._1, bond.id, s.back.get._2))
+          }
+          // 3,600 bytes: the loan can be paid out, and the bond made, but nothing can give the collateral back.
+          val (f, bond, vault, back) = bondWith(scriptOf(3600), 15)
+          bytesOf(f.principal, ctx) should be <= MaxBox
+          bytesOf(f.bond, ctx) should be <= MaxBox
+          val late = f.maturity.toInt + 100000
+          accepts(executor(ctx), settleTx(f, bond, late, vault, Some(back)))
+          bytesOf(back, ctx) should be > MaxBox // a node refuses that output
+          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, proceedsBox(f, bond), None))
+          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, vault, None))
+          // At the limit: the most tokens a bond can hold, and the borrower's box is still smaller than the bond.
+          val script = scriptOf(bondOf(ctx, kind).propBytes.length)
+          val most = (1 to 100).takeWhile(n => bytesOf(bondWith(script, n)._1.bond, ctx) <= MaxBox).last
+          val (g, _, _, largest) = bondWith(script, most)
+          most should be > 30
+          bytesOf(largest, ctx) should be < bytesOf(g.bond, ctx)
+        }
+    }
+  }
+
+  property("policy: collateral lists each token once, since common wallet software cannot spend a box that repeats one") {
+    withCtx { ctx =>
+      val twice = Seq(Token(SigUSD, 60L), Token(SigUSD, 60L))
+      for (kind <- kinds) withClue(s"$kind: ") {
+        // Judged alone, with the policy as the whole script of a box shaped like an offer.
+        def judged(collateral: Seq[Token]): Boolean = {
+          val f = flow(ctx, kind, collateral = collateral, extra = Seq(13000L, 30L), liq = scripts(ctx).oracle)
+          val shell = inputAt(UTXO(marketOf(ctx, kind).policy, 100 * minBox, Nil, Seq(bytesValue(hashOf(lenderTree(ctx))),
+            longsValue(0L, 1L, 100000L, batchingFee, batchingFee, 13000L, ctx.getHeight + 5000L, 1L, 30L, 0L, 0L))), ctx, 5)
+          scriptAllows(buildAt(ctx, f.height, Seq(shell, funding(ctx, f.holder, 1, slack, Seq(Token(f.asset, 2L)) ++ f.collateral)),
+            Seq(UTXO(lenderTree(ctx), minBox), f.bond), f.holder.getAddress, dataInputs = Seq(oracleBox(f))), 0)
+        }
+        judged(Seq(Token(SigUSD, 120L))) shouldBe true
+        judged(defaultCollateral ++ Seq(Token(SigUSD, 120L), Token(stableToken, 1L))) shouldBe true
+        judged(twice) shouldBe false
+        judged(Seq(Token(stableToken, 5L), Token(SigUSD, 120L), Token(stableToken, 5L))) shouldBe false
+      }
+      // Why: the rule lets anyone send such a bond whole to the lender, but the SDK refuses to sign it.
+      val f = flow(ctx, ErgBond, collateralValue = minBox, collateral = twice, liq = scripts(ctx).auction, extra = Nil)
+      val bond = inputAt(f.bond, ctx, 31)
+      val tx = settleTx(f, bond, f.maturity.toInt + 1440, proceedsBox(f, bond), None)
+      scriptAllows(tx, 0) shouldBe true
+      Try(executor(ctx).sign(tx)).isFailure shouldBe true
+    }
+  }
+}

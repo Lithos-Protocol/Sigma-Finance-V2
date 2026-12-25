@@ -263,6 +263,8 @@ object ExchangeCommands {
       metadataLine(app.shareMetadataIssues(v.shareId))
       val status =
         if (v.holding) "holds the bond unit; pull its settlement once the bond is repaid or liquidated"
+        else if (v.auctionOpen && Try(if (v.excess) app.excessPrice(v, app.height.toLong) else app.lotTarget(v, app.height.toLong)).isFailure)
+          "MALFORMED auction terms: its lot cannot be bought"
         else if (v.excess) {
           val m = Market.of(v.currencyToken)
           app.excessPrice(v, app.height.toLong) match {
@@ -327,7 +329,8 @@ object ExchangeCommands {
       claim.foreach { case (asset, n) =>
         println(s"  a claim on bond $asset" + (if (n > 1L) s" ($n shares per bond)" else ""))
         app.liveBondOf(a.token.id).foreach(b => println(s"    it repays ${Units.amount(b.repayment, b.market)} before height ${b.maturity}, on " +
-          s"${Fmt.contents(b.collateralErg, b.collateral)}" + (if (b.market.hasOracle) "" else s"; no oracle prices ${b.market}")))
+          s"${Fmt.contents(b.collateralErg, b.collateral)}" + (if (b.market.hasOracle) "" else s"; no oracle prices ${b.market}") + "\n    liquidation: " +
+          app.protocol.ruleOf(b.liqHash).fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload, b.market))))
       }
       if (app.unverifiedShares(a.token.id))
         println("  WARNING: a share vault names a bond for this token, but no standard share mint minted it: it claims nothing")

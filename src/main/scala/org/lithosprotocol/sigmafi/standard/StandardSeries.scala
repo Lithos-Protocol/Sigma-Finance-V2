@@ -397,13 +397,14 @@ trait StandardSeries extends AppBase { self: StandardApp =>
 
   private def depositWarnings(p: SeriesPool, allowUnswept: Boolean): Seq[String] = {
     val held = positions(p)
-    val off = held.filter(_.doubtful)
-    if (off.nonEmpty && !allowUnswept)
-      fail(s"${off.size} of the series' ${p.count} loans ended in a liquidation, or cannot be read, and are not swept yet: " +
+    // A loan the pool counts and the index does not show is as unknown as one whose bond cannot be read.
+    val off = held.count(_.doubtful) + math.max(0L, p.count - held.size)
+    if (off > 0L && !allowUnswept)
+      fail(s"$off of the series' ${p.count} loans ended in a liquidation, or cannot be read, and are not swept yet: " +
         "the price still counts them in full, so a deposit now could pay for a loss. Wait for the sweep (`sweep-series`), or pass --allow-unswept")
     val price = Try(oracle()).toOption.flatten
     val short = held.map(_.state).collect { case LivePosition(b) => b }.filter(b => price.exists(o => protocol.ratioBps(b, o.price).exists(_ < 10000L)))
-    (if (off.isEmpty) Nil else Seq(s"WARNING: ${off.size} liquidated loan(s) still count in full in the price (--allow-unswept)")) ++
+    (if (off == 0L) Nil else Seq(s"WARNING: $off loan(s) liquidated or not found still count in full in the price (--allow-unswept)")) ++
       (if (short.isEmpty) Nil else Seq(s"WARNING: ${short.size} live loan(s) hold less oracle-priced collateral than they repay, but count in full in the price"))
   }
 

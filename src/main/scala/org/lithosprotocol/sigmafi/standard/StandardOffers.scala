@@ -169,6 +169,11 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     val remainingLate = bond.maturity - slackAt
     val fee = o.fillFee(price)
     val cost = if (o.market.token.isEmpty) BigInt(price) + fee else BigInt(price)
+    val c = protocol.market(o.market)
+    // What this client can build. An offer outside it is still refunded, but must not claim a source another could take.
+    if (!o.policyHash.sameElements(c.policy.hashedValueBytes)) return Some("the offer names a collateral policy this client does not know")
+    if (o.delivers && (o.fractional.size < 3 || o.fractional.size > 16)) return Some("the offer's share terms are malformed")
+    if (o.delivers && !shares && deliveryMint(o).isEmpty) return Some("the offer delivers into a mint script this client does not know")
     val delivery = if (!o.delivers || shares) BigInt(MinBox) else BigInt(2L * MinBox) + o.fractional(1) + o.fractional(2)
     val ergBesidePrice = if (o.market.token.isEmpty) BigInt(price) else if (primary) BigInt(bond.terms(1)) else BigInt(MinBox)
     val ergOut = BigInt(fee) + delivery + (if (primary) o.feeReserve else 0L) + ergBesidePrice
@@ -326,6 +331,10 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     base.setValue(value)
   }
 
+  /** The share mint an offer delivers into, by the hash in its R9; None when this client does not know it. */
+  private def deliveryMint(o: StdOffer): Option[Contract] =
+    Seq(protocol.contracts.fractionalMint, protocol.market(o.market).dutchMint).find(_.hashedPropBytes.sameElements(o.mintHash))
+
   /** Where the offer sends a bond unit: to its owner, or into the share mint request it names. */
   private def unitDelivery(o: StdOffer, asset: ErgoId, eip4: Seq[org.ergoplatform.appkit.ErgoValue[_]]): (UTXO, Long) = {
     val owner = ownerTree(o.ownerHash, o.box, "offer owner")
@@ -333,9 +342,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     if (!o.delivers) (UTXO(Contract(owner), MinBox, Seq(Token(asset, 1L)),
       front :+ bytesValue(o.box.id.getBytes)), MinBox)
     else {
-      val mint = if (o.mintHash.sameElements(protocol.contracts.fractionalMint.hashedPropBytes)) protocol.contracts.fractionalMint
-        else protocol.market(o.market).dutchMint
-      if (!mint.hashedPropBytes.sameElements(o.mintHash)) fail("the offer delivers into a mint script this client does not know")
+      val mint = deliveryMint(o).getOrElse(fail("the offer delivers into a mint script this client does not know"))
       val funding = 2L * MinBox + o.fractional(1) + o.fractional(2)
       // Registers are dense: R7 to R9 need something in R4 to R6. A fill puts the asset's EIP-4 there; a
       // unit bought from an ask has none, so the shares' own metadata stands in.

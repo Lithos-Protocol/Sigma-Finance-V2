@@ -291,6 +291,7 @@ trait StandardShares extends AppBase { self: StandardApp =>
   /** The least currency a Dutch vault must hold after a sale at `at`, in its currency's raw units. */
   def lotTarget(v: StdShareVault, at: Long): Long = {
     val Seq(repayment, opening, floor, length, _, _, began) = v.auction
+    if (length < 1L) fail("the auction has no length")
     val since = math.min(math.max(at - began, 0L), length)
     val num = BigInt(repayment) * (BigInt(opening) * length - BigInt(opening - floor) * since)
     val den = BigInt(10000) * length
