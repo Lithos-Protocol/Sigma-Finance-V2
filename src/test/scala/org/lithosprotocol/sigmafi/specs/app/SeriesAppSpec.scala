@@ -3,6 +3,7 @@ package specs.app
 
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
+import org.lithosprotocol.sigmafi.app.AppSettings
 import org.lithosprotocol.sigmafi.app.Protocol._
 import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
 import org.lithosprotocol.sigmafi.standard._
@@ -423,6 +424,36 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       bond.head shouldBe s"ZCS-Bond-Unit-${order.id.toString.take(6)}"
       bond(1) should include(s""""market":"$m"""")
       bond(2) shouldBe "0"
+    }
+  }
+
+  property("storage-rent age: the client offers no old box as an owner's consent, and trusts no order spent that late") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val b = borrower(ctx)
+      val s = Scene(Market.Erg)
+      val made = w.h
+      val end = made + 1100000L
+      val order = w.cli(b, s.order(5, "5.2", 9, end)).head
+      // Every wallet box was made by now: past the limit none of them can cancel, until a new one arrives.
+      w.at(made + 1051200)
+      w.no(b, s"cancel-order ${order.id}") should include("about four years old")
+      w.chain.add(UTXO(scriptOf(b), erg("1")).setCreationHeight(w.now).toInput(ctx, ErgoId.create("77" * 32), 0.toShort)
+        .input.asInstanceOf[org.ergoplatform.appkit.impl.InputBoxImpl].getErgoBox)
+      w.cli(b, s"cancel-order ${order.id}")
+
+      w.at(made)
+      val filled = w.cli(b, s.order(5, "5.2", 9, end)).head
+      val bond = protocol.asBond(w.cli(lender(ctx), s"fill-order ${filled.id} --allow-liquidatable")(1)).get
+      w.now = made + 1060000
+      /** The node's word for the height the order was spent at. */
+      def verified(spentAt: Option[Int]): Boolean = new StandardApp(ctx, new FakeNode(w.chain, b) {
+        override def transactionById(id: String) = super.transactionById(id).map(j => spentAt.fold(j)(h =>
+          j.deepMerge(io.circe.Json.obj("inclusionHeight" -> io.circe.Json.fromInt(h)))))
+      }, AppSettings(), _ => (), protocol) { override def height: Int = w.now }.originVerified(bond)
+      verified(Some(made + 1051199)) shouldBe true
+      verified(Some(made + 1051200)) shouldBe false
+      verified(None) shouldBe false
     }
   }
 

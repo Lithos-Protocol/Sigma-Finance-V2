@@ -123,8 +123,8 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     // ─── purchases ──────────────────────────────────────────────────────────
     def order(price: Long = basicPrice, face: Long = if (erg) repaymentErg else 700L, end: Long = maturity,
               collateral: Seq[Token] = defaultCollateral, collateralValue: Long = 14L * Parameters.OneErg,
-              guard: Contract = null): Flow =
-      flow(ctx, kind, collateralValue = collateralValue, collateral = collateral,
+              guard: Contract = null, expiry: Long = -1L): Flow =
+      flow(ctx, kind, collateralValue = collateralValue, collateral = collateral, expiry = expiry,
         principalValue = if (erg) price else minBox, principalAssets = currency(price),
         fixedMaturity = end, repayment = face, liq = zc.oracleRule, guard = guard, extra = Seq(15000L, 60L, 16000L))
 
@@ -263,13 +263,13 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
   }
 
   /** One whole unit of a live bond at an ordinary ask. The seller put `fee` into the bond as its liquidation reserve. */
-  protected case class Listing(w: World, fee: Long, face: Long = -1L) {
+  protected case class Listing(w: World, fee: Long, face: Long = -1L, expiry: Long = -1L) {
     import w.{ctx, erg, kind}
     val price: Long = w.basicPrice
     val f: Flow = flow(ctx, kind, collateralValue = 14L * Parameters.OneErg, principalValue = if (erg) price else minBox,
       principalAssets = w.currency(price), fixedMaturity = maturity,
       repayment = if (face >= 0) face else if (erg) repaymentErg else 700L,
-      liq = w.zc.oracleRule, extra = Seq(15000L, 60L, 16000L), fee = fee)
+      liq = w.zc.oracleRule, extra = Seq(15000L, 60L, 16000L), fee = fee, expiry = expiry)
     val bond: InputUTXO = output(filled(f), 1)
     val raw: InputUTXO = at(inputAt(UTXO(w.zc.saleOrder, 3 * minBox, f.unit.tokens,
       Seq(bytesValue(hashOf(otherTree(ctx))), longsValue(1L, 1L, 1L, f.expiry))), ctx, 2), 0, 0)

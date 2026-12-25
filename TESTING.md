@@ -29,7 +29,7 @@ shared with c-bonds; anything in this file or the repository takes precedence ov
 
 ## Series pools
 
-The `ZC_Series_*` contracts and their client have ten suites, signed offline in both markets:
+The `ZC_Series_*` contracts and their client have eleven suites, signed offline in both markets:
 
 ```text
 sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
@@ -44,6 +44,7 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
 | `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own new loan |
 | `SeriesRulesSpec` | A second pricing and settlement rule from loan to sweep, rules that allow or refuse everything, and the slot's last resort |
 | `SeriesRefreshSpec` | Pool and slot refresh |
+| `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also searches the sources for an owner check with no age limit |
 | `SeriesLithosOrderSpec` | The protected order: chained checks, sweeps and fills, forged proofs and progress |
 | `SeriesAppSpec` | The CLI end to end, also with every transaction landing 3 blocks late |
 | `SeriesLivePlanSpec` | Signs every step of `sbt livetest-series`, SigUSD track included, in two different orders |

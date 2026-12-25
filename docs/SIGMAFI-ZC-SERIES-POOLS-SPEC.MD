@@ -2541,7 +2541,7 @@ The [`ZC_Series_*` sources](../contracts/bonds/series/) are complete contracts,
 separate from the `EXP_*` families and the prototypes. The
 [guide](ZC_SERIES_POOLS.md) covers boxes, terms and commands. The
 [reference](ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The largest
-is 2,232 bytes.
+is 2,266 bytes.
 
 **What was built as designed.** Accrual entry with five totals in R4 (§4.8).
 Average-rate loans with a fixed charge (§4.9). `H` on both purchase paths. One
@@ -2640,7 +2640,7 @@ supply, every mint bound, forged proofs and 30-token lots. A lot with 30
 tokens is 2,928 bytes. The CLI suite runs both markets from mint to close,
 also with each transaction landing three blocks late. The live plan's 65
 transactions are signed in two different orders and return every token, for
-miner fees alone. The full repository run passed 831 tests. A Lithos
+miner fees alone. The full repository run passed 841 tests. A Lithos
 check of 200 loans costs about 73,000 units and
 15,500 bytes, and the fill after it about 24,000 units.
 
@@ -2662,9 +2662,15 @@ keeps those three registers for the name:
 | R8 `Coll[Long]` | Mint fee, initial ERG reserve, then the 27 to 35 terms |
 | R9 `Coll[Coll[Byte]]` | The series unit's name, description and decimals |
 
-Only the two `ZC_Series_PoolMint` trees changed. The new ones are signed offline
+Only the two `ZC_Series_PoolMint` trees changed for this. The new ones are signed offline
 and have not run on a node. No request in the old layout was open when they
 changed.
+
+**Storage-rent age.** From 1,051,200 blocks of age the node may let anyone spend a box without
+running its script. On 24 December 2026 every owner check gained that age limit: the mint request, resting
+intents and the protected order, whose producer check has it too. Both purchase paths require the issuing
+order to be younger. This changes the guard, and so every series tree that pins it. The live run above used the
+earlier trees.
 
 **Not shown.** A SigUSD series, a filled protected order and a refresh have not run
 on a node. The Lithos IDs compiled into the
@@ -2723,7 +2729,7 @@ settlement rule from the back, so the two do not collide.
 3. **Borrower's refund.** The settlement rule sets it, so §1.2 holds only for
    rules that keep it. The client knows the default and names it. It lends
    nothing from a series on any other.
-4. **Size and cost.** The purchase operations shrank to at most 1,276 bytes and
+4. **Size and cost.** The purchase operations shrank to at most 1,276 bytes (1,294 with the age limit of §8.7) and
    the slot to 1,478. The rules are at most 400 and 662 bytes. The largest
    purchase measured used 39,554 cost units and 8,368 bytes, the largest pull or
    single sale 34,014 units.

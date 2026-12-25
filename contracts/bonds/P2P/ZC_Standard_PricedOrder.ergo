@@ -155,8 +155,11 @@
         }
     } else {
         // Cancel: an independent borrower-authorized co-spend, valid even for malformed terms.
+        // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+        // without running its script, so its presence would not show that its owner agreed.
         val borrowerAuth = INPUTS.exists { (b: Box) =>
-            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash
+            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash &&
+            b.creationInfo._1 > HEIGHT - 1051200
         }
         if (borrowerAuth) {
             sigmaProp(true)

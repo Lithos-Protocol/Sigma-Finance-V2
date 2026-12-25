@@ -110,10 +110,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
    * proves nothing.
    */
   def originVerified(bond: StdBond): Boolean =
-    node.boxById(bond.asset.toString).exists { json =>
-      NodeJson.spentBy(json).isDefined &&
-        Try(NodeJson.box(json)).toOption.exists(o => protocol.orderMarket(o.input.getErgoTree).contains(bond.market))
-    }
+    spentOrigin(bond.asset.toString).exists(o => protocol.orderMarket(o.input.getErgoTree).contains(bond.market))
 
   /**
    * A bond asset's bond as its terms stand: the live bond, or once settled, the bond box the settlement

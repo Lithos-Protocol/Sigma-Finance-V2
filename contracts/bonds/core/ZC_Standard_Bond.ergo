@@ -151,8 +151,11 @@
         // alone (its size) is folded at compile time, which gives the ERG and token bonds different
         // templates and breaks listing every bond by template hash.
         val noToken = SELF.id.slice(0, 0)
+        // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+        // without running its script, so its presence would not show that its owner agreed.
         val borrowerAuth = INPUTS.exists { (b: Box) =>
-            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash
+            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash &&
+            b.creationInfo._1 > HEIGHT - 1051200
         }
 
         if (fee < 0L || fee > SELF.value - 1000000L) {

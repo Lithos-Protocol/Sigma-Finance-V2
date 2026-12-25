@@ -19,8 +19,11 @@
     // Expiry refunds use var 0 (Int output index), independently packable without a pool.
 
     val owner = SELF.R4[Coll[Byte]].get
+    // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+    // without running its script, so its presence would not show that its owner agreed.
     val cancel = INPUTS.exists { (b: Box) =>
-        b.id != SELF.id && blake2b256(b.propositionBytes) == owner
+        b.id != SELF.id && blake2b256(b.propositionBytes) == owner &&
+        b.creationInfo._1 > HEIGHT - 1051200
     }
     if (cancel) {
         sigmaProp(true)

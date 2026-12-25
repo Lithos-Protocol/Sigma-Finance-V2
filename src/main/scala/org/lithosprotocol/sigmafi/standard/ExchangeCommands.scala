@@ -333,17 +333,14 @@ object ExchangeCommands {
     if (offers.isEmpty) println("No lend offers.")
     offers.foreach { o =>
       val m = o.market
-      println(s"Offer ${o.box.id}  (${m})" + (if (o.legacy) "  [LEGACY]" else ""))
-      if (o.legacy)
-        println("  NOTE: legacy LendOffer contract (deprecated); still fillable, cancellable and refundable, " +
-          "or cancel and recreate with `create-offer` to migrate to the current contract")
+      println(s"Offer ${o.box.id}  (${m})")
       println(s"  capital ${Units.amount(o.capital, m)} at a simple yield per 262800 blocks of ${o.curve.describe}, or better; " +
         s"bonds maturing in ${o.minBlocks} to ${o.maxBlocks} blocks; minimum price ${Units.amount(o.minPrice, m)}")
       println(s"  oracle-rule bonds at a ratio of at least ${Units.percent(o.floorBps)}, oracle at most ${o.maxAge} blocks old")
       println((if (m.token.isEmpty) s"  batcher fee ${Fmt.erg(o.batcherFee)}"
         else s"  batcher budget ${Fmt.erg(o.batcherBudget)}; total ERG spend budget ${Fmt.erg(o.spendBudget)}; " +
           s"minimum fill ${Units.percent(o.minFillBps)} of original ${Units.amount(o.originalCapital, m)}; " +
-          s"expiry refund fee ${Fmt.erg(o.batcherFee)}") + s"; new-bond fee reserve ${Fmt.erg(o.feeReserve)}" +
+          s"expiry refund fee ${Fmt.erg(o.batcherFee)}") + s"; liquidation fee reserve ${Fmt.erg(o.feeReserve)}" +
         (if (o.terms(10) > 0L) s"; Selective/Dutch shares with an auction floor of at least ${Units.percent(o.terms(9))} " +
           s"and an expiry of at most ${o.terms(10)} blocks" else ""))
       if (o.delivers) {

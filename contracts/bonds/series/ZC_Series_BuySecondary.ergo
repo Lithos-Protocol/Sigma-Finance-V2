@@ -15,13 +15,16 @@
     val next = OUTPUTS(getVar[Int](6).get)
     val payout = OUTPUTS(getVar[Int](7).get)
     val asset = ask.tokens(0)._1
-    val issuer = blake2b256(Global.deserializeTo[Box](origin).propositionBytes)
+    val issuing = Global.deserializeTo[Box](origin)
+    val issuer = blake2b256(issuing.propositionBytes)
     val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
     val price = if (erg) payout.value else if (payout.tokens(0)._1 == CONST_REPAYMENT_TOKEN)
         payout.tokens(0)._2 else 0L
     val ergPrice = if (erg) price else 1000000L
     val empty = SELF.id.slice(0, 0)
+    // The issuing order is under 1051200 blocks old, so it was spent by its own script and not for storage rent.
     val source = ask.id != SELF.id && ask.tokens(0)._2 == 1L && blake2b256(origin) == asset &&
+        issuing.creationInfo._1 > HEIGHT - 1051200 &&
         (issuer == CONST_ORDER_HASH || issuer == CONST_PRICED_ORDER_HASH) &&
         blake2b256(bond.propositionBytes) == CONST_BOND_HASH && bond.tokens(0) == (asset, 2L) &&
         blake2b256(payout.propositionBytes) == ask.R4[Coll[Byte]].get &&

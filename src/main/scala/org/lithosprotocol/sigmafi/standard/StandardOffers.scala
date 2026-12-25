@@ -33,11 +33,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
   import StandardProtocol._
 
   def offers(): Seq[StdOffer] = {
-    val hashes = (protocol.offerTemplateHash +: protocol.legacyOfferTemplateHashes).map(Base16.encode).distinct
-    val seen = scala.collection.mutable.HashSet.empty[String]
-    hashes.flatMap(h => decoded(nodeApi.unspentByTemplateHash(h)))
-      .filter(b => seen.add(b.id.toString))
-      .flatMap(protocol.asOffer)
+    decoded(nodeApi.unspentByTemplateHash(Base16.encode(protocol.offerTemplateHash))).flatMap(protocol.asOffer)
   }
 
   // ═══ CREATE, CANCEL, REFUND ═══════════════════════════════════════════════
@@ -112,7 +108,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       (if (m.token.isEmpty) s"batcher fee ${Fmt.erg(s.batcherFee)} per fill"
        else s"batcher reward budget ${Fmt.erg(budgetTerms(3))}, proportional to the filled capital; " +
          s"minimum fill ${Units.percent(s.minFillBps)} of original capital; total ERG spend budget ${Fmt.erg(budgetTerms(1))}") +
-        s"; new bonds carry a ${Fmt.erg(s.feeReserve)} fee reserve",
+        s"; bond liquidation fee reserve ${Fmt.erg(s.feeReserve)} (exact for new bonds, minimum for secondary buys)",
       if (s.auctionExpiry == 0L) "buys no shares"
       else s"buys Selective or Dutch shares with an auction floor of at least ${Units.percent(s.auctionFloorBps)} and an " +
         s"expiry of at most ${s.auctionExpiry} blocks",
@@ -205,6 +201,8 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       bond.collateral.size > MaxCollateralTokens)
       Some(s"the bond carries ${bond.collateral.size} distinct collateral tokens (over the $MaxCollateralTokens-token " +
         "limit for Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit)")
+    else if (!primary && bond.feeReserve < o.feeReserve)
+      Some(s"the bond's liquidation reserve ${Fmt.erg(bond.feeReserve)} is under the offer's ${Fmt.erg(o.feeReserve)}")
     else if (!bond.liqHash.sameElements(rule)) Some("the bond's liquidation rule is not the oracle rule the offer's policy requires")
     else if (bond.payload.size < 2 || bond.payload(0) < o.floorBps || bond.payload(1) < o.maxAge || bond.payload(1) > 100000L)
       Some(s"the bond's own ratio is under ${Units.percent(o.floorBps)} or its oracle age is outside ${o.maxAge} to 100000 blocks")
@@ -418,11 +416,9 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     saleGuardRefusal(ask, bond, oracle).foreach(r => fail(s"the ask's sale guard refuses this sale: $r"))
     oracle.foreach(readableOracle)
 
-    val originBytes = nodeApi.boxById(asset.toString).filter(j => NodeJson.spentBy(j).isDefined)
-      .flatMap(j => Try(NodeJson.box(j)).toOption).map(_.bytes).getOrElse(fail(s"the order that minted $asset is not in the node's index"))
+    val originBytes = youngOrigin(asset.toString, s"the order that minted $asset").bytes
     val requestBytes = shares.map { v =>
-      val request = nodeApi.boxById(v.shareId.toString).flatMap(j => Try(NodeJson.box(j)).toOption)
-        .getOrElse(fail("the request that minted the shares is not in the node's index"))
+      val request = youngOrigin(v.shareId.toString, "the request that minted the shares")
       val req = protocol.asShareRequest(request).getOrElse(fail("the shares were not minted by a standard share mint"))
       shareRefusal(o, req).foreach(fail)
       request.bytes

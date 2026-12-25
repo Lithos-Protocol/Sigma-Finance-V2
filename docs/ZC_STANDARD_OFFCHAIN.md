@@ -30,7 +30,7 @@ Four principles:
 |---|---|---|
 | Deployment | Each tree pins the hashes of the trees it reads | Whether each market's constants agree (an order's repayment token and its bond's, an offer's five constants). Pinned in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md). |
 | Expressions | Their hashes only (bond R8, fixed order R8, priced order R8, offer R6, priced ask R6) | The expression bytes a spender supplies; whether a bond's liquidation rule is the one compiled for its market |
-| Verification | Origin and state checks inside the lend offer | Every other reader (wallet, UI, a direct purchase) runs the recipe in SigmaBonds.MD itself |
+| Verification | Origin and state checks inside the lend offer | Every other reader (wallet, UI, a direct purchase) runs the recipe in SigmaBonds.MD itself, and trusts an order or mint request only if it was spent under 1,051,200 blocks after its creation height |
 | Scripts behind hashes | Borrower, owner and seller as blake2b256 of their scripts | Finding the script to pay: **script disclosure** below |
 | Token metadata | A bond unit's EIP-4 R4 and R5 exist and R6 is "0"; a share's R4 to R6 copy its request's R9 | Every name and description: **token metadata** below |
 | Share count | 1 ≤ N ≤ 1,000,000,000 | N and decimals: **share count** below |
@@ -480,7 +480,7 @@ when the order's oracle age is at least the offer's. The values are the CLI's cu
 Token offers also enforce a proportional total ERG budget covering rewards, box funding and reserves.
 The original capital and both budgets survive every continuation. A 1% minimum therefore permits at
 most 100 fills, while splitting cannot increase total batcher reward. Fixed box/reserve costs may require
-a larger fill. See [the review's formulas and CLI options](./AUDIT_REVIEW_2026-11-14.md#token-rewards-and-total-erg-protection).
+a larger fill. See `contracts/bonds/P2P/ZC_Standard_LendOffer.ergo` and `SigmaBonds.MD` for the exact formulas and CLI options.
 
 No defaults, ever: principal, repayment, collateral, maturity, liquidation ratio, yield, collateral
 floor, a yield curve, an ask's price, the opening and floor of a Dutch or Selective auction, and the

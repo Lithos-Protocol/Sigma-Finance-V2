@@ -63,8 +63,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   }
   private val origins = scala.collection.mutable.Map.empty[ErgoId, Option[SeriesRequest]]
   private def seriesOrigin(id: ErgoId): Option[SeriesRequest] = origins.getOrElseUpdate(id,
-    nodeApi.boxById(id.toString).filter(NodeJson.spentBy(_).isDefined)
-      .flatMap(j => Try(NodeJson.box(j)).toOption).flatMap(series.asRequest))
+    spentOrigin(id.toString).flatMap(series.asRequest))
 
   /** The rules this client builds a series with, and the only ones whose behaviour it can state. */
   private def standardRules(m: Market): SeriesRules =
@@ -339,8 +338,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     saleGuardRefusal(ask, bond, o).foreach(r => fail(s"the ask's sale guard refuses this sale: $r"))
     o.foreach(readableOracle)
     bondBorrowerTree(bond)
-    val origin = nodeApi.boxById(bond.asset.toString).filter(NodeJson.spentBy(_).isDefined)
-      .flatMap(j => Try(NodeJson.box(j)).toOption).map(_.bytes).getOrElse(fail(s"the order that minted ${bond.asset} is not in the node's index"))
+    val origin = youngOrigin(bond.asset.toString, s"the order that minted ${bond.asset}").bytes
     val (slot, next) = bought(p, bond, price, MinBox, primary = false, o.fold(0L)(_.price), Seq.fill(3)(bytesValue(Array.emptyByteArray)))
     val spend = Seq(2 -> 0, 3 -> 0, 5 -> 1, 6 -> 2, 7 -> 0).foldLeft(purchaseInput(p, _.buySecondary)
       .withCtxVar(4.toByte, bytesValue(origin))) { case (b, (id, i)) => b.withCtxVar(id.toByte, intValue(i)) }

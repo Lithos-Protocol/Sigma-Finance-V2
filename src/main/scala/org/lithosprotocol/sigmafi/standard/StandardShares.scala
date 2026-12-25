@@ -90,11 +90,9 @@ trait StandardShares extends AppBase { self: StandardApp =>
    * bond asset was minted by a standard order. The mint fixed the supply at 2N+1 with N+1 in this vault.
    */
   def shareVerified(v: StdShareVault): Boolean =
-    nodeApi.boxById(v.shareId.toString).exists { json =>
-      NodeJson.spentBy(json).isDefined && Try(NodeJson.box(json)).toOption.flatMap(protocol.asShareRequest).exists { req =>
-        req.bondAsset == v.bondAsset && req.shares == v.n &&
-          (if (v.dutch) req.dutch.exists(_.token == v.currencyToken) else req.dutch.isEmpty)
-      }
+    spentOrigin(v.shareId.toString).flatMap(protocol.asShareRequest).exists { req =>
+      req.bondAsset == v.bondAsset && req.shares == v.n &&
+        (if (v.dutch) req.dutch.exists(_.token == v.currencyToken) else req.dutch.isEmpty)
     } && assetMarket(v.bondAsset).isDefined
 
   /** A share's vault, only when the share is genuine (`shareVerified`). */
@@ -102,8 +100,7 @@ trait StandardShares extends AppBase { self: StandardApp =>
 
   /** The market a bond asset belongs to, read from the order that minted it, which also proves it genuine. */
   def assetMarket(asset: ErgoId): Option[Market] =
-    nodeApi.boxById(asset.toString).filter(j => NodeJson.spentBy(j).isDefined)
-      .flatMap(j => Try(NodeJson.box(j)).toOption).flatMap(b => protocol.orderMarket(b.input.getErgoTree))
+    spentOrigin(asset.toString).flatMap(b => protocol.orderMarket(b.input.getErgoTree))
 
   /**
    * The box holding a bond asset's 2-unit reserve: the live bond, or the vault its settlement paid. A Dutch

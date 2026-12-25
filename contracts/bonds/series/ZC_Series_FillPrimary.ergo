@@ -17,7 +17,8 @@
     val price = if (erg) bond.R6[Coll[Long]].get(1) else bond.R7[Coll[(Coll[Byte], Long)]].get(0)._2
     val fee = bond.R9[Coll[Long]].get(0)
     val ergPrice = bond.R6[Coll[Long]].get(1) + fee
-    val source = index >= 3 && getVar[Int](2).isDefined == false && getVar[Int](3).isDefined == false &&
+    // The order is under 1051200 blocks old: from that age the node may spend it without running its script.
+    val source = index >= 3 && order.creationInfo._1 > HEIGHT - 1051200 && getVar[Int](2).isDefined == false && getVar[Int](3).isDefined == false &&
         (issuer == CONST_ORDER_HASH || issuer == CONST_PRICED_ORDER_HASH) &&
         blake2b256(bond.propositionBytes) == CONST_BOND_HASH && bond.tokens(0) == (asset, 2L) &&
         fee == SELF.R5[Coll[Long]].get(4)

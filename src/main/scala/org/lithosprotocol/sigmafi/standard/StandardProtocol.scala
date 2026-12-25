@@ -294,9 +294,9 @@ case class StdLot(box: InputUTXO, market: Market, sellerHash: Array[Byte], terms
   /** The least the lot sells for at `height`: the opening, falling in a straight line to the floor. */
   def price(height: Long): Long = {
     val at = height.max(start).min(end)
-    val span = BigInt(end - start)
+    val span = BigInt(end) - BigInt(start)
     // paid * span >= opening * span - (opening - floor) * (at - start), rounded up.
-    val owed = BigInt(opening) * span - BigInt(opening - floor) * (at - start)
+    val owed = BigInt(opening) * span - (BigInt(opening) - BigInt(floor)) * (BigInt(at) - BigInt(start))
     ((owed + span - 1) / span).toLong
   }
   /** What the buyer takes: every token, and for a token currency the nanoERG too. */
@@ -304,15 +304,14 @@ case class StdLot(box: InputUTXO, market: Market, sellerHash: Array[Byte], terms
 }
 
 /**
- * A lend offer. R5 terms: 0 minimum yield bps, 1 min and 2 max blocks to maturity, 3 batcher fee, 4 new-bond
- * fee reserve, 5 collateral floor bps, 6 expiry, 7 minimum price, 8 oracle age, 9 min auction floor, 10 max
+ * A lend offer. R5 terms: 0 minimum yield bps, 1 min and 2 max blocks to maturity, 3 batcher fee, 4 liquidation
+ * fee reserve (exact for new bonds, minimum for existing bonds/shares), 5 collateral floor bps, 6 expiry, 7 minimum price, 8 oracle age, 9 min auction floor, 10 max
  * auction expiry. Token offers append 11 original capital, 12 total ERG spend budget, 13 minimum fill
  * bps of original capital, 14 batcher reward budget. Then the yield curve: up to 20 (yield bps, blocks left)
  * points. R7, R8, R9: fractional terms, metadata, mint hash.
  */
 case class StdOffer(box: InputUTXO, market: Market, ownerHash: Array[Byte], terms: Seq[Long],
-                    policyHash: Array[Byte], fractional: Seq[Long], metadata: Seq[Array[Byte]], mintHash: Array[Byte],
-                    legacy: Boolean = false) {
+                    policyHash: Array[Byte], fractional: Seq[Long], metadata: Seq[Array[Byte]], mintHash: Array[Byte]) {
   /** The offer's minimum yield: the floor of its curve, and with no points its one yield. */
   def yieldBps: Long = terms(0)
   def curve: YieldCurve = YieldCurve(terms(0), StandardProtocol.curvePoints(terms.drop(StandardProtocol.offerBase(market))))
@@ -342,8 +341,7 @@ case class StdOffer(box: InputUTXO, market: Market, ownerHash: Array[Byte], term
  * and their terms. Recognizing a box's script and shape does not prove its asset genuine; see `originOf` in
  * the app for that.
  */
-class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
-                       val legacyOffers: Map[Market, Contract] = StandardPins.legacyOffers) {
+class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
 
   import StandardProtocol._
 
@@ -355,12 +353,6 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
 
   private def marketWhere(tree: ErgoTree, of: MarketContracts => Contract): Option[Market] =
     Market.all.find(m => sameTree(tree, of(market(m)).ergoTree))
-
-  def legacyOfferMarket(tree: ErgoTree): Option[Market] =
-    Market.all.find(m => legacyOffers.get(m).exists(c => sameTree(tree, c.ergoTree)))
-
-  def offerMarket(tree: ErgoTree): Option[(Market, Boolean)] =
-    marketWhere(tree, _.offer).map(_ -> false).orElse(legacyOfferMarket(tree).map(_ -> true))
 
   def bondMarket(tree: ErgoTree): Option[Market] = marketWhere(tree, _.bond)
   def orderMarket(tree: ErgoTree): Option[Market] = marketWhere(tree, _.order).orElse(marketWhere(tree, _.pricedOrder))
@@ -458,11 +450,6 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
   val askTemplateHash: Array[Byte] = templateHash(market(Market.Erg).saleOrder.ergoTree)
   val pricedAskTemplateHash: Array[Byte] = templateHash(market(Market.Erg).pricedAsk.ergoTree)
   val offerTemplateHash: Array[Byte] = templateHash(market(Market.Erg).offer.ergoTree)
-  val legacyOfferTemplateHashes: Seq[Array[Byte]] =
-    Market.all.flatMap(legacyOffers.get).map(c => templateHash(c.ergoTree))
-      .foldLeft(Seq.empty[Array[Byte]]) { (acc, h) => if (acc.exists(_.sameElements(h))) acc else acc :+ h }
-  val legacyOfferTemplateHash: Array[Byte] =
-    legacyOfferTemplateHashes.headOption.getOrElse(templateHash(StandardPins.legacyOffers(Market.Erg).ergoTree))
   val dutchMintTemplateHash: Array[Byte] = templateHash(market(Market.Erg).dutchMint.ergoTree)
   val lotTemplateHash: Array[Byte] = templateHash(market(Market.Erg).lotAuction.ergoTree)
 
@@ -509,7 +496,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
   }
 
   def asOffer(box: InputUTXO): Option[StdOffer] = for {
-    (m, isLegacy) <- offerMarket(box.input.getErgoTree)
+    m <- marketWhere(box.input.getErgoTree, _.offer)
     owner <- bytesReg(box, 4) if owner.length == 32
     terms <- longsReg(box, 5) if offerTermsShape(m, terms.length)
     policyRecord <- bytesReg(box, 6) if policyRecord.length == 32 || policyRecord.length == 64
@@ -517,7 +504,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
     fractional <- longsReg(box, 7)
     metadata <- bytesListReg(box, 8)
     mint <- bytesReg(box, 9)
-  } yield StdOffer(box, m, owner, terms.toSeq, policy, fractional.toSeq, metadata, mint, legacy = isLegacy)
+  } yield StdOffer(box, m, owner, terms.toSeq, policy, fractional.toSeq, metadata, mint)
 
   def asLot(box: InputUTXO): Option[StdLot] = for {
     m <- marketWhere(box.input.getErgoTree, _.lotAuction)
@@ -541,7 +528,6 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
   /** A short name for a script this client knows, for transaction summaries. */
   def nameOf(tree: ErgoTree): Option[String] =
     contracts.entries.find(e => !e.expression && sameTree(tree, e.contract.ergoTree)).map(e => s"ZC_Standard_${e.label}")
-      .orElse(legacyOfferMarket(tree).map(m => s"ZC_Standard_LendOffer $m (legacy)"))
 
   /** Whether a script is one of the share mint requests: ZC_Standard_FractionalMint or a Dutch mint. */
   def isShareMint(tree: ErgoTree): Boolean =
@@ -555,8 +541,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load,
   def namedScriptRegister(tree: ErgoTree): Option[Int] =
     if (orderMarket(tree).isDefined) Some(6)
     else if (bondMarket(tree).isDefined) Some(5)
-    else if (Seq[MarketContracts => Contract](_.offer, _.saleOrder, _.pricedAsk, _.lotAuction).exists(marketWhere(tree, _).isDefined) ||
-      legacyOfferMarket(tree).isDefined) Some(4)
+    else if (Seq[MarketContracts => Contract](_.offer, _.saleOrder, _.pricedAsk, _.lotAuction).exists(marketWhere(tree, _).isDefined)) Some(4)
     else if (sameTree(tree, contracts.wrapMint.ergoTree)) Some(4)
     else if (isShareMint(tree)) Some(7)
     else None

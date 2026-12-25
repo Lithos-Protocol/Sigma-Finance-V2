@@ -34,7 +34,8 @@
     //   3 ERG batcher fee per fill, and expiry refund fee for either market, nanoERG. A fill needs at least 2000000
     //     (0.002 ERG), the floor every standard batching fee shares; an offer below it never fills,
     //     and its owner cancels it or anyone refunds it after expiry.
-    //   4 lender liquidation fee reserve to put in a NEW bond, nanoERG, exact
+    //   4 lender liquidation fee reserve, nanoERG: exact in a NEW bond, minimum in an EXISTING bond
+    //     (or the bond behind purchased shares) so passive offers cannot be sold unliquidatable bonds
     //   5 collateral floor in basis points of the repayment, and 8 maximum oracle age in blocks: read only
     //     by the collateral policy expression
     //   6 expiry height; fills require HEIGHT < expiry, and from then on anyone may refund
@@ -156,10 +157,12 @@
     //
     // EXPIRY REFUND (anyone, once HEIGHT >= R5(6))
     // Var 0 names the refund: at the owner script, R4 = this box's id, every token of this box, and
-    // at least this value less the batcher fee R5(3). The tag lets an owner that is a contract,
-    // which cannot co-sign a cancel, recognise its own capital. Several offers may be refunded in
-    // one transaction, each to its own tagged output. A fee too small to pay a batcher leaves the
-    // box for the owner to cancel.
+    // at least this value less the batcher fee R5(3) (requiring R5(3) >= 0; if R5(3) exceeds
+    // SELF.value - 1000000, e.g. on a partially-filled ERG dust continuation, no fee may be deducted
+    // and the full SELF.value must return). The tag lets an owner that is a contract, which cannot
+    // co-sign a cancel, recognise its own capital. Several offers may be refunded in one transaction,
+    // each to its own tagged output. A fee too small to pay a batcher leaves the box for the owner
+    // to cancel or self-refund.
     //
     // LIMITS OF THIS DRAFT
     // - Best execution is not enforced. The offer never does worse than its terms, but a batcher
@@ -175,8 +178,11 @@
     // - Storage rent, serialization and maximum cost are unverified.
 
     val ownerHash = SELF.R4[Coll[Byte]].get
+    // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+    // without running its script, so its presence would not show that its owner agreed.
     val ownerAuth = INPUTS.exists { (b: Box) =>
-        b.id != SELF.id && blake2b256(b.propositionBytes) == ownerHash
+        b.id != SELF.id && blake2b256(b.propositionBytes) == ownerHash &&
+        b.creationInfo._1 > HEIGHT - 1051200
     }
 
     if (ownerAuth) {
@@ -197,12 +203,16 @@
             sigmaProp(false)
         } else if (HEIGHT.toLong >= terms(6)) {
             // Expiry refund, by anyone: everything goes back to the owner, less the batcher fee.
+            // If terms(3) exceeds SELF.value - 1000000 (e.g. a partially-filled ERG continuation dust
+            // box or misconfigured fee), no fee may be deducted and the full SELF.value must return.
             val refund = OUTPUTS(nextIndex)
             sigmaProp(
+                terms(3) >= 0L &&
                 blake2b256(refund.propositionBytes) == ownerHash &&
                 refund.R4[Coll[Byte]].get == SELF.id &&
                 refund.tokens == SELF.tokens &&
-                refund.value >= SELF.value - terms(3)
+                (if (terms(3) <= SELF.value - 1000000L) refund.value >= SELF.value - terms(3)
+                 else refund.value >= SELF.value)
             )
         } else if ((policyRecord.size != 32 && policyRecord.size != 64) ||
             (fractional.size != 0 && (fractional.size < 3 || fractional.size > 16))) {
@@ -250,8 +260,11 @@
 
             val sourceValid = if (primary) {
                 // The order lends in the repayment asset alone, so its principal is the price.
+                // It must be under 1051200 blocks old: from that age the node may spend it for storage rent
+                // without running its script, and nothing would vouch for the bond.
                 val order = INPUTS(0)
                 !(getVar[Int](3).isDefined) &&
+                order.creationInfo._1 > HEIGHT - 1051200 &&
                 (blake2b256(order.propositionBytes) == CONST_ORDER_HASH ||
                  blake2b256(order.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
                 asset == order.id && traded == asset && units == 1L &&
@@ -287,10 +300,14 @@
                 payoutIndex != nextIndex && payoutIndex != getVar[Int](5).get &&
                 tokenValid &&
                 blake2b256(originBytes) == asset &&
+                // As for a new bond: an origin still this young was spent by its own script. So was a share
+                // request, which cannot be older: no output is stamped below its inputs' creation heights.
+                origin.creationInfo._1 > HEIGHT - 1051200 &&
                 (blake2b256(origin.propositionBytes) == CONST_ORDER_HASH ||
                  blake2b256(origin.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
                 blake2b256(bond.propositionBytes) == CONST_BOND_HASH &&
-                bond.tokens(0)._2 == 2L
+                bond.tokens(0)._2 == 2L &&
+                lender(0) >= terms(4)
             }
 
             // Fills run only before the expiry, R5(6): from then on this box can only be refunded.

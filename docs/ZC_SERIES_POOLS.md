@@ -160,6 +160,9 @@ The client also refuses some things the contracts allow:
 
 ## Limits to know before using one
 
+- **Cancelling needs a recent box.** A request or resting order is cancelled beside another box at the owner's address,
+  which must be under 1,051,200 blocks old (about four years). Older boxes can be spent for storage rent without the owner.
+
 - **An unswept loss is still in the price.** The contract cannot tell that a loan has already failed. The client check
   above helps, but a loan can default just after it. Only the protected order enforces this on chain.
 - **An early repayment raises the unit price at the sweep.** Someone who deposits just before that sweep takes a small

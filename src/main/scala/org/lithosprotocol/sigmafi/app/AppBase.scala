@@ -149,10 +149,41 @@ abstract class AppBase(ctx: BlockchainContext, node: NodeApi, settings: AppSetti
 
   private def unconfirmed(b: InputUTXO): Boolean = unconfirmedWallet.contains(b.id.toString)
 
+  /**
+   * Whether a transaction built now can rely on `box`'s script having to run: from the storage-rent age on, the node
+   * may spend a box without it. The contracts refuse older boxes as a co-spend or an origin. A block of margin
+   * covers the block that includes the transaction.
+   */
+  protected def underRentAge(box: InputUTXO, blocksAhead: Int = 10): Boolean =
+    height.toLong + blocksAhead - box.input.getCreationHeight < StorageRentAge
+
   /** A wallet box under the script `hash` names: the co-spend that proves a borrower or owner is present. */
-  protected def walletBoxAt(hash: Array[Byte], who: String): InputUTXO =
-    walletBoxes.filter(b => hashOf(b.input.getErgoTree).sameElements(hash)).sortBy(unconfirmed).headOption
-      .getOrElse(fail(s"this wallet holds no box at the $who's address; only the $who can do this"))
+  protected def walletBoxAt(hash: Array[Byte], who: String): InputUTXO = {
+    val held = walletBoxes.filter(b => hashOf(b.input.getErgoTree).sameElements(hash))
+    held.filter(underRentAge(_)).sortBy(unconfirmed).headOption.getOrElse(fail(
+      if (held.isEmpty) s"this wallet holds no box at the $who's address; only the $who can do this"
+      else s"every box at the $who's address is about four years old, which the contracts do not accept as proof of the " +
+        s"$who; send some ERG to that address first"))
+  }
+
+  /**
+   * The box `id` names, once spent by its own script: what a token's origin check rests on. A box spent at the
+   * storage-rent age or later may never have run its script, so it proves nothing.
+   */
+  protected def spentOrigin(id: String): Option[InputUTXO] = for {
+    json <- node.boxById(id)
+    tx <- NodeJson.spentBy(json)
+    box <- Try(NodeJson.box(json)).toOption
+    if underRentAge(box, 0) || node.transactionById(tx).flatMap(_.hcursor.downField("inclusionHeight").as[Long].toOption)
+      .exists(_ - box.input.getCreationHeight < StorageRentAge)
+  } yield box
+
+  /** An origin a contract will read: it must be under the storage-rent age now, not only when it was spent. */
+  protected def youngOrigin(id: String, what: String): InputUTXO = {
+    val box = spentOrigin(id).getOrElse(fail(s"$what is not in the node's index, or was spent too old to prove anything"))
+    if (!underRentAge(box)) fail(s"$what is about four years old, and the contracts no longer accept it as proof")
+    box
+  }
 
   // ═══ SIGN AND SUBMIT ══════════════════════════════════════════════════════
 
