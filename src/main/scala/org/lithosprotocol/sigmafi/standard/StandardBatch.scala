@@ -382,8 +382,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     val taken = mutable.Set.empty[String]
     allOffers.filter(o => next < o.expiry && alone(o.fillFee(o.capital)) && served(o.ownerHash, o.box, "lend offer", "owner"))
       .sortBy(o => (-o.fillFee(o.capital), o.box.id.toString)).foreach { o =>
+        type Match = (BigInt, String, Work, () => Prepared)
         // Anyone can post an offer or an order with any terms, so one that cannot be read is no match, never an end to the scan.
-        val fromOrders = orderSources.filter(x => x.market == o.market && !taken(x.box.id.toString)).flatMap { original => Try {
+        val fromOrders: Seq[Match] = orderSources.filter(x => x.market == o.market && !taken(x.box.id.toString)).flatMap { original => Try[Option[Match]] {
           // A window order matches at the maturity zcs1's rule picks for this offer, if any maturity in it suits both.
           val chosen = if (original.window) windowMaturity(o, original, usableOracle) else Some(orderMaturity(original, height.toLong))
           chosen.flatMap { maturity =>
@@ -394,11 +395,12 @@ trait StandardBatch extends AppBase { self: StandardApp =>
             else Some((impliedYield(o, order.repayment, order.principal, 1L, 1L, maturity), order.box.id.toString,
               Work(s"fill order ${order.box.id} from offer ${o.box.id}" + (if (original.window) s" at maturity $maturity" else ""),
                 s"match-offer ${o.box.id} --order ${order.box.id}" + (if (original.window) s" --maturity $maturity" else ""),
-                o.fillFee(order.principal), Set(o.box.id.toString, order.box.id.toString))))
+                o.fillFee(order.principal), Set(o.box.id.toString, order.box.id.toString)),
+              () => matchOrder(o.box.id.toString, order.box.id.toString, chosen.filter(_ => original.window))))
           }
         }.toOption.flatten.toSeq }
-        val fromAsks = askSources.filter(a => a.market == o.market && !taken(a.box.id.toString)).flatMap { a =>
-          Try[Option[(BigInt, String, Work)]] {
+        val fromAsks: Seq[Match] = askSources.filter(a => a.market == o.market && !taken(a.box.id.toString)).flatMap { a =>
+          Try[Option[Match]] {
             val (asset, whole) = bondOf(a.token.id).get
             val bond = liveBonds.find(_.asset == asset).get
             val shares = a.token.id != asset
@@ -434,11 +436,15 @@ trait StandardBatch extends AppBase { self: StandardApp =>
               else Some((impliedYield(o, bond.repayment, price, units, whole, bond.maturity), a.box.id.toString,
                 Work(s"buy $units of ${a.token.id} from ask ${a.box.id} with offer ${o.box.id}",
                   s"match-offer ${o.box.id} --ask ${a.box.id}" + (if (units != a.token.amount) s" --amount $units" else ""),
-                  o.fillFee(price), Set(o.box.id.toString, a.box.id.toString))))
+                  o.fillFee(price), Set(o.box.id.toString, a.box.id.toString)),
+                () => matchAsk(o.box.id.toString, a.box.id.toString, Some(units))))
             }
           }.toOption.flatten.toSeq
         }
-        (fromOrders ++ fromAsks).sortBy { case (y, id, _) => (-y, id) }.headOption.foreach { case (_, id, w) =>
+        // A match that cannot be built, such as one whose continuation is too large, must not keep the source from other offers.
+        (fromOrders ++ fromAsks).sortBy { case (y, id, _, _) => (-y, id) }.find { case (_, _, _, built) =>
+          !walletAvailable || Try(built()).isSuccess
+        }.foreach { case (_, id, w, _) =>
           work += w
           taken += id
         }

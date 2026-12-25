@@ -42,11 +42,19 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
-  property("batch: an offer whose policy or share mint this client does not know never takes a source from one it can serve") {
+  property("batch: an offer this client cannot serve (an unknown policy or share mint, a continuation too large) never takes a source from one it can serve") {
     withCtx { ctx =>
       val unknown = bytesValue(Array.fill(32)(5.toByte))
       Seq[(String, (SeriesWorld, InputUTXO) => InputUTXO)](
         "policy" -> ((w, box) => forged(w, other(ctx), box, 6, unknown)),
+        "continuation too large" -> { (w, box) =>
+          val short = box.toUTXO.withRegNum(7, longsValue(1000L, 2000000L, 2000000L))
+            .withRegNum(9, bytesValue(protocol.contracts.fractionalMint.hashedPropBytes))
+          def of(n: Int) = short.withRegNum(8, textsValue("a", "x" * n, "0"))
+          // The box fits in 4,096 bytes, and the 32 bytes a fill adds to its R6 do not.
+          val n = (1000 to 2000).takeWhile(i => of(i).toDummyInput(ctx).bytes.length <= 4090).last
+          w.seedFrom(other(ctx), of(n))
+        },
         "mint" -> { (w, box) =>
           w.seedFrom(other(ctx), box.toUTXO.withRegNum(7, longsValue(1000L, 2000000L, 2000000L)).withRegNum(8, textsValue("a", "b", "0"))
             .withRegNum(9, unknown))
@@ -60,7 +68,7 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
           w.cli(other(ctx), s"cancel-offer ${rich.id}")
           val good = w.cli(lender(ctx), offerLine).head
           w.works shouldBe Seq(s"match-offer ${good.id} --order ${order.id}")
-          w.no(executor(ctx), s"match-offer ${bad.id} --order ${order.id}") should include("does not know")
+          w.no(executor(ctx), s"match-offer ${bad.id} --order ${order.id}") should include(if (what.startsWith("cont")) "4096-byte box limit" else "does not know")
           w.runBatch().map(_._2) shouldBe Seq(true)
         }
       }
