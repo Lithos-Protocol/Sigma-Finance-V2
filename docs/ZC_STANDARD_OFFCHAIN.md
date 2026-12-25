@@ -350,6 +350,11 @@ profile:
 - **Never posts an unguarded oracle order already under its own ratio**, and tells the borrower the
   ERG price at which a fill would start a bond liquidatable at once, or for a guarded order, the
   price at which the guard stops fills. It warns when a guarded order cannot be filled now.
+- **Never fills an order, or buys a claim on a bond, whose liquidation rule it does not know.** An order takes any rule, so
+  a genuine bond may name one that leaves its holder with nothing. A listing says the rule is unknown.
+- **Counts the oracle rule as protection only when it can fire**: a ratio above 0 and an oracle age of 1 to 100,000 blocks.
+  With any other value the contract never liquidates before maturity, so the client does not fill the order, shows no
+  ratio, and liquidates such a bond from maturity only.
 - **Checks a guard before building**, so a fill or sale the guard would refuse is never sent.
 - **Gives a fixed-maturity order an expiry within half its term** by default (and at most a week),
   so a fill leaves the borrower at least half the term. It warns when a chosen expiry leaves less.
@@ -436,7 +441,10 @@ A batcher following this profile:
   priced order's fill pays the most its price asks from now to 3 blocks ahead, since a two-point yield can move it either way. A Dutch lot or a lot auction is bought at the
   current height's price, because that price only falls.
 - **Skips** boxes that break script disclosure and boxes that name an expression missing from the
-  reference (it cannot supply the bytes).
+  reference (it cannot supply the bytes). That includes an offer's collateral policy and the mint it delivers into.
+- **Expects malformed boxes.** Anyone can post an offer or an order with any register values. One that cannot be read is
+  passed over and never ends the scan. An offer takes a source only once the match has been built, so an offer nobody
+  can serve does not keep the source from one somebody can.
 - **Picks a window order's maturity by one rule.** When an offer fills a window order, the candidates are
   the ends of the heights both accept, both curves' breakpoints and the grid heights between: between
   them both raw curves are piecewise linear (on ERG offers the fixed batcher fee makes net implied yield

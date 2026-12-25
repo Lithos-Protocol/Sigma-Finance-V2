@@ -412,3 +412,9 @@ vault's lot test is redundant, since an ERG vault with no token for sale has not
 - `LitLivePlanSpec`: signs every step of `sbt livetest-lit` in two different orders, from the 6 LIT its briefing asks for.
 
 The pins of ERG, SigUSD and the shared contracts are unchanged, line for line.
+
+## Second review (2026-12-25)
+
+- `SecondReviewAppSpec`: malformed offers and orders in a batch scan, offers the client cannot serve, oracle terms the rule
+  never fires on, claims on a bond with an unknown rule, the no-oracle warnings on a purchase, a series loan missing from the
+  index, and a hand-made vault in a listing. Each failed on the client before its fix.
