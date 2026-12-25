@@ -12,7 +12,7 @@ import org.lithosprotocol.sigmafi.mutations.{Token, UTXO}
 class LiveChecksSpec extends AnyPropSpec with StandardSpecSupport {
   private def step(id: String): Step = LivePlan.steps.find(_.id == id).get
 
-  property("E12 and E14 verify their own outputs after the auction is bought, partly claimed and closed") {
+  property("C11 and C13 verify their own outputs after the auction is bought, partly claimed and closed") {
     withCtx { ctx =>
       val w = new World(ctx)
       val e = executor(ctx)
@@ -29,14 +29,14 @@ class LiveChecksSpec extends AnyPropSpec with StandardSpecSupport {
         w.chain.spent(b.id.toString) = (w.chain.unspent.remove(b.id.toString).get, s"successor$i")
       }
       val state = LiveState.fresh(chain = true, maturityBlocks = 40)
-        .bindAs("E12", Seq("vaultE" -> opened.id.toString))
-        .bindAs("E14", Seq("vaultE" -> sold.id.toString))
-        .bindAs("E15", Seq("vaultE" -> partial.id.toString))
+        .bindAs("C11", Seq("vaultC" -> opened.id.toString))
+        .bindAs("C13", Seq("vaultC" -> sold.id.toString))
+        .bindAs("C14", Seq("vaultC" -> partial.id.toString))
       val node = new FakeNode(w.chain, e)
-      LiveChecks.verify(step("E12"), state, node, protocol) shouldBe None
-      LiveChecks.verify(step("E14"), state, node, protocol) shouldBe None
+      LiveChecks.verify(step("C11"), state, node, protocol) shouldBe None
+      LiveChecks.verify(step("C13"), state, node, protocol) shouldBe None
       // An incorrect state must still fail, rather than treating subsequent progress as a pass.
-      LiveChecks.verify(step("E12").copy(check = Check.VaultState("vaultE", 0)), state, node, protocol).get should
+      LiveChecks.verify(step("C11").copy(check = Check.VaultState("vaultC", 0)), state, node, protocol).get should
         include("state is 1, not 0")
     }
   }

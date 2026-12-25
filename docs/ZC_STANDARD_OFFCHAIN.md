@@ -29,7 +29,7 @@ Four principles:
 | Area | Fixed on-chain | Left off-chain |
 |---|---|---|
 | Deployment | Each tree pins the hashes of the trees it reads | Whether each market's constants agree (an order's repayment token and its bond's, an offer's five constants). Pinned in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md). |
-| Expressions | Their hashes only (bond R8, fixed order R8, priced order R8, offer R6, priced ask R6) | The expression bytes a spender supplies; whether a bond's liquidation rule is the one compiled for its market |
+| Expressions | Their hashes only (bond R8, fixed order R8, priced order R8, offer R6, priced ask R6) | The expression bytes a spender supplies; whether a bond's liquidation rule is one the reader knows |
 | Verification | Origin and state checks inside the lend offer | Every other reader (wallet, UI, a direct purchase) runs the recipe in SigmaBonds.MD itself, and trusts an order or mint request only if it was spent under 1,051,200 blocks after its creation height |
 | Scripts behind hashes | Borrower, owner and seller as blake2b256 of their scripts | Finding the script to pay: **script disclosure** below |
 | Token metadata | A bond unit's EIP-4 R4 and R5 exist and R6 is "0"; a share's R4 to R6 copy its request's R9 | Every name and description: **token metadata** below |
@@ -180,7 +180,7 @@ description.
 | `principal`, `repayment` | amounts in the market's unit | bond units, shares whose bond is known |
 | `start`, `maturity` | heights | the same |
 | `rule` | `"maturity"`; `"oracle"`; or `"other"` | the same |
-| `ratio` | the oracle rule's ratio in percent (borrower value 7): liquidated below it, or at maturity if unpaid | with `"rule":"oracle"` |
+| `ratio` | the oracle rule's ratio in percent (borrower value 7): the collateral is split below it, or auctioned from maturity if unpaid | with `"rule":"oracle"` |
 | `ruleHash` | the first 8 lowercase hexadecimal characters of the rule's hash | with `"rule":"other"` |
 | `auction` | `{"from":opening,"to":floor,"blocks":length,"expiry":expiry}`, and for Selective shares `"threshold":units` last: if liquidated, the collateral is auctioned for `from`% falling to `to`% of the repayment over `length` blocks and held at `to`% until `expiry` blocks after it opens; Selective shares auction only when some collateral item holds fewer than `threshold` raw units, and are otherwise paid in kind | selective and auction shares |
 | `note` | `"Verify on chain."` | every description |
@@ -323,9 +323,9 @@ trades on its own, as every bond does today, and stays outside series.
 ## Cover at the fill
 
 Without a guard, no contract stops a fill from starting a bond that can be liquidated at once. The
-order checks nothing about the collateral's value, and the lend offer's policy passes a bond under
-its own oracle ratio as long as it clears the lender's floor. A liquidation sends all the collateral
-to the lender, and the bond's 60-block recollateralize wait counts from its start, so the borrower
+order checks nothing about the collateral's value. The lend offer's policy refuses a bond under its own
+oracle ratio, but a wallet can still fill one. A liquidation then costs the borrower the loan and a 5%
+charge, and the bond's 60-block recollateralize wait counts from its start, so the borrower
 cannot top up in time. An order left open while the price moves is a free option for lenders: the
 longer it rests and the nearer its cover sits to its ratio, the more it is worth. An ask on a bond
 near its line is the same option for buyers. On a fixed-maturity order the same happens with time:
@@ -344,8 +344,8 @@ profile:
 
 - **Never fills an order, by hand or from a lend offer, whose bond would start under its own oracle
   ratio** at the confirmed oracle price. Nor does it buy, from any ask, a claim on a bond under its
-  own ratio: it liquidates that bond instead, which pays the bond's holder, often the seller, all
-  the collateral.
+  own ratio: it liquidates that bond instead, which pays the bond's holder, often the seller, 105%
+  of the repayment.
 - **Never posts an unguarded oracle order already under its own ratio**, and tells the borrower the
   ERG price at which a fill would start a bond liquidatable at once, or for a guarded order, the
   price at which the guard stops fills. It warns when a guarded order cannot be filled now.
@@ -439,8 +439,22 @@ A batcher following this profile:
 
 [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md) lists the bytes and hash of every liquidation
 rule, collateral policy and pricing expression, per market. It is regenerated from the pinned trees by
-`ZcStandardReference --write`. A spender needs the bytes. A reader also checks that a bond's
-liquidation rule is the one compiled for the bond's market, which no contract checks.
+`ZcStandardReference --write`. A spender needs the bytes. The two liquidation rules
+are the same in every market, since they read the loan's currency from the bond.
+
+## Liquidating
+
+What a rule allows depends on the height and, before maturity, on the oracle ([SigmaBonds.MD](../SigmaBonds.MD),
+"Liquidation rules"). A client or batcher:
+
+- **Works out the outputs from the bond itself**: the vault at the index in variable 1 and, when anything is due to the
+  borrower, their output at the index in variable 2, tagged R4 = bond id. It needs the borrower's script, found as for
+  any box that names one. A bond that does not disclose it can only go whole to the lender.
+- **Raises an output under its box minimum** out of the fee reserve it keeps.
+- **Treats a sale as a trade, not a job.** Buying a matured bond's collateral takes the buyer's own money, so `batch`
+  leaves it out. The price only falls, so one worked out now stays valid later.
+- **Sends the whole collateral to the lender only once 1,440 blocks have passed** with no buyer, or at once when the
+  collateral is too little currency and nothing else.
 
 ## Defaults
 
@@ -459,7 +473,8 @@ when the order's oracle age is at least the offer's. The values are the CLI's cu
 | ERG offer batcher fee; token offer expiry refund fee | 0.005 ERG | 0.002 ERG |
 | Token offer minimum fill, percentage of original capital | 1% | 1% |
 | Token offer batcher reward budget | 0.2 ERG at a 1% minimum fill | Calculated reward per fill must reach 0.002 ERG |
-| Liquidation fee reserve | 0.05 ERG (also the CLI's minimum) | 0 |
+| Liquidation fee reserve | 0.05 ERG; the CLI takes 0.005 or more | 0; a lend offer's or series' policy takes at most 5% of the repayment |
+| Maturity auction's opening price | 300% of the repayment | 300% to 1,000% |
 | Share mint fee, pull fee | 0.005 ERG each | 0.002 ERG |
 | Ask refund / closing fee | 0.002 ERG (0.003 ERG box ERG is not returned separately on full fill) | none |
 | ERG carried by a SigUSD offer for fees | 0.5 ERG | — |
@@ -534,6 +549,7 @@ opening and floor of a lot.
 | Share count | 100,000,000 (100 shares) by default (`--shares` overrides, flagged). `create-offer --deliver-shares` is a flag. `asks` quotes a percentage of face; a share ask's `--min-fill` defaults to the least lot; a partial claim warns when an asset rounds to nothing. |
 | Maturity grid | `create-order --maturity` and `--term` at least 21,600 blocks out snap to the grid, and the summary says when the height moved; nearer ones and `--exact-maturity` keep the height. `create-order` does not look at open offers, so aiming at an offer's window takes `--exact-maturity` or a grid height chosen by hand. `match-offer`, `batch` and the listings ignore the grid. |
 | Cover at the fill | `create-order` gives an oracle order the fill guard at its `--ratio`, or at `--fill-ratio`; `--no-fill-guard` leaves it out. It notes the cover now and the ERG price at which the guard stops fills, and warns when it would refuse one now; an unguarded order already under its own ratio is refused. `fill-order`, `match-offer` and `batch` supply the guard and the oracle and check the guard first. `sell --min-cover <percent> [--oracle-age <blocks>]` adds the sale guard at a yield or a fixed price; `buy`, `match-offer` and `batch` check it. `fill-order` and `buy` refuse a bond under its own ratio, and `buy` names the `liquidate` command instead; `--allow-liquidatable` overrides those and the unguarded create-order refusal, never a guard. A fixed-maturity order's default expiry is half its term at most, and a later `--expires-in` warns. Without a readable oracle, unguarded boxes are not checked and a note says so. |
+| Liquidation | `liquidate` splits a bond or sends it whole, and refuses one whose collateral is for sale; `buy-lot <bond box id>` buys that; `bonds` shows the price now and when it ends. `pack` and `batch` include what needs no buyer. `create-order --auction-opening` raises the opening. `fill-order` warns of a fee reserve worth over 5% of the repayment. |
 | Shares | `fractionalize` and `create-offer --deliver-shares` make only Selective (default) or Dutch (`--vault dutch`) requests, and need `--auction-opening` and `--auction-floor`. Plain fractional vaults made earlier stay listable, pullable and claimable. `match-offer` buys shares only from the Dutch-pair mint, within the offer's floor and expiry bounds, and the batch scan pairs an offer with a share ask only under the same terms, so an offer that buys no shares never claims one. |
 | Lots | `sell-lot`, `lots`, `take-lot`, `cancel-lot`, `refund-lot`; `pack` and `batch` include expired lots. |
 | Window orders | `create-order --window <min>:<max> [--yield <cap>] [--curve ...]`; `fill-order --maturity`, defaulting to the earliest grid height; `match-offer --maturity`, defaulting to the zcs1 rule, which `batch` uses and names in each match command. `orders` shows the window and curve. |

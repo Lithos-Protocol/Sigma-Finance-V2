@@ -52,7 +52,8 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
   private def wrap(ctx: BlockchainContext, kind: Kind = ErgBond, a: Auction = null,
                    collateral: Seq[Token] = defaultCollateral): Wrapped = {
     val auction = if (a == null) defaultAuction(kind) else a
-    val f = flow(ctx, kind, collateral = collateral)
+    // The lender side is what is tested here, so the bond runs a rule that hands over whatever it holds.
+    val f = flow(ctx, kind, collateral = collateral, liq = alwaysTrue(ctx))
     val fill = accepts(f.holder, standardFillTx(f, unit = requestBox(ctx, kind, f.asset, auction)))
     Wrapped(f, auction, fill, spendOutput(fill, 0))
   }
@@ -164,7 +165,7 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
       withCtx { ctx =>
         val refreshReserve = 30000000L
         val a = defaultAuction(kind)
-        val f = flow(ctx, kind)
+        val f = flow(ctx, kind, liq = alwaysTrue(ctx))
         val req = requestBox(ctx, kind, f.asset, a).addValue(refreshReserve)
         val fill = accepts(f.holder, standardFillTx(f, unit = req))
         val w = Wrapped(f, a, fill, spendOutput(fill, 0))

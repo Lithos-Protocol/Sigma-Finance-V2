@@ -36,7 +36,7 @@ object Market {
 /** The contracts and expressions compiled for one market. */
 case class MarketContracts(bond: Contract, order: Contract, offer: Contract, saleOrder: Contract,
                            pricedAsk: Contract, dutchMint: Contract,
-                           oracleRule: Contract, policy: Contract, fillGuard: Contract,
+                           policy: Contract, fillGuard: Contract,
                            pricedOrder: Contract, yieldOrderPricing: Contract,
                            yieldPricing: Contract, guardedYieldPricing: Contract, lotAuction: Contract,
                            curveOrderPricing: Contract)
@@ -46,7 +46,8 @@ case class MarketContracts(bond: Contract, order: Contract, offer: Contract, sal
  * well: their `valueBytes` go in a context variable, and `hashedValueBytes` is what a box commits to.
  */
 case class StandardContracts(vault: Contract, fractionalVault: Contract, fractionalMint: Contract,
-                             dutchVault: Contract, maturity: Contract, wrapVault: Contract, wrapMint: Contract,
+                             dutchVault: Contract, auctionRule: Contract, oracleRule: Contract,
+                             wrapVault: Contract, wrapMint: Contract,
                              markets: Map[Market, MarketContracts]) {
 
   def market(m: Market): MarketContracts = markets(m)
@@ -56,12 +57,12 @@ case class StandardContracts(vault: Contract, fractionalVault: Contract, fractio
     import StandardContracts.Entry
     Seq(Entry("BondVault", None, vault), Entry("FractionalVault", None, fractionalVault),
       Entry("FractionalMint", None, fractionalMint), Entry("DutchAuctionVault", None, dutchVault),
-      Entry("MaturityLiquidation", None, maturity), Entry("WrapVault", None, wrapVault),
-      Entry("WrapMint", None, wrapMint)) ++
+      Entry("AuctionLiquidation", None, auctionRule), Entry("ERG_SigUSD_Liquidation", None, oracleRule),
+      Entry("WrapVault", None, wrapVault), Entry("WrapMint", None, wrapMint)) ++
       Market.all.flatMap { m =>
         val c = market(m)
         Seq("Bond" -> c.bond, "Order" -> c.order, "LendOffer" -> c.offer, "SaleOrder" -> c.saleOrder,
-          "PricedAsk" -> c.pricedAsk, "DutchAuctionMint" -> c.dutchMint, "ERG_SigUSD_Liquidation" -> c.oracleRule,
+          "PricedAsk" -> c.pricedAsk, "DutchAuctionMint" -> c.dutchMint,
           "ERG_SigUSD_CollateralPolicy" -> c.policy, "ERG_SigUSD_FillGuard" -> c.fillGuard,
           "PricedOrder" -> c.pricedOrder, "YieldOrder_Pricing" -> c.yieldOrderPricing,
           "YieldAsk_Pricing" -> c.yieldPricing, "ERG_SigUSD_GuardedYield_Pricing" -> c.guardedYieldPricing,
@@ -81,7 +82,7 @@ object StandardContracts {
 
   /** Entries run through `executeFromVar`: a box commits to their expression bytes, not their tree. */
   val Expressions: Set[String] =
-    Set("MaturityLiquidation", "ERG_SigUSD_Liquidation", "ERG_SigUSD_CollateralPolicy",
+    Set("AuctionLiquidation", "ERG_SigUSD_Liquidation", "ERG_SigUSD_CollateralPolicy",
       "ERG_SigUSD_FillGuard", "YieldOrder_Pricing", "YieldAsk_Pricing", "ERG_SigUSD_GuardedYield_Pricing",
       "CurveOrder_Pricing")
 
@@ -108,7 +109,9 @@ object StandardContracts {
         "CONST_FRACTIONAL_VAULT_HASH" -> hash(fractionalVault))
       val dutchVault = build("bonds/lender-scripts/ZC_Standard_DutchAuctionVault",
         "CONST_VAULT_HASH" -> hash(vault))
-      val maturity = build("bonds/liquidations/ZC_Standard_MaturityLiquidation")
+      // Both liquidation rules read the loan's currency from the bond, so one of each serves every market.
+      val auctionRule = build("bonds/liquidations/ZC_Standard_AuctionLiquidation")
+      val oracleRule = build("bonds/liquidations/ZC_Standard_ERG_SigUSD_Liquidation")
       val wrapVault = build("bonds/wrappers/ZC_Standard_WrapVault")
       val wrapMint = build("bonds/wrappers/ZC_Standard_WrapMint", "CONST_WRAP_VAULT_HASH" -> hash(wrapVault))
 
@@ -118,8 +121,6 @@ object StandardContracts {
         // The order compiles in the same repayment token as its bond, for the one-asset rule.
         val order = build("bonds/P2P/ZC_Standard_Order", "CONST_BOND_HASH" -> hash(bond), "CONST_REPAYMENT_TOKEN" -> asset)
         val pricedOrder = build("bonds/P2P/ZC_Standard_PricedOrder", "CONST_BOND_HASH" -> hash(bond), "CONST_REPAYMENT_TOKEN" -> asset)
-        // The oracle rule measures the repayment, so it is compiled per repayment asset like the bond.
-        val oracle = build("bonds/liquidations/ZC_Standard_ERG_SigUSD_Liquidation", "CONST_REPAYMENT_TOKEN" -> asset)
         val dutchMint = build("bonds/lender-scripts/ZC_Standard_DutchAuctionMint",
           "CONST_DUTCH_VAULT_HASH" -> hash(dutchVault), "CONST_BOND_HASH" -> hash(bond), "CONST_REPAYMENT_TOKEN" -> asset)
         m -> MarketContracts(
@@ -132,9 +133,8 @@ object StandardContracts {
           saleOrder = build("bonds/P2P/ZC_Standard_SaleOrder", "CONST_PAYMENT_TOKEN" -> asset),
           pricedAsk = build("bonds/P2P/ZC_Standard_PricedAsk", "CONST_PAYMENT_TOKEN" -> asset),
           dutchMint = dutchMint,
-          oracleRule = oracle,
           policy = build("bonds/policies/ZC_Standard_ERG_SigUSD_CollateralPolicy",
-            "CONST_REPAYMENT_TOKEN" -> asset, "CONST_LIQUIDATION_HASH" -> Colls.fromArray(oracle.hashedValueBytes)),
+            "CONST_REPAYMENT_TOKEN" -> asset, "CONST_LIQUIDATION_HASH" -> Colls.fromArray(oracleRule.hashedValueBytes)),
           // The borrower's fill guard and the seller's guarded pricing measure as the oracle rule does.
           fillGuard = build("bonds/policies/ZC_Standard_ERG_SigUSD_FillGuard", "CONST_REPAYMENT_TOKEN" -> asset),
           pricedOrder = pricedOrder,
@@ -147,7 +147,7 @@ object StandardContracts {
           curveOrderPricing = build("bonds/policies/ZC_Standard_CurveOrder_Pricing", "CONST_REPAYMENT_TOKEN" -> asset))
       }.toMap
 
-      val set = StandardContracts(vault, fractionalVault, fractionalMint, dutchVault, maturity, wrapVault, wrapMint, markets)
+      val set = StandardContracts(vault, fractionalVault, fractionalMint, dutchVault, auctionRule, oracleRule, wrapVault, wrapMint, markets)
       cache = Some(set)
       set
     }
@@ -159,12 +159,12 @@ object StandardContracts {
       entries.find(e => e.name == name && e.market == market).map(_.contract)
         .getOrElse(throw new IllegalStateException(s"the pinned set has no ${market.fold(name)(m => s"$name $m")}"))
     StandardContracts(get("BondVault", None), get("FractionalVault", None), get("FractionalMint", None),
-      get("DutchAuctionVault", None), get("MaturityLiquidation", None),
+      get("DutchAuctionVault", None), get("AuctionLiquidation", None), get("ERG_SigUSD_Liquidation", None),
       get("WrapVault", None), get("WrapMint", None),
       Market.all.map { m =>
         def of(name: String) = get(name, Some(m))
         m -> MarketContracts(of("Bond"), of("Order"), of("LendOffer"), of("SaleOrder"), of("PricedAsk"),
-          of("DutchAuctionMint"), of("ERG_SigUSD_Liquidation"), of("ERG_SigUSD_CollateralPolicy"),
+          of("DutchAuctionMint"), of("ERG_SigUSD_CollateralPolicy"),
           of("ERG_SigUSD_FillGuard"), of("PricedOrder"), of("YieldOrder_Pricing"), of("YieldAsk_Pricing"),
           of("ERG_SigUSD_GuardedYield_Pricing"), of("LotAuction"), of("CurveOrder_Pricing"))
       }.toMap)

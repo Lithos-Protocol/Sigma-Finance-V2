@@ -1,96 +1,171 @@
 {
-    // Standard ERG/SigUSD liquidation expression.
+    // Standard ERG/SigUSD liquidation expression: an oracle split before maturity, an auction from it.
     // For ZC_Standard_Bond only, executed via host context var 0 with the bond as SELF.
-    // CONST_REPAYMENT_TOKEN: Coll[Byte] - the bond's repayment asset: EMPTY for ERG, or SigUSD. It must
-    //   match the bond tree this rule is used with; one compiled rule, and one hash, per asset.
-    // Borrower R6(7): minimum collateral / REPAYMENT ratio in basis points (15000 = 150%).
-    // Borrower R6(8): maximum oracle age in blocks (1..100000). Further borrower data are ignored.
-    // R6(0) is the repayment amount in that asset: what the lender is owed, and so the debt measured.
-    // Lender R9 = (liquidation fee reserve, start height, maturity); exclude the fee from collateral.
-    // tokens(0) is the bond's 2-unit asset reserve, never collateral; tokens(1..) are collateral.
+    // No constants: one expression, and one hash, serves both markets. The loan's currency is read from the
+    // bond's R7, which the issuing order pins to its one repayment asset: empty for ERG, or SigUSD.
     //
-    // ELIGIBILITY
-    // At or after actual maturity: no oracle or ratio parameters required.
-    // Before maturity: strictly BELOW the borrower ratio using one fresh USD Oracle v2 data input.
+    // WHAT IT READS
+    // Bond R6(0): the repayment R, and so the debt measured. Not the principal: a ratio against
+    //   principal overstates the lender's cover by the interest.
+    // R6(7): minimum collateral / R ratio in basis points (15000 = 150%).
+    // R6(8): maximum oracle age in blocks (1..100000).
+    // R6(9): not read here. ZC_Standard_ERG_SigUSD_FillGuard's minimum, when the order named that guard.
+    // R6(10), optional: the auction's opening price in basis points of R, held between 30000 and 100000,
+    //   30000 when absent. Further borrower data are ignored.
+    // Bond R9 = (lender liquidation fee reserve, start height, maturity height). Value minus R9(0) is the
+    //   collateral nanoERG, E. tokens(0) is the bond's own reserve; tokens(1..) are collateral.
+    // THE DEBT D is R and a 5% charge, rounded up: what the lender is owed after a default.
+    //
+    // BEFORE MATURITY: only strictly BELOW the borrower ratio, using one fresh USD Oracle v2 data input.
     // Find that input by its singleton NFT anywhere in its tokens; its data-input index is arbitrary.
-    // Oracle R4 Long = nanoERG per USD; R5 Int = epoch. Reject bootstrap/invalid/nonpositive rate,
+    // Oracle R4 Long = P, nanoERG per USD; R5 Int = epoch. Reject bootstrap/invalid/nonpositive rate,
     // future/stale creation height, missing NFT, non-singleton NFT, or multiple matching data inputs.
     // Identity is the NFT; the pool's governance/upgrade authority remains trusted for feed semantics.
     // Mainnet USD v2 NFT: 6a2b...7c66 (also used by the Lithos oracle registry).
     // NFT source: https://gist.github.com/kushti/e021c00933b2cff1c549a7687afcaf36
     // Rate convention: https://github.com/ergoplatform/ergo-jde/blob/main/kiosk/src/test/scala/kiosk/dexy/DexySpec.scala
     // Oracle implementation: https://github.com/ergoplatform/oracle-core
+    // SigUSD is taken as $1, 100 raw units per USD (2 decimals). Other collateral tokens count as zero.
+    //   C = 100 * collateralNanoERG + P * collateralSigUSDRaw
+    //   L(x) = 100 * x for ERG, or P * x for SigUSD
+    //   eligible iff C * 10000 < L(R) * ratio, compared without division or price rounding.
+    // EARLY SPLIT, when C covers L(D): the vault gets priced collateral worth D, the loan's own currency first
+    //   and then the other of the two, rounded up. The borrower gets the rest and every unpriced token.
+    // EARLY WHOLE, when it does not: all the collateral, priced or not, goes to the vault.
     //
-    // VALUATION
-    // SigUSD is assumed $1, with 100 raw units per USD (2 decimals). Other collateral tokens
-    // are valued at zero, but ALL are paid to the vault. Before maturity this rule supports only
-    // ERG or SigUSD repayment; any other repayment asset never liquidates early.
-    // The debt is the REPAYMENT, not the principal: a ratio against principal overstates the
-    // lender's cover by the interest. ZC_Standard_ERG_SigUSD_CollateralPolicy measures the same thing.
-    // With oracle P nanoERG/USD, compare without division or price rounding:
-    // C = 100*collateralNanoERG + P*collateralSigUSDRaw
-    // L = 100*repaymentNanoERG, or P*repaymentSigUSDRaw
-    // liquidate iff C*10000 < L*borrowerRatioBps, with positive L. Widen BEFORE multiplication.
-    // Products fit BigInt's 256-bit domain for Long inputs, including Long ratio/price extremes.
+    // FROM MATURITY no oracle or ratio is needed, and the paths, the price and the dust rule are those of
+    // ZC_Standard_AuctionLiquidation, described there: SPLIT when the collateral holds D of the loan's currency,
+    // else SALE at a price falling from the opening to D over 1440 blocks, else WHOLE after them. The two
+    // files repeat that logic; change both together.
     //
-    // PAYOUT / COMPOSITION
-    // Context var 1 Int selects settlement. Send every bond token (reserve, then all collateral)
-    // and >= collateral ERG. The host bond additionally enforces the vault script, the reserve at
-    // tokens(0), the per-bond tag and the path marker. Other positions are unconstrained.
-    // The borrower can restore the ratio before maturity with the bond's recollateralize path,
-    // at most once per 60 blocks.
-    // This expression supplies no conversion/DEX, oracle fallback, depeg model, or loss insurance.
-    // NFT identity/rate convention were source-checked; live-node execution and max cost unverified.
+    // OUTPUTS: context var 1 Int names the vault output, whose script, reserve at tokens(0), R4 tag and path
+    // marker the host bond pins. Var 2 Int names the borrower's output, absent when nothing is due to the
+    // borrower: at the borrower's script (bond R5) with R4 = SELF.id. Whoever sends keeps the fee reserve.
+    //
+    // ASSUMPTIONS AND LIMITS
+    // - The lender gets D at the ORACLE's price. If it lags the market by more than the 5% charge, the lender
+    //   ends with less than R. A borrower who could liquidate a loan at will could sell on that lag, so
+    //   ZC_Standard_ERG_SigUSD_CollateralPolicy refuses a bond that is already below its own ratio, and a
+    //   lender filling an order directly must check the same.
+    // - A ratio under 105% leaves nothing to return: the collateral no longer covers D when it is reached.
+    // - The fee reserve is not part of D. The policy also refuses a reserve above 5% of R.
+    // - The borrower can restore the ratio before maturity with the bond's recollateralize path,
+    //   at most once per 60 blocks.
+    // - A bond repaying any other asset is never liquidated early, and is auctioned from maturity.
+    // - No conversion/DEX, oracle fallback, depeg model, or loss insurance. NFT identity/rate convention
+    //   were source-checked; live-node execution and max cost unverified.
 
     val borrower = SELF.R6[Coll[Long]].get
     val lender = SELF.R9[Coll[Long]].get
     val settlementIndex = getVar[Int](1).get
-    if (borrower.size < 7 || borrower.size > 64 || lender.size != 3 ||
-        settlementIndex < 0 || settlementIndex >= OUTPUTS.size) {
+    val refundIndex = getVar[Int](2)
+    val hasRefund = refundIndex.isDefined
+
+    if (borrower.size < 7 || lender.size != 3 || settlementIndex < 0 || settlementIndex >= OUTPUTS.size) {
         sigmaProp(false)
     } else {
-        val fee = lender(0)
-        val settlement = OUTPUTS(settlementIndex)
-        val collateral = SELF.tokens.slice(1, SELF.tokens.size)
-        val payoutValid = fee >= 0L && fee <= SELF.value &&
-            settlement.value >= SELF.value - fee && settlement.tokens == SELF.tokens
+        val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
+        val vault = OUTPUTS(settlementIndex)
+        // Without an output for the borrower this is the bond itself, and nothing below reads it.
+        val refund = if (hasRefund) OUTPUTS(refundIndex.get) else SELF
+        val toBorrower = !hasRefund || (
+            refundIndex.get != settlementIndex &&
+            blake2b256(refund.propositionBytes) == SELF.R5[Coll[Byte]].get &&
+            refund.R4[Coll[Byte]].get == SELF.id
+        )
 
-        val eligible = if (HEIGHT.toLong >= lender(2)) {
-            true
-        } else {
-            if (borrower.size < 9) {
-                false
-            } else {
-                val ratioBps = borrower(7)
-                val maxAge = borrower(8)
-                val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
-                val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
-                val pools = CONTEXT.dataInputs.filter { (b: Box) =>
-                    b.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L }
-                }
-                if (ratioBps <= 0L || maxAge < 1L || maxAge > 100000L || pools.size != 1) {
-                    false
-                } else {
-                    val pool = pools(0)
-                    val price = pool.R4[Long].get
-                    val epoch = pool.R5[Int].get
-                    val created = pool.creationInfo._1.toLong
-                    val fresh = created >= 0L && created <= HEIGHT.toLong && HEIGHT.toLong - created <= maxAge
-                    val repaysERG = CONST_REPAYMENT_TOKEN.size == 0
-                    val supported = repaysERG || CONST_REPAYMENT_TOKEN == sigUSD
-                    val repayment = borrower(0)
-                    val collateralUSD = collateral.fold(0L, { (a: Long, t: (Coll[Byte], Long)) =>
-                        if (t._1 == sigUSD) a + t._2 else a
-                    })
-                    val collateralValue = (SELF.value - fee).toBigInt * 100L.toBigInt +
-                        price.toBigInt * collateralUSD.toBigInt
-                    val debtValue = if (repaysERG) repayment.toBigInt * 100L.toBigInt
-                        else price.toBigInt * repayment.toBigInt
-                    fresh && price > 0L && epoch >= 0 && supported && repayment > 0L &&
-                        collateralValue * 10000L.toBigInt < debtValue * ratioBps.toBigInt
-                }
+        val principalTokens = SELF.R7[Coll[(Coll[Byte], Long)]].get
+        val erg = principalTokens.size == 0
+        val currency = if (erg) SELF.id.slice(0, 0) else principalTokens(0)._1
+        val early = HEIGHT.toLong < lender(2)
+        // The one token a settlement may divide: SigUSD in an early split, else the loan's currency.
+        val divisible = if (early) sigUSD else currency
+        val collateral = SELF.tokens.slice(1, SELF.tokens.size)
+        val others = collateral.filter { (t: (Coll[Byte], Long)) => t._1 != divisible }
+        val held = collateral.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == divisible) a + t._2 else a })
+        val nano = SELF.value - lender(0)
+
+        val repayment = borrower(0).toBigInt
+        val debt = (repayment * 10500L.toBigInt + 9999L.toBigInt) / 10000L.toBigInt
+
+        val vaultTokens = vault.tokens.slice(1, vault.tokens.size)
+        val vaultUnits = vaultTokens.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == divisible) a + t._2 else a })
+        val vaultPure = vaultTokens.forall { (t: (Coll[Byte], Long)) => t._1 == divisible }
+        val refundUnits = if (hasRefund) refund.tokens.fold(0L, {
+            (a: Long, t: (Coll[Byte], Long)) => if (t._1 == divisible) a + t._2 else a
+        }) else 0L
+        val everything = !hasRefund && vault.value >= nano && vault.tokens == SELF.tokens
+
+        // The oracle price, or 0 when this bond may not be liquidated early now.
+        val price = if (early && borrower.size >= 9 && (erg || currency == sigUSD)) {
+            val ratioBps = borrower(7)
+            val maxAge = borrower(8)
+            val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
+            val pools = CONTEXT.dataInputs.filter { (b: Box) =>
+                b.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L }
             }
+            if (ratioBps <= 0L || maxAge < 1L || maxAge > 100000L || pools.size != 1) {
+                0L
+            } else {
+                val pool = pools(0)
+                val rate = pool.R4[Long].get
+                val created = pool.creationInfo._1.toLong
+                val fresh = created >= 0L && created <= HEIGHT.toLong && HEIGHT.toLong - created <= maxAge
+                val collateralValue = nano.toBigInt * 100L.toBigInt + rate.toBigInt * held.toBigInt
+                val debtValue = if (erg) repayment * 100L.toBigInt else rate.toBigInt * repayment
+                val below = collateralValue * 10000L.toBigInt < debtValue * ratioBps.toBigInt
+                if (fresh && rate > 0L && pool.R5[Int].get >= 0 && borrower(0) > 0L && below) rate else 0L
+            }
+        } else 0L
+
+        val covered = if (early) {
+            val unit = if (erg) 100L else price
+            nano.toBigInt * 100L.toBigInt + price.toBigInt * held.toBigInt >= debt * unit.toBigInt
+        } else (if (erg) nano else held).toBigInt >= debt
+
+        val settled = if (early && price == 0L) {
+            false
+        } else if (covered) {
+            // SPLIT. What the vault is due: `units` of the divisible token and `ergs`.
+            val owed = debt
+            val units = if (!erg) { if (held.toBigInt < owed) held else owed.toLong }
+                else if (!early || nano.toBigInt >= owed) 0L
+                else (((owed - nano.toBigInt) * 100L.toBigInt + (price - 1L).toBigInt) / price.toBigInt).toLong
+            val ergs = if (erg) { if (nano.toBigInt < owed) nano else owed.toLong }
+                else {
+                    // A SigUSD split falls back on ERG only before maturity; held covers it from then on.
+                    val short = ((owed - units.toBigInt) * price.toBigInt + 99L.toBigInt) / 100L.toBigInt
+                    if (short > 1000000L.toBigInt) short.toLong else 1000000L
+                }
+            val restErg = nano - ergs
+            val restUnits = held - units
+            val returned = if (hasRefund) {
+                refund.value >= restErg && refundUnits >= restUnits &&
+                refund.tokens.filter { (t: (Coll[Byte], Long)) => t._1 != divisible } == others
+            } else {
+                others.size == 0 && restUnits == 0L && restErg < 1000000L && vault.value >= nano
+            }
+            vaultPure && vaultUnits >= units && vault.value >= ergs && returned
+        } else if (early) {
+            everything
+        } else {
+            val elapsed = HEIGHT.toLong - lender(2)
+            val nothingToSell = others.size == 0 && (erg || nano <= 1000000L)
+            // SALE
+            val asked = if (borrower.size > 10) borrower(10) else 30000L
+            val opening = if (asked < 30000L) 30000L else if (asked > 100000L) 100000L else asked
+            val since = if (elapsed > 1440L) 1440L else elapsed
+            val falling = (repayment * (opening * 1440L - (opening - 10500L) * since).toBigInt + 14399999L.toBigInt) /
+                14400000L.toBigInt
+            val target = if (falling > debt) falling else debt
+            val due = target - debt
+            val paid = (if (erg) vault.value else vaultUnits).toBigInt
+            val back = (if (!hasRefund) 0L else if (erg) refund.value else refundUnits).toBigInt
+            val divided = if (hasRefund) paid >= debt && back >= due
+                else paid >= target && due < (if (erg) 1000000L else 1L).toBigInt
+            ((elapsed >= 1440L || nothingToSell) && everything) ||
+                (vaultPure && (erg || vault.value >= 1000000L) && divided)
         }
-        sigmaProp(payoutValid && eligible)
+        sigmaProp(toBorrower && settled)
     }
 }

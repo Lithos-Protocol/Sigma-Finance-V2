@@ -171,7 +171,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     val delivery = if (!o.delivers || shares) BigInt(MinBox) else BigInt(2L * MinBox) + o.fractional(1) + o.fractional(2)
     val ergBesidePrice = if (o.market.token.isEmpty) BigInt(price) else if (primary) BigInt(bond.terms(1)) else BigInt(MinBox)
     val ergOut = BigInt(fee) + delivery + (if (primary) o.feeReserve else 0L) + ergBesidePrice
-    val rule = protocol.market(o.market).oracleRule.hashedValueBytes
+    val rule = protocol.contracts.oracleRule.hashedValueBytes
     lazy val cover = oracle.flatMap(p => protocol.cover(bond, p.price))
     if (at >= o.expiry) Some(s"the offer expired at height ${o.expiry}")
     else if (o.market != bond.market) Some(s"the offer lends in ${o.market}, the bond repays in ${bond.market}")
@@ -210,11 +210,13 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     else if (at - oracle.get.created > o.maxAge) Some(s"the oracle price is older than the offer's ${o.maxAge} blocks")
     else if (!cover.exists { case (c, d) => c * 10000 >= d * o.floorBps })
       Some(s"the collateral is at ${protocol.ratioBps(bond, oracle.get.price).fold("?")(Units.percent)}, under the offer's floor")
-    // zcs1, not the contract: the policy passes a bond under its own ratio but over the floor, which anyone could
-    // then liquidate at once for all its collateral. A batcher liquidates such a bond instead of buying or making it.
+    // The policy refuses these two as well: either lets a default cost the lender more than the 5% charge brings in.
     else if (protocol.belowOwnRatio(bond, oracle.get.price))
       Some(s"the bond is at ${protocol.ratioBps(bond, oracle.get.price).fold("?")(Units.percent)}, under its own " +
         s"${Units.percent(bond.payload(0))} ratio, so it could be liquidated at once")
+    else if (protocol.reserveOverCharge(bond, oracle.get.price))
+      Some(s"the bond's ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than the 5% charge on its " +
+        s"${Units.amount(bond.repayment, bond.market)} repayment")
     else None
   }
 

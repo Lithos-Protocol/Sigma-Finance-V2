@@ -113,6 +113,10 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         val live = w.loans(id).head
         w.at(maturity)
         w.no(e, s"pull-slot ${live.slot.box.id}") should include("not settled")
+        // The bond's own auction comes first. Nobody buys, so the whole lot goes to the series, which sells it again.
+        w.no(e, s"liquidate ${live.state.asInstanceOf[LivePosition].bond.box.id}") should include("up for sale")
+        val unsold = maturity + StandardProtocol.AuctionBlocks.toInt
+        w.at(unsold)
         w.cli(e, s"liquidate ${live.state.asInstanceOf[LivePosition].bond.box.id}")
         w.works should contain(s"pull-slot ${live.slot.box.id}")
         w.no(e, s"sweep-series $id ${live.slot.box.id}") should include("pull it first")
@@ -122,8 +126,8 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         auction.state shouldBe AuctionPosition
         w.no(e, s"sweep-series $id ${auction.slot.box.id}") should include("still selling")
         val face = auction.slot.face
-        auction.slot.target(maturity) shouldBe face * 250 / 100
-        w.at(maturity + 50)
+        auction.slot.target(unsold) shouldBe face * 250 / 100
+        w.at(unsold + 50)
         val target = auction.slot.target(w.now)
         target should (be < face * 250 / 100 and be > auction.slot.owed)
         val before = w.balance(b, m)
@@ -140,7 +144,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     }
   }
 
-  property("an all-ERG default in an ERG series is split at the pull, with no auction") {
+  property("an all-ERG default in an ERG series is split by the bond, with no auction") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(Market.Erg)
@@ -149,11 +153,13 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       val order = w.cli(b, s.order(5, "5.2", 9, w.pool(id).terms.maturity)).head
       w.cli(e, s"lend-series $id --order ${order.id}")
       w.at(w.pool(id).terms.maturity.toInt)
-      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
       val before = w.nano(b)
+      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      // The bond's rule pays the series 105% of the 5.2 ERG and the borrower the rest, so the slot has nothing to return.
+      (w.nano(b) - before) shouldBe erg("9") - erg("5.46")
       val slot = w.loans(id).head.slot
       w.cli(e, s"pull-slot ${slot.box.id}")
-      (w.nano(b) - before) shouldBe erg("9") - slot.owed
+      (w.nano(b) - before) shouldBe erg("9") - erg("5.46")
       w.loans(id).head.state shouldBe CashPosition
       w.no(e, s"buy-slot ${w.loans(id).head.slot.box.id}") should include("no open auction")
       w.cli(e, s"sweep-series $id")
@@ -493,7 +499,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       val back = Units.amount(s.raw(5) * 105 / 100, m).split(" ").head
       val order = w.cli(b, s.order(5, back, if (s.erg) 9 else 600, w.pool(id).terms.maturity)).head
       w.cli(e, s"lend-series $id --order ${order.id}")
-      w.at(w.pool(id).terms.maturity.toInt)
+      w.at(w.pool(id).terms.maturity.toInt + StandardProtocol.AuctionBlocks.toInt)
       w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
       // The same position as a series on another settlement rule would hold it.
       val slot = w.loans(id).head.slot

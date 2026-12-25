@@ -13,17 +13,35 @@ sealed trait LiquidationRule {
   def expression: Contract
 }
 
-/** ZC_Standard_MaturityLiquidation: from maturity on, everything to the vault. */
+/** ZC_Standard_AuctionLiquidation: nothing before maturity, then the collateral is auctioned for the debt. */
 case class AtMaturity(expression: Contract) extends LiquidationRule {
-  def name = "maturity"
+  def name = "maturity auction"
 }
 
 /**
- * ZC_Standard_ERG_SigUSD_Liquidation, compiled for `market`: before maturity, strictly below the
- * borrower's collateral ratio at a fresh USD oracle price; from maturity on, always.
+ * ZC_Standard_ERG_SigUSD_Liquidation: before maturity, strictly below the borrower's collateral ratio at a fresh
+ * USD oracle price, the collateral is split at that price; from maturity on, the same auction. One expression
+ * serves every market: it reads the loan's currency from the bond.
  */
-case class OracleRatio(market: Market, expression: Contract) extends LiquidationRule {
-  def name = s"oracle ratio ($market repayment)"
+case class OracleRatio(expression: Contract) extends LiquidationRule {
+  def name = "oracle ratio"
+}
+
+/** What a liquidation can do with a bond at one height. */
+sealed trait Liquidation
+
+/**
+ * Anyone may settle it now. The vault gets `vaultErg` and `proceeds`; `back` is what the borrower gets, None when
+ * nothing is due. `whole`: all the collateral goes to the lender.
+ */
+case class SettleNow(vaultErg: Long, proceeds: Seq[Token], back: Option[(Long, Seq[Token])], whole: Boolean) extends Liquidation
+
+/**
+ * The collateral is up for sale: `price` in the loan's currency buys all of it, of which `debt` goes to the lender
+ * and the rest to the borrower. Unsold at height `ends`, all of it goes to the lender.
+ */
+case class OnSale(price: Long, debt: Long, ends: Long) extends Liquidation {
+  def due: Long = price - debt
 }
 
 /**
@@ -360,7 +378,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   // ─── liquidation rules ───────────────────────────────────────────────────
 
   lazy val rules: Seq[LiquidationRule] =
-    AtMaturity(contracts.maturity) +: Market.all.map(m => OracleRatio(m, market(m).oracleRule))
+    Seq(AtMaturity(contracts.auctionRule), OracleRatio(contracts.oracleRule))
 
   def ruleOf(hash: Array[Byte]): Option[LiquidationRule] = rules.find(_.expression.hashedValueBytes.sameElements(hash))
 
@@ -562,32 +580,93 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   def cover(bond: StdBond, price: Long): Option[(BigInt, BigInt)] =
     coverOf(bond.market, bond.collateralErg, bond.collateral, bond.repayment, price)
 
-  /** Collateral value and debt as measured by the bond's own oracle liquidation rule (which pins its own market). */
-  def ruleCover(bond: StdBond, price: Long): Option[(BigInt, BigInt)] = ruleOf(bond.liqHash) match {
-    case Some(OracleRatio(rm, _)) => coverOf(rm, bond.collateralErg, bond.collateral, bond.repayment, price)
-    case _ => cover(bond, price)
-  }
-
   /** The collateral ratio in basis points of the repayment, in `bond.market`. */
   def ratioBps(bond: StdBond, price: Long): Option[Long] =
     cover(bond, price).map { case (c, d) => (c * 10000 / d).min(BigInt(Long.MaxValue)).toLong }
 
-  /** The collateral ratio in basis points of the repayment, as measured by the bond's own oracle liquidation rule. */
-  def ruleRatioBps(bond: StdBond, price: Long): Option[Long] =
-    ruleCover(bond, price).map { case (c, d) => (c * 10000 / d).min(BigInt(Long.MaxValue)).toLong }
-
   /** The bond's own early-liquidation ratio, when its rule is the oracle rule and it carries one. */
   def ownRatio(bond: StdBond): Option[Long] = ruleOf(bond.liqHash) match {
-    case Some(OracleRatio(_, _)) if bond.payload.nonEmpty => Some(bond.payload.head)
+    case Some(OracleRatio(_)) if bond.payload.nonEmpty => Some(bond.payload.head)
     case _ => None
   }
 
   /**
    * Whether the bond's collateral is strictly below its own oracle ratio at `price`: its rule then lets anyone
-   * liquidate it, sending all the collateral to the lender, as soon as an oracle that fresh is read.
+   * liquidate it as soon as an oracle that fresh is read, paying the lender 105% of the repayment at that price.
    */
   def belowOwnRatio(bond: StdBond, price: Long): Boolean =
-    ownRatio(bond).exists(r => ruleCover(bond, price).exists { case (c, d) => c * 10000 < d * r })
+    ownRatio(bond).exists(r => cover(bond, price).exists { case (c, d) => c * 10000 < d * r })
+
+  /**
+   * Whether a bond's fee reserve is worth more than the 5% charge its rule adds to the debt. The collateral policy
+   * refuses it: whoever liquidates keeps the reserve, so its lender would lose the difference on a default.
+   */
+  def reserveOverCharge(bond: StdBond, price: Long): Boolean =
+    coverOf(bond.market, 0L, Seq.empty, bond.repayment, price)
+      .exists { case (_, d) => BigInt(bond.feeReserve) * 100 * 10000 > d * ChargeBps }
+
+  /** The auction's opening price in bps of the repayment, as the bond's rule reads it: held to 300% to 1000%. */
+  def auctionOpening(bond: StdBond): Long = {
+    val asked = ruleOf(bond.liqHash) match {
+      case Some(OracleRatio(_)) => bond.payload.lift(3)
+      case _ => bond.payload.headOption
+    }
+    math.min(MaxAuctionOpening, math.max(MinAuctionOpening, asked.getOrElse(MinAuctionOpening)))
+  }
+
+  /**
+   * What the bond's own rule allows at `height`, computed exactly as the contract does, or why it allows nothing.
+   * `price` is the oracle's nanoERG per USD, which only an early liquidation reads. Its freshness is the caller's.
+   */
+  def liquidationOf(bond: StdBond, height: Long, price: Option[Long]): Either[String, Liquidation] = {
+    val erg = bond.market.token.isEmpty
+    val owed = debtOf(bond.repayment)
+    val nano = BigInt(bond.collateralErg)
+    val whole = SettleNow(bond.collateralErg, bond.collateral, None, whole = true)
+    def held(id: Option[ErgoId]): BigInt = bond.collateral.filter(t => id.contains(t.id)).map(t => BigInt(t.amount)).sum
+    // The vault's share: `units` of token `id` and `ergs`. The borrower gets the rest, unless it is ERG dust.
+    def split(id: Option[ErgoId], units: BigInt, ergs: BigInt): SettleNow = {
+      val rest = bond.collateral.flatMap { t =>
+        if (!id.contains(t.id)) Some(t) else if (BigInt(t.amount) > units) Some(Token(t.id, (BigInt(t.amount) - units).toLong)) else None
+      }
+      val proceeds = id.filter(_ => units > 0).map(Token(_, units.toLong)).toSeq
+      if (rest.isEmpty && nano - ergs < MinBox) SettleNow(bond.collateralErg, proceeds, None, whole = false)
+      else SettleNow(ergs.toLong, proceeds, Some((nano - ergs).toLong -> rest), whole = false)
+    }
+    ruleOf(bond.liqHash) match {
+      case None => Left("it names a liquidation expression this client does not know")
+      case Some(AtMaturity(_)) if height < bond.maturity =>
+        Left(s"it matures at height ${bond.maturity}; it can be liquidated from then on")
+      case Some(OracleRatio(_)) if height < bond.maturity => price match {
+        case _ if bond.payload.size < 2 => Left(s"it has no oracle terms; it can be liquidated from maturity, height ${bond.maturity}")
+        case None => Left("the oracle price is needed before maturity")
+        case Some(p) if !belowOwnRatio(bond, p) => Left(s"it is at ${ratioBps(bond, p).fold("?")(Units.percent)}, not below its " +
+          s"${Units.percent(bond.payload.head)}; it can be liquidated at maturity, height ${bond.maturity}")
+        case Some(p) =>
+          val usd = Some(Market.SigUsdId)
+          val have = held(usd)
+          if (nano * 100 + have * p < owed * (if (erg) BigInt(100) else BigInt(p))) Right(whole)
+          else if (erg) Right(split(usd, if (nano >= owed) 0 else ceil((owed - nano) * 100, p), nano.min(owed)))
+          else {
+            val units = have.min(owed)
+            Right(split(usd, units, ceil((owed - units) * p, 100).max(MinBox)))
+          }
+      }
+      case _ =>
+        val have = if (erg) nano else held(bond.market.token)
+        val elapsed = height - bond.maturity
+        val nothingToSell = bond.collateral.forall(t => bond.market.token.contains(t.id)) && (erg || nano <= MinBox)
+        if (have >= owed) Right(split(bond.market.token, if (erg) 0 else owed, if (erg) owed else MinBox))
+        else if (elapsed >= AuctionBlocks || nothingToSell) Right(whole)
+        else {
+          val opening = auctionOpening(bond)
+          val fallen = BigInt(opening) * AuctionBlocks - BigInt(opening - 10000L - ChargeBps) * elapsed
+          val target = ceil(BigInt(bond.repayment) * fallen, BigInt(10000L) * AuctionBlocks).max(owed)
+          if (!target.isValidLong) Left("its auction price is outside the supported amount range")
+          else Right(OnSale(target.toLong, owed.toLong, bond.maturity + AuctionBlocks))
+        }
+    }
+  }
 }
 
 object StandardProtocol {
@@ -597,6 +676,19 @@ object StandardProtocol {
   /** Blocks a bond must rest between recollateralizations, and how old a successor's stamp may be. */
   val RecollateralizeWait: Long = 60L
   val StampSlack: Long = 15L
+
+  /** What a default adds to the repayment, in basis points: the lender is owed the repayment and this. */
+  val ChargeBps: Long = 500L
+
+  /** The maturity auction: its opening price in basis points of the repayment, and how many blocks it falls for. */
+  val MinAuctionOpening: Long = 30000L
+  val MaxAuctionOpening: Long = 100000L
+  val AuctionBlocks: Long = 1440L
+
+  private def ceil(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
+
+  /** What a lender is owed after a default: the repayment and the charge, rounded up. */
+  def debtOf(repayment: Long): BigInt = ceil(BigInt(repayment) * (10000L + ChargeBps), 10000)
 
   /** The start-height window a fill may use. */
   val StartSlack: Long = 8L

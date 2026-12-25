@@ -41,7 +41,7 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
 | `SeriesPurchaseSpec` | Fills of plain, priced and guarded orders, bond purchases, average-rate pricing, late inclusion, caps, inflated reserves |
 | `SeriesLiquiditySpec` | Direct and resting deposits and redemptions, quote heights, rounding, early redemption, close |
 | `SeriesSlotSpec` | Sweeps, pulls, auctions, the borrower's surplus, 30-token lots |
-| `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own new loan |
+| `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own loan through its real rule |
 | `SeriesRulesSpec` | A second pricing and settlement rule from loan to sweep, rules that allow or refuse everything, and the slot's last resort |
 | `SeriesRefreshSpec` | Pool and slot refresh |
 | `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also searches the sources for an owner check with no age limit |
@@ -95,7 +95,7 @@ intentional script change. Changes to shared sources can affect both families.
 | `src/test/scala/org/lithosprotocol/sigmafi/specs/harness/` | `ContractSpecBase`, `HarnessProbeSpec` |
 | `src/test/scala/org/lithosprotocol/sigmafi/specs/<product>/` | one `<Product>SpecBase` plus one suite per contract |
 | `src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/` | `BondSpecBase`; suites for the first-generation bonds, orders, `MaturityLiquidation`, `BondAssetVault`, template verification and collateral conversion |
-| `src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/ZcStandard*` | `ZcStandardSpecBase`, which views `StandardContracts.compile` per market (`scripts`, `exchange`, `marketOf`) and builds an order-to-bond `Flow`; suites for the bond, order and vault, the fractional pair, the asks, the lend offer, the Dutch auction pair and the fill and sale guards (`ZcStandardFillGuardSpec`); `ZcStandardProbeSpec` and `ZcStandardReference` for the pins |
+| `src/test/scala/org/lithosprotocol/sigmafi/specs/bonds/ZcStandard*` | `ZcStandardSpecBase`, which views `StandardContracts.compile` per market (`scripts`, `exchange`, `marketOf`) and builds an order-to-bond `Flow`; suites for the bond, order and vault, the fractional pair, the asks, the lend offer, the Dutch auction pair, the two liquidation rules (`ZcStandardLiquidationSpec`) and the fill and sale guards (`ZcStandardFillGuardSpec`); `ZcStandardProbeSpec` and `ZcStandardReference` for the pins |
 | `src/test/scala/org/lithosprotocol/sigmafi/specs/app/` | `SigmaFiAppSpec` (first generation), and `StandardAppSpec` (bond lifecycle) and `StandardExchangeAppSpec` (shares, asks, lend offers, the batch scan) and `StandardOffchainSpec` (the zcs1 off-chain rules: script disclosure, token metadata, share count, face prices and lots, the maturity grid, cover at the fill and the guards as the CLI builds them, packed refunds and liquidations, ranked and chained batch runs, mempool lookups) for the ZC Standard: the CLI's apps end to end, over `FakeNode`, an in-memory chain served as the node's index and wallet JSON, whose transactions keep each input's spending proof and context extension as the node renders them. `StandardSpecSupport` holds the standard specs' world and seeding helpers. `SigmaFiCliSpec` covers argument and shell-line parsing. `LivePlanSpec` checks the live test's plan (`sbt livetest`, see the README), which only runs against a node: every command parses, every variable is found by a step it builds on, no step that may run first can rebind what a transaction reads, and every standard command is exercised |
 
 When copying updates from Lithos or c-bonds, use the local `org.lithosprotocol.sigmafi.mutations`
@@ -360,3 +360,19 @@ Added offline specs for `ZC_Standard_Bond`'s Extinguish path and `CONST_VAULT_HA
 
 All 533 tests across 30 suites pass, with updated cost measurements recorded in `SigmaBonds.MD`. Nothing was
 broadcast.
+
+## Liquidations that return excess collateral (2026-12-24)
+
+- `ZcStandardLiquidationSpec`: both rules in both markets. Exact prices through the auction's fall, the opening's bounds,
+  the split, the whole and the dust cases, each refused one raw unit short; the borrower's output (script, tag, index,
+  currency); two bonds in one transaction; oracle freshness, ratio and rounding. Random bonds then hold the client's own
+  arithmetic (`liquidationOf`) to the contracts.
+- `ZcStandardLendOfferSpec`: the policy's two new checks, each at its boundary, and a borrower who tries to take a loan and
+  liquidate it in the same block.
+- `StandardLiquidationAppSpec`: the CLI end to end in both markets: sales, splits, unsold collateral, buybacks, Selective
+  and Dutch shares, lend offers and series.
+- Specs about the lender's side (share vaults, series slots) use a bond rule or a hand-made vault that hands over the
+  whole lot, so they test only their own contracts.
+
+Each condition of the two rules and the policy was removed or loosened in turn, 80 variants, to check that a spec then
+fails. All do but one: `ratioBps <= 0` in the oracle rule is redundant, since no collateral is below such a ratio.

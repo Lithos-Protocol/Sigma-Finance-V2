@@ -17,16 +17,20 @@ class LivePricingSpec extends AnyPropSpec with StandardSpecSupport {
     var state = LiveState.fresh(chain = true, maturityBlocks = 40).bind("token" -> collateralToken.toString,
       "T0" -> w.h.toString, "M" -> (w.h + 40).toString, "V" -> (w.h + LivePlan.WindowMaturityBlocks).toString)
     val node = new FakeNode(w.chain, p)
+    var now: Int = w.h
     def exec(id: String): Unit = {
-      var captured: Option[Prepared] = None
-      val app = new StandardApp(w.ctx, node, AppSettings(), _ => (), protocol) {
-        override def submit(prepared: Prepared): Option[String] = { captured = Some(prepared); None }
-      }
-      val line = LivePlan.fill(step(id).command, state.vars).right.get
-      StandardCommands.dispatch(app, node, Args.parse(Args.tokenize(line)), hasApiKey = true)
-      val signed = w.run(p, captured.get)
+      val signed = run(LivePlan.fill(step(id).command, state.vars).right.get)
       state = state.bindAs(id, step(id).binds.map(b => b.name -> signed.getOutputsToSpend.get(b.output).getId.toString))
       withClue(s"$id: ")(LiveChecks.verify(step(id), state, node, protocol) shouldBe None)
+    }
+    def run(line: String): org.ergoplatform.appkit.SignedTransaction = {
+      var captured: Option[Prepared] = None
+      val app = new StandardApp(w.ctx, node, AppSettings(), _ => (), protocol) {
+        override def height: Int = now
+        override def submit(prepared: Prepared): Option[String] = { captured = Some(prepared); None }
+      }
+      StandardCommands.dispatch(app, node, Args.parse(Args.tokenize(line)), hasApiKey = true)
+      withClue(s"> $line: ")(w.run(p, captured.get))
     }
   }
 
@@ -80,6 +84,26 @@ class LivePricingSpec extends AnyPropSpec with StandardSpecSupport {
       bondV.principal should be > erg("0.1")
       bondV.repayment shouldBe erg("0.12")
       Seq("V4", "V5", "V6", "O4", "V7", "V8", "V9", "V10").foreach(r.exec)
+    }
+  }
+
+  property("C's Dutch vault auctions a whole lot, D's only the thin tokens, and a matured bond's collateral is bought or split") {
+    withCtx { ctx =>
+      val w = new World(ctx)
+      val p = borrower(ctx)
+      w.fund(p, erg("10"), Token(collateralToken, 10000L))
+      val first = w.oracle(500000000L, w.h)
+      val r = new Run(w, p)
+      Seq("C1", "C2", "C4", "C5", "C9", "C10", "D1", "D2", "D3", "D4", "H1", "H2", "O1", "E1", "E2", "E7", "E8").foreach(r.exec)
+      r.now = r.state.vars("M").toInt
+      w.oracle(500000000L, r.now)
+      w.chain.unspent.remove(first.id.toString)
+      r.run(LivePlan.fill("liquidate {bondC}", r.state.vars).right.get)
+      Seq("DE1", "C11", "C13", "C14", "D5", "D7", "D8", "E12", "E16").foreach(r.exec)
+      val tokens = w.tokens(p)
+      Seq("H4", "H6").foreach(r.exec)
+      tokens(collateralToken) shouldBe 9500L
+      w.tokens(p)(collateralToken) shouldBe 10000L
     }
   }
 

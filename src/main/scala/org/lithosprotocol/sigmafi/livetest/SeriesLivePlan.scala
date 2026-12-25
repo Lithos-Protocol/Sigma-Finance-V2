@@ -7,14 +7,14 @@ import org.lithosprotocol.sigmafi.standard.Market
  * The live test of series pools alone, with this wallet as creator, depositor, borrower, seller, buyer and batcher.
  * Every transaction of one series spends its pool box, so each track is one chain; tracks run side by side:
  *
- *  - P: the whole life of an ERG series. Four loans: a plain order repaid and swept in one step; one defaulting with
- *    collateral that goes to auction; a window order filled at the series' maturity, defaulting in ERG alone; and a
- *    live bond bought from an ask, repaid, pulled and swept. Deposits direct, resting, protected, refunded and refused.
- *    After maturity an early redemption, the auction, the sweep, a resting redemption and the close.
+ *  - P: the whole life of an ERG series. Four loans: a plain order repaid and swept in one step; one defaulting with test
+ *    tokens beside enough ERG; a window order filled at the series' maturity, defaulting in ERG alone; and a live bond bought
+ *    from an ask, repaid, pulled and swept. Deposits direct, resting, protected, refunded and refused.
+ *    After maturity an early redemption, the sweep, a resting redemption and the close.
  *  - Q: a series that collects deposits before its first lending height, then lends once and closes
  *  - X: a series request cancelled before anyone mints it
- *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated and auctioned, both on SigUSD collateral,
- *    and the ERG its loans use up bought back
+ *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated, both on SigUSD collateral, whose
+ *    leftover ERG is auctioned; and the ERG its loans use up bought back
  *
  * What it cannot show live: filling a protected order (a block builder's chain, not a wallet's), a liquidation the
  * oracle forces before maturity (the price would have to move), and the two-year refresh, which is only refused.
@@ -92,14 +92,14 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
       after = Seq("S1"), binds = Seq(out("order1", 0))),
     tx("P4", P, "Order 2: the same with 1000 test tokens, to default",
       s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.2 --collateral-token {token}:1000 $Rule",
-      "Its tokens will have to be auctioned: the series keeps only its lending currency.", after = Seq("S1"), binds = Seq(out("order2", 0))),
+      "After a default its ERG covers the debt, so its tokens return to the borrower.", after = Seq("S1"), binds = Seq(out("order2", 0))),
     tx("P5", P, "Order 3: a window order, 30 to 1000 blocks, at a 100000% yield",
       s"create-order --principal 0.09 --repayment 0.12 --collateral-erg 0.2 --window 30:1000 --yield 100000 $OracleRule --expires-in 30",
       "The lender picks the maturity, so any series inside the window can fill it at its own.", after = Seq("S1"), binds = Seq(out("order3", 0))),
     tx("P6", P, "Order 4: filled by this wallet, whose bond the series will buy",
       s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.2 $Rule", "It becomes an ordinary lender's bond first.",
       after = Seq("S1"), binds = Seq(out("order4", 0))),
-    tx("P7", P, "Fill order 4 from the wallet", "fill-order {order4}", "A lender who may want out before maturity.", after = Seq("P6"),
+    tx("P7", P, "Fill order 4 from the wallet", "fill-order {order4} --fee-reserve 0.005", "A lender who may want out before maturity.", after = Seq("P6"),
       binds = Seq(out("bond4", 1))),
     tx("P8", P, "An order that pays too little", s"create-order --principal 0.1 --repayment 0.1001 --collateral-erg 0.2 $Rule",
       "Repays almost nothing over what it borrows.", after = Seq("S1"), binds = Seq(out("orderLow", 0))),
@@ -167,23 +167,18 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
       "stopped taking deposits", settled = Seq("P2"), gate = Reached("K")),
 
     // Maturity.
-    tx("P32", P, "Liquidate loans 2 and 3 at maturity", "liquidate {bond2} {bond3}", "Both borrowers defaulted. The standard's own liquidation; the series is not involved.",
+    tx("P32", P, "Liquidate loans 2 and 3 at maturity", "liquidate {bond2} {bond3}", "Both borrowers defaulted. Each bond holds enough ERG, so its own rule pays the series 105% and returns the rest.",
       after = Seq("P14"), gate = Reached("M")),
     refusal("P33x", P, "Redeeming now needs --early", "redeem-series {seriesP} --units 0.1", "Two loans are still to be swept, and redeeming now gives them up.",
       "not swept yet", after = Seq("P22"), gate = Reached("M")),
     tx("P33", P, "Redeem 0.01 units early anyway", "redeem-series {seriesP} --units 0.01 --early", "Takes a share of the cash alone and leaves the unswept loans to those who stay.",
       after = Seq("P22", "P33x"), gate = Reached("M"), binds = Seq(out("poolP", 0)), check = Check.PoolLoans("poolP", 2L)),
-    tx("P34", P, "Pull loan 2: its auction opens", "pull-slot {slot2}", "Its collateral holds test tokens, so the slot sells it for ERG.",
-      after = Seq("P32"), binds = Seq(out("slot2", 0)), check = Check.SlotState("slot2", 1)),
-    read("P35", P, "The auction lists with its price", "series {seriesP}", "Shows what a buyer pays now and gets.", Seq("auction:", "buy-slot"), after = Seq("P34")),
-    refusal("P35x", P, "An open auction cannot be swept", "sweep-series {seriesP} {slot2}", "The pool takes back only its own currency.",
-      "still selling its collateral", after = Seq("P34")),
-    tx("P36", P, "Buy the collateral", "buy-slot {slot2}", "The series keeps the repayment and its 5% charge; the rest of the price goes to the borrower in its own output.",
-      after = Seq("P34", "P35", "P35x"), binds = Seq(out("slot2", 0)), check = Check.SlotState("slot2", 2)),
-    tx("P37", P, "Pull loan 3: all ERG, so it is split at once", "pull-slot {slot3}", "No auction is needed: the series keeps what it is owed, and the borrower gets the rest.",
+    tx("P34", P, "Pull loan 2: ERG alone, so it is cash at once", "pull-slot {slot2}", "The bond already returned the test tokens and the surplus, so the slot has nothing to sell.",
+      after = Seq("P32"), binds = Seq(out("slot2", 0)), check = Check.SlotState("slot2", 2)),
+    tx("P37", P, "Pull loan 3", "pull-slot {slot3}", "The same, for a loan whose collateral was ERG alone.",
       after = Seq("P32"), binds = Seq(out("slot3", 0)), check = Check.SlotState("slot3", 2)),
     tx("P38", P, "Sweep both loans together", "sweep-series {seriesP} {slot2} {slot3}", "The last positions return, so the pool holds only cash.",
-      after = Seq("P33", "P36", "P37"), binds = Seq(out("poolP", 0)), check = Check.PoolLoans("poolP", 0L)),
+      after = Seq("P33", "P34", "P37"), binds = Seq(out("poolP", 0)), check = Check.PoolLoans("poolP", 0L)),
     tx("P39", P, "Fill the resting redemption", "fill-series-orders {seriesP} {rest3}", "The order left before maturity pays out now that every loan is swept.",
       after = Seq("P38", "P30"), binds = Seq(out("poolP", 1))),
     tx("P40", P, "Redeem the rest and close the series", "redeem-series {seriesP}", "The last holder takes everything left, and every unit and slot token burns.",
@@ -220,7 +215,7 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
     tx("U3", U, "Order 6: borrow 1 SigUSD, repay 1.10, against 2 SigUSD", s"create-order --market SigUSD --principal 1 --repayment 1.10 --collateral-erg 0.01 --collateral-token $dollar:200 $Rule",
       "SigUSD as its own collateral keeps the test cheap.", after = Seq("S1"), binds = Seq(out("order6", 0))),
     tx("U4", U, "Order 7: the same, to default", s"create-order --market SigUSD --principal 1 --repayment 1.10 --collateral-erg 0.01 --collateral-token $dollar:200 --collateral-token {token}:500 $Rule",
-      "With test tokens to auction.", after = Seq("U3"), binds = Seq(out("order7", 0))),
+      "With test tokens beside its SigUSD.", after = Seq("U3"), binds = Seq(out("order7", 0))),
     tx("U5", U, "Lend to order 6", "lend-series {seriesU} --order {order6}", "Pays SigUSD to the borrower and ERG for the loan's boxes.", after = Seq("U3"), settled = Seq("U2"),
       binds = Seq(out("slot6", 0), out("bond6", 1), out("poolU", 3)), check = Check.PoolLoans("poolU", 1L)),
     tx("U6", U, "Deposit 2 SigUSD", "deposit-series {seriesU} --amount 2", "The deposit also brings its units' part of the pool's ERG.", after = Seq("U5"), binds = Seq(out("poolU", 0))),
@@ -238,10 +233,13 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
       after = Seq("U9x"), binds = Seq(out("poolU", 0)), check = Check.PoolErg("poolU", 710000000L)),
     tx("U10", U, "Repay loan 6", "repay {bond6}", "Ordinary repayment.", after = Seq("U5", "U9")),
     tx("U11", U, "Sweep loan 6", "sweep-series {seriesU} {slot6}", "SigUSD and the loan's ERG both return.", after = Seq("U10", "U9g"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 1L)),
-    tx("U12", U, "Liquidate loan 7 at maturity", "liquidate {bond7}", "The borrower defaulted.", after = Seq("U9"), gate = Reached("M")),
+    tx("U12", U, "Liquidate loan 7 at maturity", "liquidate {bond7}", "The borrower defaulted. The bond's SigUSD covers the debt, so the borrower gets the test tokens back.", after = Seq("U9"), gate = Reached("M")),
     tx("U13", U, "Pull it: the auction opens", "pull-slot {slot7}", "In a SigUSD series every default is auctioned, since its box always holds some ERG.", after = Seq("U12"),
       binds = Seq(out("slot7", 0)), check = Check.SlotState("slot7", 1)),
-    tx("U14", U, "Buy the collateral", "buy-slot {slot7}", "Pays SigUSD for the test tokens and spare ERG; the borrower's surplus is SigUSD.", after = Seq("U13"),
+    refusal("U13x", U, "An open auction cannot be swept", "sweep-series {seriesU} {slot7}", "The pool takes back only its own currency.",
+      "still selling its collateral", after = Seq("U13")),
+    read("U13r", U, "The auction lists with its price", "series {seriesU}", "Shows what a buyer pays now and gets.", Seq("auction:", "buy-slot"), after = Seq("U13")),
+    tx("U14", U, "Buy the leftover ERG", "buy-slot {slot7}", "Pays SigUSD for the slot's spare ERG. What is over the debt goes to the borrower.", after = Seq("U13", "U13x", "U13r"),
       binds = Seq(out("slot7", 0)), check = Check.SlotState("slot7", 2)),
     tx("U15", U, "Sweep it", "sweep-series {seriesU}", "The last loan returns.", after = Seq("U14", "U11"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 0L)),
     tx("U16", U, "Redeem and close series U", "redeem-series {seriesU}", "Takes the SigUSD and the ERG left.", after = Seq("U15"), check = Check.TokenGone("seriesU")))
@@ -262,7 +260,7 @@ object SeriesLivePlan {
   private val OracleRule = "--liquidation oracle --ratio 150 --oracle-age 720"
   private val Rule = s"$OracleRule --maturity {M} --exact-maturity --expires-in 30"
   private val Common = "--maturity {M} --exact-maturity --cutoff {K} --rates 5:20:100 --collateral-floor 130 --min-blocks 30 --oracle-age 720 " +
-    "--auction-length 10 --auction-expiry 20 --auction-fallback 10 --fill-fee 0.002 --pull-fee 0.002 --sweep-fee 0.002 --mint-fee 0.002 --fee-reserve 0.01"
+    "--auction-length 10 --auction-expiry 20 --auction-fallback 10 --fill-fee 0.002 --pull-fee 0.002 --sweep-fee 0.002 --mint-fee 0.002 --fee-reserve 0.005"
   private val Terms = s"$Common --min-loan 0.05 --min-deposit 0.05"
   private val UsdTerms = s"$Common --min-loan 1 --min-deposit 1 --erg-target 0.7 --auction-opening 300 --auction-floor 190"
 }

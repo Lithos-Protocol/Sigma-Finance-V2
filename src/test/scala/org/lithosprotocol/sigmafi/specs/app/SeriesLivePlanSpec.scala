@@ -48,8 +48,8 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
     without.exists(_.id.startsWith("U")) shouldBe false
     def run(steps: Seq[Step]) = steps.filter(_.command.nonEmpty).map(_.command.split(" ").head).toSet
     (SeriesCommands.Commands -- run(plan)) shouldBe empty
-    // Only a SigUSD series needs refilling.
-    (SeriesCommands.Commands -- run(without)) shouldBe Set("refill-series")
+    // Only a SigUSD series needs refilling, and an ERG one auctions nothing whose bond held enough ERG.
+    (SeriesCommands.Commands -- run(without)) shouldBe Set("refill-series", "buy-slot")
   }
 
   for (dollars <- Seq(false, true); reversed <- Seq(false, true)) {

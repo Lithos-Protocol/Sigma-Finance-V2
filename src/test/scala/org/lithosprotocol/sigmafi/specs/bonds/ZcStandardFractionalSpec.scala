@@ -36,7 +36,8 @@ class ZcStandardFractionalSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   private def wrap(ctx: BlockchainContext, kind: Kind = TokenBond, shares: Long = 1000L,
                    fee: Long = pullFee, mint: Long = mintFee, decimals: String = "2"): Wrapped = {
-    val f = flow(ctx, kind)
+    // The lender side is what is tested here, so the bond runs a rule that hands over whatever it holds.
+    val f = flow(ctx, kind, liq = alwaysTrue(ctx))
     val fill = accepts(f.holder, standardFillTx(f, unit = requestBox(f, shares, fee, mint, decimals)))
     Wrapped(f, shares, fee, mint, decimals, fill, spendOutput(fill, 0))
   }

@@ -36,8 +36,8 @@ All paths are under `contracts/bonds/`. Names drop the `ZC_Standard_` prefix.
 | `lender-scripts/` | `FractionalMint`, `FractionalVault` | Turn one bond unit into N fungible shares, paid in kind |
 | `lender-scripts/` | `DutchAuctionMint`, `DutchAuctionVault` | The same, with a Selective or Dutch auction of liquidated collateral; the only shares lend offers buy |
 | `wrappers/` | `WrapMint`, `WrapVault` | Custody for a capability token (a LithosDex position's owner NFT): released only by burning its receipt |
-| `liquidations/` | `MaturityLiquidation` | Liquidation rule: at or after maturity |
-| `liquidations/` | `ERG_SigUSD_Liquidation` | Liquidation rule: an oracle collateral ratio, or maturity |
+| `liquidations/` | `AuctionLiquidation` | Liquidation rule: from maturity, sell the collateral, pay the lender the debt and the borrower the rest |
+| `liquidations/` | `ERG_SigUSD_Liquidation` | Liquidation rule: below an oracle collateral ratio, split the collateral at the oracle price; from maturity, the same auction |
 | `policies/` | `ERG_SigUSD_CollateralPolicy` | The lend offer's risk rule |
 | `policies/` | `YieldAsk_Pricing` | A priced ask's two-point simple block-yield rule |
 | `policies/` | `YieldOrder_Pricing` | A priced order's two-point principal rule |
@@ -178,8 +178,8 @@ context variables:
    repayment less of the repayment asset (nanoERG for an ERG bond, the token for a token bond), so
    the borrower **repays from collateral** and brings only the shortfall. The vault is paid the
    same either way, and every other collateral token returns exactly. Without this, a borrower
-   whose spare funds sit in the bond would have to find the repayment elsewhere or lose all of it
-   to the maturity liquidation.
+   whose spare funds sit in the bond would have to find the repayment elsewhere or see it
+   sold after maturity.
 2. **Liquidation** (variables 0 and 1), anyone. Variable 0 is the expression R8 names, and it
    decides eligibility and what the vault receives. The bond still pins the vault script, the
    reserve at `tokens(0)`, the R4 tag and R5 = `1` (liquidated). The lender's reserve pays whoever
@@ -221,10 +221,42 @@ bond box that settled.
 
 ### Liquidation rules
 
-| Expression | Fires | Notes |
+| Expression | Fires | What happens |
 |---|---|---|
-| `MaturityLiquidation` | At or after maturity | Everything to the vault |
-| `ERG_SigUSD_Liquidation` | At or after maturity, or before it when collateral is strictly below the borrower's ratio R6(7) on a USD oracle no older than R6(8) blocks | Measures collateral against the **repayment**, not the principal; compiled per repayment asset (ERG or SigUSD) |
+| `AuctionLiquidation` | From maturity | The maturity paths below |
+| `ERG_SigUSD_Liquidation` | Before maturity when collateral is strictly below the borrower's ratio R6(7) on a USD oracle no older than R6(8) blocks; from maturity | The oracle split, then the same maturity paths |
+
+**The debt** is the repayment and a 5% charge, rounded up. A lender is owed that after a default, and the borrower gets
+what is over it, in one output at their own script tagged R4 = bond id (context variable 2 names it). Whoever sends the
+liquidation keeps the lender's fee reserve. Neither rule has a constant: both read the loan's currency from the bond's R7,
+so one expression, and one hash, serves every market.
+
+**The oracle split.** The lender gets priced collateral (ERG and SigUSD) worth the debt at the oracle price, their own
+currency first. The borrower gets the rest and every unpriced token. If the priced collateral is worth less than the
+debt, all the collateral goes to the lender, unpriced tokens too.
+
+**From maturity**, the first of these that applies:
+
+| Collateral | Path |
+|---|---|
+| Holds the debt in the loan's own currency | Split at once. No buyer is needed, and nothing else is allowed |
+| Holds only currency, and too little | All of it to the lender at once |
+| Anything else | For sale. A buyer takes all of it for a price that falls in a straight line from the opening to the debt over 1,440 blocks (about two days) from maturity. The lender gets the debt and the borrower the rest, in the loan's currency |
+| Still unsold after 1,440 blocks | All of it to the lender, though a buyer may still pay the debt until someone sends it |
+
+The opening is 300% of the repayment. A borrower may raise it, up to 1,000%, with one more value after the rule's other
+terms: R6(7) for `AuctionLiquidation`, R6(10) for the oracle rule. Any other value is held to that range, so none can
+stop a liquidation. Collateral worth more than the opening loses the difference to the first buyer.
+
+What the lender still risks:
+
+- **A lagging oracle.** An early split pays 105% at the oracle's price. If the market has already moved further than
+  that, the lender ends with less than the repayment.
+- **A reserve over the charge.** The reserve goes to whoever liquidates, so one worth more than 5% of the repayment
+  costs the lender the difference.
+
+The collateral policy keeps lend offers and series clear of both. A lender filling an order by hand must check them; the
+CLI refuses the first and warns of the second.
 
 Both parties must inspect the expression: its hash is a commitment, not a proof that it is fair.
 
@@ -489,7 +521,11 @@ to the owner.
 
 The **collateral policy** is an expression the offer pins and runs. `ERG_SigUSD_CollateralPolicy`
 requires the bond to carry the oracle liquidation rule, that rule to fire at or above the lender's
-floor ratio and accept the lender's oracle age, and the collateral to be worth the floor now.
+floor ratio and accept the lender's oracle age, the collateral to be worth the bond's own ratio now, and
+the bond's fee reserve to be worth at most 5% of the repayment. The last two exist because a
+liquidation pays the lender 105% and no more. Without them a borrower could take a loan already
+below its own ratio and liquidate it in the same block, at a price that lags the market, or for the
+reserve. They also set the smallest loan an offer can fund: 20 times its reserve.
 
 Each offer tags its delivery (R7) and continuation (R6) with its own input id, so independent
 secondary-market offers can fill in one transaction without sharing outputs (new-bond originations
@@ -501,10 +537,10 @@ via an intermediary box; an offer still never does worse than its committed yiel
 
 Nothing else stops a trade that hands a bond's collateral surplus to the other side. A fill checks
 nothing about the collateral's value, so an order left open while the price falls can be filled into
-a bond that is liquidatable at once, or after a small move, and a liquidation sends all the
-collateral to the lender. The bond's 60-block recollateralize wait counts from its start, so the
+a bond that is liquidatable at once, or after a small move, which costs the borrower a 5% charge
+and the loan. The bond's 60-block recollateralize wait counts from its start, so the
 borrower cannot top up in time. An ask on a bond near its line has the same problem the other way:
-a buyer pays at most the repayment, then liquidates for all the collateral. The
+a buyer pays at most the repayment, then liquidates for 105% of it. The
 guards let the owner of the resting box set a collateral ratio under which it does not trade.
 
 **Fill guard.** An order's optional R8 names a guard expression; a fill must pass it, run from the
@@ -573,7 +609,9 @@ Highest cost and size per shape, measured 2026-11-22 over the whole suite (533 t
 | SaleOrder buyback + bond extinguish (1 tx) | 20,950 | 443 |
 | Bond extinguish (borrower + circulating unit) | 20,689 | 358 |
 | Order filled by a wallet | 20,198 | 2,806 |
-| Bond repayment / oracle liquidation | 20,021 / 17,762 | 2,183 / 2,021 |
+| Bond repayment | 20,021 | 2,183 |
+| Bond liquidation: oracle split / maturity sale (measured 2026-12-24) | 23,183 / 22,981 | 2,233 / 2,201 |
+| Two bonds sold in one transaction (measured 2026-12-24) | 31,653 | 4,004 |
 | Dutch vault claim / sale / pull | 18,870 / 16,544 / 18,590 | up to 2,866 |
 | Unwrap (vault, receipt, wallet) | 17,933 | 458 |
 | Lot auction purchase | 15,824 | 443 |
@@ -685,6 +723,12 @@ Because `Bond` can burn all 3 bond units directly on Extinguish (unconstrained o
 
 Lenders and borrowers must evaluate collateral authenticity and their own risk before agreeing to a
 loan.
+
+## Liquidations that return excess collateral (2026-12-24)
+
+`AuctionLiquidation` replaces `MaturityLiquidation`, and `ERG_SigUSD_Liquidation` and `ERG_SigUSD_CollateralPolicy` were
+rewritten. No order, bond, vault, share, offer, ask or series tree changed. Checked offline only, in the real
+interpreter; not yet run against a node.
 
 ## Pricing extension compatibility (2026-11-14)
 

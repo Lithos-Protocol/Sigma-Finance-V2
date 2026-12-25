@@ -124,46 +124,52 @@ class SeriesRefillSpec extends SeriesSuite {
   }
 
   for (kind <- kinds) {
-    property(s"$kind liquidating your own loan the moment it is made never costs the series") {
+    property(s"$kind liquidating your own loan never costs the series, and cannot be done the moment it is made") {
       withCtx { ctx =>
-        // A 0.05 ERG reserve and the smallest loans it allows, with collateral at the floor and under the order's own ratio.
+        // A 0.05 ERG reserve and the smallest loans it allows. The collateral is the other asset, so a price can move it.
         val w = World(ctx, kind, _.updated(4, 50000000L).updated(5, 15000L))
         val in = w.poolIn()
-        def attempt(price: Long): (Long, UnsignedTransaction, Flow) = {
+        def attempt(price: Long, ratio: Long = 15000L): (Long, UnsignedTransaction, Flow) = {
           val face = w.minimumFace(in, price)
-          val backing = if (w.erg) face * 3 / 2 + 1 else minBox
-          val f = flow(ctx, kind, collateralValue = backing, collateral = w.currency(face * 3 / 2 + 1),
+          // Exactly 150% of the repayment at 0.5 ERG per USD, rounded up.
+          val (nano, tokens) = if (w.erg) (minBox, Seq(Token(SigUSD, ceilDiv(BigInt(face) * 3 / 2 + 1 - minBox, w.rate / 100))))
+            else (ceilDiv(BigInt(face) * 3 * w.rate, 200), Seq.empty[Token])
+          val f = flow(ctx, kind, collateralValue = nano, collateral = tokens,
             principalValue = if (w.erg) price else minBox, principalAssets = w.currency(price), fixedMaturity = maturity,
-            repayment = face, liq = w.zc.oracleRule, extra = Seq(30000L, 60L, 16000L), fee = w.terms(4))
+            repayment = face, liq = w.oracleRule, extra = Seq(ratio, 60L, 0L), fee = w.terms(4))
           (face, w.fill(f, in), f)
         }
+        // Whoever liquidates keeps the reserve, so it may be worth at most the 5% charge the lender gets.
         def fits(price: Long): Boolean = {
           val face = w.minimumFace(in, price)
-          BigInt(w.owed(face)) * 10000 <= BigInt(face) * w.terms(5)
+          if (w.erg) w.terms(4) * 20 <= face else BigInt(w.terms(4)) * 100 * 20 <= BigInt(w.rate) * face
         }
-        val smallest = Iterator.iterate(if (w.erg) 80000000L else 10L)(p => if (w.erg) p + 100000L else p + 1L).find(fits).get
+        val step = if (w.erg) 100000L else 1L
+        val smallest = Iterator.iterate(if (w.erg) 900000000L else 150L)(_ + step).find(fits).get
         info(s"smallest loan with a 0.05 ERG reserve: $smallest raw")
-        rejectsAtSigning(w.runner, attempt(smallest - (if (w.erg) 100000L else 1L))._2)
+        rejectsAtSigning(w.runner, attempt(smallest - step)._2)
+        // Under its own ratio from the start, the borrower could liquidate it at once, at a price that may lag the market.
+        rejectsAtSigning(w.runner, attempt(smallest, ratio = 15500L)._2)
 
         val (face, tx, f) = attempt(smallest)
         val made = accepts(w.runner, tx)
-        val (slot, bond, pool) = (output(made, 0), output(made, 1), output(made, 3))
-        val vault = output(accepts(w.runner, standardLiquidationTx(f, liquidationInput(f, bond), Seq(oracleBox(f)),
-          out = proceedsBox(f, bond).setCreationHeight(w.h), height = w.h)), 0)
+        val (bond, pool) = (output(made, 1), output(made, 3))
+        // The collateral loses 1%: the bond is under its ratio, and the borrower liquidates it to keep the reserve.
+        val moved = if (w.erg) w.rate * 99 / 100 else w.rate * 101 / 100
+        val split = ruleAt(f, bond, w.h, Some(moved)).asInstanceOf[org.lithosprotocol.sigmafi.standard.SettleNow]
+        split.whole shouldBe false
+        val (nano, tokens) = split.back.get
+        val vault = output(accepts(w.runner, settleTx(f, bond, w.h, vaultBox(f, bond.id, split.vaultErg, split.proceeds, 1.toByte),
+          Some(borrowerPart(f, bond, math.max(nano, minBox), tokens)), Seq(oracleBox(f, moved)))), 0)
+        val dollars = BigInt(vault.tokens.filter(_.id == SigUSD).map(_.amount).sum)
         if (w.erg) {
-          val surplus = vault.value - w.owed(face)
-          surplus should be >= 0L
-          val refund = surplus >= minBox
-          val pulled = output(accepts(w.runner, w.pull(slot, vault, w.pulled(slot, vault, auction = false, w.h, if (refund) surplus else 0L), w.h,
-            if (refund) Seq(tagged(borrowerTree(ctx), surplus, slot.id)) else Nil, if (refund) Some(1) else None, rule = Some(w.settlement))), 0)
-          val end = output(accepts(w.runner, w.sweep(pool, Seq(pulled), Nil, pulled.value - w.terms(15), 0L, w.h)), 0)
-          info(s"series cash ${w.cash(in)} -> ${w.cash(end)}")
-          w.cash(end) should be >= w.cash(in)
+          // Everything the loan took from the pool, but the two boxes that return with the slot.
+          BigInt(vault.value) + dollars * moved / 100 should be >= BigInt(in.value - pool.value - 2 * minBox)
         } else {
-          // The auction asks for what is owed at least, and that is the whole of what the loan cost in both assets.
           val spent = w.inCurrency(in.value - pool.value - 3 * minBox) // two boxes return with the slot, one with the bond
-          w.owed(face) should be >= smallest + spent
+          BigInt(vault.value) * 100 / moved + dollars should be >= BigInt(smallest + spent)
         }
+        w.owed(face) should be >= face + face / 20
       }
     }
   }

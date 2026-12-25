@@ -23,7 +23,7 @@ object ZcStandardSpecBase {
   case class Scripts(vault: Contract, ergBond: Contract, tokenBond: Contract,
                      ergOrder: Contract, tokenOrder: Contract,
                      fractionalVault: Contract, fractionalMint: Contract,
-                     maturity: Contract, ergOracle: Contract, tokenOracle: Contract)
+                     auction: Contract, oracle: Contract)
 
   /**
    * The contracts compiled per repayment (or payment) asset beyond the bond and order: the lend offer,
@@ -46,7 +46,7 @@ object ZcStandardSpecBase {
     val s = compiled(ctx)
     val (erg, token) = (s.market(StdMarket.Erg), s.market(StdMarket.SigUsd))
     Scripts(s.vault, erg.bond, token.bond, erg.order, token.order, s.fractionalVault, s.fractionalMint,
-      s.maturity, erg.oracleRule, token.oracleRule)
+      s.auctionRule, s.oracleRule)
   }
 
   /** The P2P exchange, the Dutch auction pair and the policies. */
@@ -82,7 +82,7 @@ trait ZcStandardSpecBase extends BondSpecBase {
     if (kind == ErgBond) scripts(ctx).ergBond else scripts(ctx).tokenBond
 
   protected def oracleRuleOf(ctx: BlockchainContext, kind: Kind): Contract =
-    if (kind == ErgBond) scripts(ctx).ergOracle else scripts(ctx).tokenOracle
+    scripts(ctx).oracle
 
   protected def orderOf(ctx: BlockchainContext, kind: Kind): Contract =
     if (kind == ErgBond) scripts(ctx).ergOrder else scripts(ctx).tokenOrder
@@ -123,7 +123,7 @@ trait ZcStandardSpecBase extends BondSpecBase {
                      expiryFee: Long = 2000000L, expiry: Long = -1L, fee: Long = batchingFee,
                      duration: Long = 1000L, fixedMaturity: Long = -1L,
                      principalValue: Long = -1L, principalAssets: Seq[Token] = null,
-                     repayment: Long = -1L, extra: Seq[Long] = Seq(15000L, 30L, 777L),
+                     repayment: Long = -1L, extra: Seq[Long] = Seq(14000L, 30L, 777L),
                      liq: Contract = null, ergFloor: Long = -1L, guard: Contract = null): Flow = {
     val s = scripts(ctx)
     val height = ctx.getHeight + 10
@@ -136,7 +136,7 @@ trait ZcStandardSpecBase extends BondSpecBase {
       if (kind == ErgBond) Seq.empty[Token] else Seq(Token(SigUSD, 600L))
     val repaymentAmount = if (repayment >= 0L) repayment else if (kind == ErgBond) repaymentErg else 700L
     val floor = if (ergFloor >= 0L) ergFloor else if (kind == ErgBond) repaymentAmount else minBox
-    val expression = if (liq == null) s.maturity else liq
+    val expression = if (liq == null) s.auction else liq
     val data = Seq(repaymentAmount, principalERG, floor,
       if (style == FixedHeight) maturity else duration, deadline, expiryFee,
       if (style == FixedHeight) 0L else 1L) ++ extra
@@ -249,6 +249,29 @@ trait ZcStandardSpecBase extends BondSpecBase {
                                       inputs: Seq[InputUTXO] = null): UnsignedTransaction =
     buildAt(f.ctx, if (height < 0) f.maturity.toInt else height, if (inputs == null) Seq(bond) else inputs,
       Seq(if (out == null) proceedsBox(f, bond) else out), executor(f.ctx).getAddress, dataInputs = data)
+
+  /** The client's reading of what the bond's own rule allows, over the trees compiled here. */
+  protected def ruleAt(f: Flow, bond: InputUTXO, height: Int, price: Option[Long] = None): org.lithosprotocol.sigmafi.standard.Liquidation = {
+    val protocol = new org.lithosprotocol.sigmafi.standard.StandardProtocol(ZcStandardSpecBase.compiled(f.ctx))
+    protocol.liquidationOf(protocol.asBond(bond).get, height.toLong, price).fold(why => fail(why), identity)
+  }
+
+  /** The borrower's part of a liquidation, tagged with the bond. */
+  protected def borrowerPart(f: Flow, bond: InputUTXO, value: Long, tokens: Seq[Token] = Seq.empty): UTXO =
+    tagged(borrowerTree(f.ctx), value, bond.id, tokens)
+
+  /**
+   * A liquidation as anyone sends it: the vault at output 0 and, when there is one, the borrower's at output 1, named
+   * in var 2. A buyer brings `funds` beside 200 ERG and takes the change.
+   */
+  protected def settleTx(f: Flow, bond: InputUTXO, height: Int, vault: UTXO, back: Option[UTXO],
+                         data: Seq[InputUTXO] = Seq.empty, funds: Seq[Token] = Seq.empty,
+                         by: ErgoProver = null, backIndex: Option[Int] = Some(1)): UnsignedTransaction = {
+    val p = if (by == null) executor(f.ctx) else by
+    val in = liquidationInput(f, bond)
+    buildAt(f.ctx, height, Seq(back.flatMap(_ => backIndex).fold(in)(i => in.withCtxVar(2.toByte, ErgoValue.of(i))),
+      funding(f.ctx, p, 7, 10 * slack, funds)), vault +: back.toSeq, p.getAddress, dataInputs = data)
+  }
 
   /** The holder presents the circulating unit and burns all 3 units to take the vault. */
   protected def standardClaimTx(f: Flow, vaultIn: InputUTXO, unitIn: InputUTXO, burn: Long = 3L): UnsignedTransaction =

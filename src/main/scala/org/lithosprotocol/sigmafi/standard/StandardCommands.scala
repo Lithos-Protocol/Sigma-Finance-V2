@@ -117,6 +117,7 @@ object StandardCommands {
       },
       allowLiquidatable = a.flag("allow-liquidatable"),
       fillRatio = fillRatio,
+      auctionOpening = a.opt("auction-opening").map(percentToBps(_, "auction-opening")),
       price = windowPrice.orElse {
         val (endBps, endHeight) = ExchangeCommands.yieldEnd(app, a)
         a.opt("yield").map(s => YieldOrderPrice(ExchangeCommands.nonNegativeBps(s), endBps, endHeight))
@@ -205,10 +206,11 @@ object StandardCommands {
     val now = app.height.toLong
     val next = now + 1L
     def oracleBelow(b: StdBond): Boolean = (app.protocol.ruleOf(b.liqHash), oracle) match {
-      case (Some(OracleRatio(_, _)), Some(o)) if b.payload.size >= 2 =>
-        next - o.created <= b.payload(1) && app.protocol.ruleCover(b, o.price).exists { case (c, d) => c * 10000 < d * b.payload(0) }
+      case (Some(OracleRatio(_)), Some(o)) if b.payload.size >= 2 =>
+        next - o.created <= b.payload(1) && app.protocol.belowOwnRatio(b, o.price)
       case _ => false
     }
+    // From maturity on this includes bonds whose collateral waits for a buyer.
     def canLiquidate(b: StdBond): Boolean = app.protocol.ruleOf(b.liqHash).isDefined && (now >= b.maturity || oracleBelow(b))
     val bonds = app.bonds()
       .filter(b => !liquidatable || canLiquidate(b))
@@ -218,15 +220,15 @@ object StandardCommands {
       val m = b.market
       println(s"Bond ${b.box.id}  bond asset ${b.asset}  ($m)")
       println(s"  repay:       ${Units.amount(b.repayment, m)} " +
-        (if (now >= b.maturity) s"(matured at ${b.maturity}: liquidatable)"
+        (if (now >= b.maturity) s"(matured at ${b.maturity}: ${maturedText(app, b, now)})"
         else s"before height ${b.maturity} (${b.maturity - app.height} blocks left)"))
       println(s"  principal:   ${Units.amount(b.principal, m)}; started at height ${b.start}")
       println(s"  collateral:  ${Fmt.contents(b.collateralErg, b.collateral)}; lender fee reserve ${Fmt.erg(b.feeReserve)}")
       val rule = app.protocol.ruleOf(b.liqHash)
       println(s"  liquidation: ${rule.fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload))}")
       (rule, oracle) match {
-        case (Some(OracleRatio(_, _)), Some(o)) =>
-          println(s"  ratio now:   ${app.protocol.ruleRatioBps(b, o.price).fold("?")(Units.percent)} at the oracle price from " +
+        case (Some(OracleRatio(_)), Some(o)) =>
+          println(s"  ratio now:   ${app.protocol.ratioBps(b, o.price).fold("?")(Units.percent)} at the oracle price from " +
             s"height ${o.created}" + (if (oracleBelow(b)) " (BELOW its ratio: liquidatable)" else ""))
         case _ =>
       }
@@ -241,6 +243,14 @@ object StandardCommands {
       if (app.isOwnHash(b.borrowerHash)) println("  (you are its borrower)")
       if (app.walletAvailable && app.walletHolds(b.asset)) println("  (you hold its bond asset)")
     }
+  }
+
+  /** What a matured bond waits for: a buyer at the auction's price now, or anyone to settle it. */
+  private def maturedText(app: StandardApp, b: StdBond, now: Long): String = app.protocol.liquidationOf(b, now, None) match {
+    case Right(s: OnSale) => s"its collateral sells for ${Units.amount(s.price, b.market)} now (`buy-lot ${b.box.id}`), falling to " +
+      s"${Units.amount(s.debt, b.market)} by height ${s.ends}, then liquidatable"
+    case Right(_: SettleNow) => "liquidatable"
+    case Left(why) => why
   }
 
   private def listClaims(app: StandardApp, node: NodeApi): Unit = {

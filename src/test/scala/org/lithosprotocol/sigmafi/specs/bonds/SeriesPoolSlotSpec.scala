@@ -23,9 +23,9 @@ abstract class SeriesPoolSlotChecks(compiler: SeriesPoolCompiler) extends Series
       output(accepts(f.owner, standardRepayTx(f, repayInput(bond), vault, returned, height)), 0)
     }
 
-    def liquidate(height: Int = maturity, data: Seq[InputUTXO] = Nil): InputUTXO =
-      output(accepts(w.runner, standardLiquidationTx(f, liquidationInput(f, bond), data,
-        out = proceedsBox(f, bond).setCreationHeight(height), height = height)), 0)
+    /** The vault as a liquidation leaves it when all the collateral goes to the lender, whatever the height. */
+    def liquidate(height: Int = maturity): InputUTXO =
+      inputAt(proceedsBox(f, bond).setCreationHeight(height), ctx, 40)
 
     def pulled(vault: InputUTXO, auction: Boolean, height: Int = maturity): UTXO = {
       val t = slotData(w.basicTerms, face, price, if (auction) height else 0L)
@@ -40,8 +40,7 @@ abstract class SeriesPoolSlotChecks(compiler: SeriesPoolCompiler) extends Series
         burn = Seq(Token(f.asset, burn)))
 
     def startEarlyAuction(height: Int): InputUTXO = {
-      val oracle = oracleBox(f, price = if (w.erg) 100000000L else 2000000000L, created = height)
-      val vault = liquidate(height, Seq(oracle))
+      val vault = liquidate(height)
       val auction = pulled(vault, auction = true, height = height + 1)
       output(accepts(w.runner, pull(vault, auction, height = height + 1)), 0)
     }

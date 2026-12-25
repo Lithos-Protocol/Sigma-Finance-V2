@@ -326,12 +326,12 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       val bigAsset = ErgoId.create("c2" * 32)
       val bigOrder = w.seed(UTXO(protocol.market(Market.Erg).order, erg("10") + erg("0.005"), manyTokens,
         Seq(longsValue(erg("6"), erg("5"), erg("6"), w.h + 1000L, w.h + 500L, erg("0.005"), 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(Contract.fromAddress(b.getAddress).ergoTree)), bytesValue(protocol.market(Market.Erg).oracleRule.hashedValueBytes))))
+          bytesValue(hashOf(Contract.fromAddress(b.getAddress).ergoTree)), bytesValue(protocol.contracts.oracleRule.hashedValueBytes))))
       val bigOrderBox = bigOrder.input.asInstanceOf[org.ergoplatform.appkit.impl.InputBoxImpl].getErgoBox
       w.chain.unspent.remove(bigOrder.id.toString)
       w.chain.spent(bigOrder.id.toString) = (bigOrderBox, "d1" * 32)
       val bigBond = w.bond(Market.Erg, bigOrder.id, erg("10"), manyTokens, erg("6"),
-        protocol.market(Market.Erg).oracleRule, w.h.toLong, w.h + 1000L, w.h, payload = Seq(15000L, 60L))
+        protocol.contracts.oracleRule, w.h.toLong, w.h + 1000L, w.h, payload = Seq(15000L, 60L))
       w.fund(l, MinBox, Token(bigOrder.id, 1L))
       refused(w.app(l).fractionalize(bigOrder.id.toString, ShareTerms(pullFee = erg("0.005"), mintFee = erg("0.005"),
         auction = Some(AuctionTerms(12000L, 9000L, 720L, 2160L, StandardProtocol.SelectiveThreshold))))) should include("30-token limit")
@@ -390,7 +390,7 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       w.run(b, w.app(b).createOrder(loan(principal = erg("5"), repayment = erg("6"), rule = OracleChoice(15000L, 30L), maturityIn = 10000)(w)))
       val bigOrder = w.app(e).orders().loneElement
       val bigBond = w.bond(Market.Erg, bigOrder.box.id, erg("10"), Seq(Token(collateralToken, 100L)), erg("6"),
-        protocol.market(Market.Erg).oracleRule, w.h.toLong, w.h + 10000L, w.h, payload = Seq(15000L, 30L), principal = erg("5"))
+        protocol.contracts.oracleRule, w.h.toLong, w.h + 10000L, w.h, payload = Seq(15000L, 30L), principal = erg("5"))
       w.app(e).offerRefusal(offer, protocol.asBond(bigBond).get, erg("5"), 1L, 1L, w.app(e).oracle(), primary = true)
         .getOrElse(fail("expected I-1 primary refusal")) should include("cannot cover")
       // Secondary ERG ask at 5.005 ERG against 5.01 ERG offer must also be refused (not priced with MinBox ergOut).
@@ -408,9 +408,9 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       // I-6: offer minBlocks = 100 refuses a bond maturing at h + 101 (remainingLate = 98 at h + QuoteBlocks),
       // while accepting one maturing at h + 103 (remainingLate = 100).
       val edge = w.bond(Market.Erg, ErgoId.create("e1" * 32), erg("10"), Seq(Token(collateralToken, 100L)), erg("3"),
-        protocol.market(Market.Erg).oracleRule, w.h.toLong, w.h + 101L, w.h, payload = Seq(15000L, 30L), principal = erg("1"))
+        protocol.contracts.oracleRule, w.h.toLong, w.h + 101L, w.h, payload = Seq(15000L, 30L), principal = erg("1"))
       val safe = w.bond(Market.Erg, ErgoId.create("e2" * 32), erg("10"), Seq(Token(collateralToken, 100L)), erg("3"),
-        protocol.market(Market.Erg).oracleRule, w.h.toLong, w.h + 103L, w.h, payload = Seq(15000L, 30L), principal = erg("1"))
+        protocol.contracts.oracleRule, w.h.toLong, w.h + 103L, w.h, payload = Seq(15000L, 30L), principal = erg("1"))
       val updatedOffer = w.app(e).offers().loneElement
       w.app(e).offerRefusal(updatedOffer, protocol.asBond(edge).get, erg("1"), 1L, 1L, w.app(e).oracle(), primary = false)
         .getOrElse(fail("expected I-6 slack refusal")) should include("outside the offer's")
@@ -449,7 +449,7 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
     }
   }
 
-  property("R-1, R-2, R-4 & I-4: overflow guards, interior ERG window peak, and ruleCover market check") {
+  property("R-1, R-2 & R-4: overflow guards and interior ERG window peak") {
     withCtx { ctx =>
       val w = new World(ctx)
       val (b, l, e) = (borrower(ctx), lender(ctx), executor(ctx))
@@ -489,12 +489,6 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       w.run(e, w.app(e).matchOrder(winOffer.box.id.toString, winOrder.box.id.toString, Some(picked)))
       w.app(e).bonds().loneElement.maturity shouldBe picked
 
-      // I-4: ruleCover / ruleRatioBps measure collateral in OracleRatio.market rather than bond.market.
-      val mismatched = protocol.asBond(w.bond(Market.SigUsd, ErgoId.create("e4" * 32), erg("10"), Seq.empty, 1000L,
-        protocol.market(Market.Erg).oracleRule, w.h.toLong, w.h + 10000L, w.h, payload = Seq(15000L, 30L))).get
-      protocol.cover(mismatched, 500000000L) should not be protocol.ruleCover(mismatched, 500000000L)
-      protocol.ruleCover(mismatched, 500000000L) shouldBe
-        StandardProtocol.coverOf(Market.Erg, mismatched.collateralErg, mismatched.collateral, mismatched.repayment, 500000000L)
     }
   }
 
@@ -509,7 +503,7 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
 
       // I-8: exact-ERG recollateralize with auth input and no change output still discloses borrower's script in var 64.
       val agedBond = w.bond(Market.Erg, ErgoId.create("e8" * 32), erg("10"), Seq(Token(collateralToken, 100L)),
-        erg("6"), protocol.contracts.maturity, w.h - 100L, w.h + 10000L, w.h - 100)
+        erg("6"), protocol.contracts.auctionRule, w.h - 100L, w.h + 10000L, w.h - 100)
       w.fund(b, erg("0.001") + AppSettings().fee)
       val exactRecollatTx = w.run(b, w.app(b).recollateralize(agedBond.id.toString, erg("0.001"), Seq.empty))
       exactRecollatTx.getOutputsToSpend.size shouldBe 2 // bond successor + miner fee (no change output)

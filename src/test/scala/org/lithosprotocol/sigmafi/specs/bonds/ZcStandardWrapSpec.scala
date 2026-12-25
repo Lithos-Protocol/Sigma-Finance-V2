@@ -97,7 +97,7 @@ class ZcStandardWrapSpec extends AnyPropSpec with ZcStandardSpecBase {
       // A bond holding the receipt as collateral: its liquidation cannot take the capability box along.
       val w = wrap(ctx)
       val receiptBox = Token(w.receipt, 1L)
-      val f = flow(ctx, ErgBond, collateral = Seq(receiptBox))
+      val f = flow(ctx, ErgBond, collateral = Seq(receiptBox), liq = alwaysTrue(ctx))
       val bond = spendOutput(accepts(f.holder, standardFillTx(f)), 1)
       accepts(executor(ctx), standardLiquidationTx(f, liquidationInput(f, bond)))
       rejectsAtSigning(executor(ctx), standardLiquidationTx(f, liquidationInput(f, bond),

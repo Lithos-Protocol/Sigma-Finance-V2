@@ -178,9 +178,13 @@ The client also refuses some things the contracts allow:
   fee, so a very small `--erg-target` is seldom refilled.
 - **A refill trusts the oracle.** If the price lags the market, the series can overpay by that lag on the ERG it buys,
   and never on more than its target at a time.
-- **The liquidation reserve sets a smallest loan.** The collateral floor must cover the repayment, the liquidation
-  charge and the reserve. The repayment is then at least `reserve / (floor - 100% - charge)`: about 0.11 ERG at a 150%
-  floor and 0.2 ERG at 130%, with the default 0.05 ERG reserve and 5% charge. Lower `--fee-reserve` for smaller loans.
+- **The liquidation reserve sets a smallest loan.** The collateral policy takes a reserve worth at most 5% of the
+  repayment, because whoever liquidates keeps the reserve and the bond pays the series 105%. The default 0.05 ERG reserve
+  so needs a repayment of 1 ERG. The collateral floor must also cover the repayment, the liquidation charge and the
+  reserve, which asks for less. Lower `--fee-reserve` for smaller loans.
+- **A bond settles by its own rule first.** The rule pays the series 105% and returns the rest to the borrower, so most
+  lots reach the slot as currency. Collateral that needs a buyer is offered for 1,440 blocks from maturity before it can
+  reach the slot, which then auctions it again. In a SigUSD series the slot still auctions the ERG left beside the cash.
 - **One transaction at a time spends the pool.** Deposits, loans and sweeps of one series queue behind each other,
   chained through the mempool or one per block.
 - **No loan size cap.** One loan can use the whole pool up to the lending cap, and its default falls on every holder.

@@ -447,9 +447,9 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
       // An order past its expiry, a matured bond, and an offer with an order it would fill.
       w.seedFrom(b, UTXO(protocol.market(Market.Erg).order, erg("3") + fee, Seq(Token(collateralToken, 7L)),
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h.toLong, fee, 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(w.app(b).myTree)), bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(hashOf(w.app(b).myTree)), bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       w.bond(Market.Erg, org.ergoplatform.sdk.ErgoId.create("c1" * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
       w.run(o, w.app(o).createOffer(offerSpec(w)))
       w.run(b, w.app(b).createOrder(oracleLoan(w, 40L)))
 

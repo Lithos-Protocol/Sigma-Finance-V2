@@ -21,7 +21,7 @@ maturity grid, batching and defaults.
 | `P2P/` | `Order`, `PricedOrder`, `LendOffer`, `SaleOrder`, `PricedAsk`, `LotAuction`: borrowing, lending and trading |
 | `lender-scripts/` | `FractionalMint`, `FractionalVault`, `DutchAuctionMint`, `DutchAuctionVault` (Selective or Dutch): shares |
 | `wrappers/` | `WrapMint`, `WrapVault`: custody for capability tokens such as a LithosDex position's owner NFT |
-| `liquidations/` | `MaturityLiquidation`, `ERG_SigUSD_Liquidation`: when a bond may be liquidated |
+| `liquidations/` | `AuctionLiquidation`, `ERG_SigUSD_Liquidation`: when a bond may be liquidated, and how its collateral is shared |
 | `policies/` | `ERG_SigUSD_CollateralPolicy`, two-point yield and window-curve pricing, and collateral guards: risk and price policies |
 
 How it works, in brief:
@@ -108,17 +108,20 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
   create a `PricedOrder` that prices principal at a simple yield, moving in a straight line to
   `--end-yield` by the order's expiry, while keeping repayment fixed (both fixed and on-close
   maturity); an oracle order carries a fill guard that its contract enforces, at `--ratio` or
-  `--fill-ratio`, unless `--no-fill-guard`; `--window <min>:<max> --yield <cap> [--curve ...]`
+  `--fill-ratio`, unless `--no-fill-guard`; `--auction-opening <percent>` raises the price its collateral
+  is first offered at after maturity, 300% by default; `--window <min>:<max> --yield <cap> [--curve ...]`
   makes a window order, whose lender picks the maturity and pays the principal the borrower's curve
   prices there; up to 30 distinct collateral tokens off-chain so liquidated settlements fit inside
   `DutchAuctionVault` under Ergo's 4 KB box limit),
   `cancel-order`, `repay [--from-collateral]`, `recollateralize`, `extinguish` (close a live bond at
   any height by burning all 3 bond units with the circulating unit you hold, unlocking collateral
   and the fee reserve without passing full repayment through the vault)
-- Lender: `fill-order [--fee-reserve <ERG>] [--maturity <height>]` (CLI minimum and default 0.05 ERG;
+- Lender: `fill-order [--fee-reserve <ERG>] [--maturity <height>]` (default 0.05 ERG, at
+  least 0.005; lend offers and series take at most 5% of the repayment;
   a window order's maturity defaults to the earliest grid height in it), `claim`. A fill or purchase
   that would leave a bond under its own oracle ratio is refused unless `--allow-liquidatable`
-- Anyone: `liquidate`, which keeps the bonds' fee reserves, `refund-order`, which returns an expired
+- Anyone: `liquidate`, which keeps the bonds' fee reserves, `buy-lot <bond box id>`, which buys a matured
+  bond's collateral at its falling price, `refund-order`, which returns an expired
   order to its borrower for its expiry fee, `refresh`, which re-creates bonds and vaults more than two
   years old for up to 0.01 ERG each, and `pack`, which refunds expired orders, offers, asks and lots,
   liquidates bonds and refreshes old ones in one transaction with one miner fee
@@ -215,7 +218,7 @@ The pricing paths include fixed-maturity and on-close yield orders, rising and f
 offer, yield-priced unit resale, partial share sales at a rising yield and guarded yield-priced Dutch
 shares; bond D's Dutch vault holds its floor, so its thin lot sells in an excess auction (state 4);
 track V fills a window order from the wallet at a chosen maturity and another from a lend offer at
-zcs1's default; track L sells lots; track W wraps a test token, mints and unwraps its receipt, cancels a
+zcs1's default; track H buys a matured bond's collateral from its own auction; track L sells lots; track W wraps a test token, mints and unwraps its receipt, cancels a
 second wrap, and shows a refresh refused as too early (a refresh opens after two years, so a paid
 refresh is covered offline only). Priced-fill checks compare the actual borrower payment (less the expiry
 refund) with the bond's recorded principal; ask checks verify the committed yield points. Each check
@@ -243,9 +246,9 @@ sbt "livetest-series --node http://127.0.0.1:9053 --api-key <key> --wallet-pass 
 ```
 
 - **Track P** is the whole life of an ERG series. It makes four loans: one repaid and swept in one step, one
-  defaulting into an auction, one filled from a window order and defaulting in ERG alone, and one bought from
-  an ask. Deposits are direct, resting, refunded and protected. After maturity it redeems early, sells the
-  collateral, sweeps, fills a resting redemption and closes.
+  defaulting with test tokens that return to the borrower, one filled from a window order and defaulting in ERG alone, and one bought from
+  an ask. Deposits are direct, resting, refunded and protected. After maturity it redeems early,
+  sweeps, fills a resting redemption and closes.
 - **Track Q** collects deposits before its first lending height. **Track X** cancels a request.
 - **Track U** is a SigUSD series with one repaid and one defaulted loan, and a refill of its ERG. Add `--sigusd` to run it; it locks up to 4 ERG and needs
   25 SigUSD, all of which comes back.

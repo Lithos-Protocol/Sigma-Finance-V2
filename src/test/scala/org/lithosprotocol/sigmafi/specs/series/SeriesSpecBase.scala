@@ -51,6 +51,7 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val erg: Boolean = kind == ErgBond
     val market: Market = if (erg) Market.Erg else Market.SigUsd
     val zc = ZcStandardSpecBase.compiled(ctx).market(market)
+    val oracleRule: Contract = ZcStandardSpecBase.compiled(ctx).oracleRule
     val c = SeriesContracts.compile(ctx).market(market)
     c.entries.foreach { case (n, s) => ContractSpecBase.nameScript(s, s"Series $n $market") }
     val pricing: Contract = otherPricing.getOrElse(c.curvePricing)
@@ -120,13 +121,16 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
       price + fixed + ((num + den * yearBps - 1) / (den * yearBps)).toLong
     }
 
+    /** Collateral ERG over the orders' own 150% ratio, which the policy requires: 14 ERG, or more for a large repayment. */
+    def backing(face: Long): Long = if (erg) math.max(14L * Parameters.OneErg, face * 8 / 5) else 14L * Parameters.OneErg
+
     // ─── purchases ──────────────────────────────────────────────────────────
     def order(price: Long = basicPrice, face: Long = if (erg) repaymentErg else 700L, end: Long = maturity,
-              collateral: Seq[Token] = defaultCollateral, collateralValue: Long = 14L * Parameters.OneErg,
+              collateral: Seq[Token] = defaultCollateral, collateralValue: Long = -1L,
               guard: Contract = null, expiry: Long = -1L): Flow =
-      flow(ctx, kind, collateralValue = collateralValue, collateral = collateral, expiry = expiry,
+      flow(ctx, kind, collateralValue = if (collateralValue >= 0L) collateralValue else backing(face), collateral = collateral, expiry = expiry,
         principalValue = if (erg) price else minBox, principalAssets = currency(price),
-        fixedMaturity = end, repayment = face, liq = zc.oracleRule, guard = guard, extra = Seq(15000L, 60L, 16000L))
+        fixedMaturity = end, repayment = face, liq = oracleRule, guard = guard, extra = Seq(15000L, 60L, 16000L))
 
     def slotTerms(face: Long, price: Long, start: Int, clock: Long = 0L, reserve: Long = terms(4)): ErgoValue[_] =
       longsValue((Seq(face, price) ++ terms.slice(14, 21) ++
@@ -188,9 +192,13 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     // ─── settlement ─────────────────────────────────────────────────────────
     def repay(p: Position, height: Int): InputUTXO = output(accepts(p.f.owner, standardRepayTx(p.f, repayInput(p.bond),
       repaidBox(p.f, p.bond).setCreationHeight(height), returnedBox(p.f, p.bond).setCreationHeight(height), height)), 0)
-    /** After maturity anyone may settle a defaulted bond. */
-    def liquidate(p: Position, height: Int = maturity): InputUTXO = output(accepts(runner, standardLiquidationTx(p.f,
-      liquidationInput(p.f, p.bond), Nil, out = proceedsBox(p.f, p.bond).setCreationHeight(height), height = height)), 0)
+    /**
+     * A liquidated bond's vault holding all the collateral: what either rule leaves when the collateral covers too
+     * little early on, or finds no buyer after maturity. Built by hand, so a slot can be given any lot at any height.
+     * StandardLiquidationAppSpec and SeriesRefillSpec take bonds through their real rule.
+     */
+    def liquidate(p: Position, height: Int = maturity): InputUTXO =
+      inputAt(proceedsBox(p.f, p.bond).setCreationHeight(height), ctx, 40)
 
     /** The slot after a pull. `kept` is what an all-currency settlement leaves with the series. */
     def pulled(slot: InputUTXO, vault: InputUTXO, auction: Boolean, height: Int, less: Long = 0L): UTXO = {
@@ -269,7 +277,7 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val f: Flow = flow(ctx, kind, collateralValue = 14L * Parameters.OneErg, principalValue = if (erg) price else minBox,
       principalAssets = w.currency(price), fixedMaturity = maturity,
       repayment = if (face >= 0) face else if (erg) repaymentErg else 700L,
-      liq = w.zc.oracleRule, extra = Seq(15000L, 60L, 16000L), fee = fee, expiry = expiry)
+      liq = w.oracleRule, extra = Seq(15000L, 60L, 16000L), fee = fee, expiry = expiry)
     val bond: InputUTXO = output(filled(f), 1)
     val raw: InputUTXO = at(inputAt(UTXO(w.zc.saleOrder, 3 * minBox, f.unit.tokens,
       Seq(bytesValue(hashOf(otherTree(ctx))), longsValue(1L, 1L, 1L, f.expiry))), ctx, 2), 0, 0)

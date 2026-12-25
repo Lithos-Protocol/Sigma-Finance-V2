@@ -24,8 +24,12 @@ import scala.util.Try
  */
 object SigmaFiCli {
 
-  /** The CLI's floor for a lender-funded liquidation reserve, in both generations. */
-  val MinimumReserve = "0.05"
+  /**
+   * What a lender funds a bond's liquidation reserve with unless told otherwise, and the CLI's floors: a standard bond
+   * accepts less, since its reserve may be worth at most 5% of the repayment for a lend offer or series to take it.
+   */
+  val DefaultReserve = "0.05"
+  val MinimumReserve = "0.005"
 
   val Usage: String =
     s"""SigmaFi V2 CLI. It talks to one Ergo node, with the extra index enabled, and nothing else.
@@ -60,13 +64,17 @@ object SigmaFiCli {
       |               [--market ERG|SigUSD] [--collateral-token <token id>:<n> ...]
       |               [--liquidation maturity|oracle] [--ratio <percent>] [--oracle-age <blocks>]
       |               [--fill-ratio <percent> | --no-fill-guard] [--allow-liquidatable]
-      |               [--expires-in <blocks>] [--expiry-fee <ERG>]
+      |               [--auction-opening <percent>] [--expires-in <blocks>] [--expiry-fee <ERG>]
       |      Amounts are in the market's unit (ERG, or SigUSD with 2 decimals); a loan is lent and repaid in
       |      that one asset. A --maturity or --term at least 21600 blocks (about 30 days) out snaps to the
       |      nearest multiple of 21600, so bonds maturing the same month share one height; nearer ones and
       |      --exact-maturity keep the height. --duration makes an on-close order: the bond matures that many
       |      blocks after the fill. --liquidation oracle liquidates below --ratio (e.g. 150) of the repayment
       |      at a USD oracle price at most --oracle-age blocks old (default 60), as well as at maturity.
+      |      After a default the lender is owed the repayment and 5%. An early liquidation splits the
+      |      collateral at the oracle price and returns the rest to you. From maturity the collateral is
+      |      sold for --auction-opening (default 300, at most 1000) percent of the repayment, falling to 105%
+      |      over 1440 blocks, and you get what the sale brings above that. Unsold, the lender gets it all.
       |      An oracle order carries a fill guard: its contract refuses any fill that leaves the collateral
       |      under --fill-ratio of the repayment (default: --ratio) at a fresh oracle price, so it cannot be
       |      filled into a bond liquidatable at once. --no-fill-guard leaves it out; such an order already
@@ -96,14 +104,16 @@ object SigmaFiCli {
       |
       |  Lender:
       |  fill-order <order box id> [--fee-reserve <ERG>] [--allow-liquidatable] [--maturity <height>]
-      |      --fee-reserve: the liquidation reserve you fund in the bond (minimum and default $MinimumReserve).
+      |      --fee-reserve: the liquidation reserve you fund in the bond (default $DefaultReserve, at
+      |      least $MinimumReserve). Whoever liquidates keeps it; lend offers and series refuse one worth over 5% of the repayment.
       |      A fill that would start a bond under its own oracle ratio is refused unless --allow-liquidatable.
       |      --maturity picks a window order's maturity (default: the earliest grid height in its window, else
       |      its shortest).
       |  claim <bond asset id>               collect a repaid or liquidated bond from the vault
       |
       |  Anyone:
-      |  liquidate <bond box id> [...]       keeps each bond's fee reserve
+      |  liquidate <bond box id> [...]       keeps each bond's fee reserve; a matured bond whose collateral is for
+      |                                     sale waits for a buyer first (buy-lot), 1440 blocks at most
       |  refund-order <order box id>        return an expired order to its borrower; keeps its expiry fee
       |  pack <box id> [...]                refund expired orders, offers, asks and lots, liquidate bonds, and
       |                                     refresh old bonds and vaults, any mix, in one transaction with one
@@ -133,7 +143,8 @@ object SigmaFiCli {
       |  mint-shares <request box id>       anyone: mint a request's shares; keeps the mint fee
       |  cancel-share-request <request box id>
       |  pull <share vault box id>          anyone: pull a settled bond into its share vault; keeps the pull fee
-      |  buy-lot <Dutch vault box id>       anyone: buy an open auction's lot at its current price
+      |  buy-lot <Dutch vault or bond box id>  anyone: buy an open auction's lot, or a matured bond's
+      |                                     collateral, at its current price
       |  claim-shares <share id> [--amount <n>]   all outstanding shares make a final claim
       |
       |  Lots (sell a basket of tokens, and for a token market ERG too, in one Dutch auction):
@@ -365,15 +376,15 @@ object SigmaFiCli {
     case _ => throw CliError(s"${a.command.get} takes one argument: the $what")
   }
 
-  /** A lender-funded liquidation reserve: at least the CLI's floor of 0.05 ERG. */
-  def reserve(a: Args, option: String): Long = {
-    val fee = parseErg(a.opt(option).getOrElse(MinimumReserve))
-    if (fee < parseErg(MinimumReserve)) throw CliError(s"--$option must be at least $MinimumReserve ERG")
+  /** A lender-funded liquidation reserve, at least `minimum` ERG. */
+  def reserve(a: Args, option: String, minimum: String = MinimumReserve): Long = {
+    val fee = parseErg(a.opt(option).getOrElse(DefaultReserve))
+    if (fee < parseErg(minimum)) throw CliError(s"--$option must be at least $minimum ERG")
     fee
   }
 
   /** The first generation's `fill-order --batching-fee`. */
-  def batchingFee(a: Args): Long = reserve(a, "batching-fee")
+  def batchingFee(a: Args): Long = reserve(a, "batching-fee", DefaultReserve)
 
   def parseErg(s: String): Long = {
     val nano = Try(BigDecimal(s) * BigDecimal(1000000000L)).getOrElse(throw CliError(s"$s is not an ERG amount"))

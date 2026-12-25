@@ -258,7 +258,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     else if (debt * 10000 > BigInt(face) * t.collateralFloorBps)
       Some(s"the loan is too small for the series' ${Fmt.erg(t.reserve)} liquidation reserve: after a default it would owe " +
         s"${Units.amount(debt.toLong, m)}, over the ${Units.percent(t.collateralFloorBps)} of ${Units.amount(face, m)} its collateral must cover")
-    else if (!bond.liqHash.sameElements(protocol.market(m).oracleRule.hashedValueBytes))
+    else if (!bond.liqHash.sameElements(protocol.contracts.oracleRule.hashedValueBytes))
       Some("the bond's liquidation rule is not the oracle rule the series' policy requires")
     else if (bond.payload.size < 2 || bond.payload(0) < t.collateralFloorBps || bond.payload(1) < t.oracleAge || bond.payload(1) > 100000L)
       Some(s"the bond's own ratio is under ${Units.percent(t.collateralFloorBps)} or its oracle age is outside ${t.oracleAge} to 100000 blocks")
@@ -269,6 +269,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         Some(s"the collateral is at ${protocol.ratioBps(bond, o.price).fold("?")(Units.percent)}, under the series' ${Units.percent(t.collateralFloorBps)}")
       case Some(o) if protocol.belowOwnRatio(bond, o.price) =>
         Some(s"the bond is under its own ${Units.percent(bond.payload(0))} ratio, so it could be liquidated at once")
+      case Some(o) if protocol.reserveOverCharge(bond, o.price) =>
+        Some(s"the bond's ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than the 5% charge on its ${Units.amount(face, m)} repayment")
       case _ => None
     }
   }

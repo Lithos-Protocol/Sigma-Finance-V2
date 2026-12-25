@@ -152,7 +152,11 @@ class LivePlanSpec extends AnyPropSpec with Matchers {
     byId("D3").command should include("--dutch")
     byId("D5").check shouldBe Check.VaultState("vaultD", 4)
     byId("D7").check shouldBe Check.VaultState("vaultD", 2)
-    byId("E12").check shouldBe Check.VaultState("vaultE", 1)
+    byId("C11").check shouldBe Check.VaultState("vaultC", 1)
+    byId("E12").check shouldBe Check.VaultState("vaultE", 2)
+    // A matured bond's own auction: refused to the lender while it runs, then bought.
+    byId("H4").command shouldBe "buy-lot {bondH}"
+    closure(byId("H4")) should contain("H3x")
     plan.exists(s => s.kind == Kind.Refusal && s.command.startsWith("refresh")) shouldBe true
   }
 

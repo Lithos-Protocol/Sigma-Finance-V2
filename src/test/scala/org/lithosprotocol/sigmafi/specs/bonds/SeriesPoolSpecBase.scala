@@ -40,6 +40,7 @@ trait SeriesPoolSpecBase extends ZcStandardSpecBase {
     val erg = kind == ErgBond
     val market = if (erg) Market.Erg else Market.SigUsd
     val zc = ZcStandardSpecBase.compiled(ctx).market(market)
+    val oracleRule = ZcStandardSpecBase.compiled(ctx).oracleRule
     val p = family.compile(ctx)(market)
     p.trees.foreach { case (name, c) => ContractSpecBase.nameScript(c, s"${family.scriptName(name)} $market") }
     val runner = executor(ctx)
@@ -63,10 +64,12 @@ trait SeriesPoolSpecBase extends ZcStandardSpecBase {
     def order(price: Long = if (erg) principalErg else 600L,
               face: Long = if (erg) repaymentErg else 700L, end: Long = maturity,
               collateral: Seq[Token] = defaultCollateral, guard: Boolean = false,
-              collateralValue: Long = 14L * Parameters.OneErg): Flow =
-      flow(ctx, kind, collateralValue = collateralValue, collateral = collateral,
+              collateralValue: Long = -1L): Flow =
+      // Over the order's own 150% ratio, which the policy requires.
+      flow(ctx, kind, collateralValue = if (collateralValue >= 0L) collateralValue
+        else if (erg) math.max(14L * Parameters.OneErg, face * 8 / 5) else 14L * Parameters.OneErg, collateral = collateral,
         principalValue = if (erg) price else minBox, principalAssets = currency(price),
-        fixedMaturity = end, repayment = face, liq = zc.oracleRule, guard = if (guard) zc.fillGuard else null,
+        fixedMaturity = end, repayment = face, liq = oracleRule, guard = if (guard) zc.fillGuard else null,
         extra = Seq(15000L, 60L, 16000L))
 
     def credit(in: InputUTXO, nano: Long, cash: Long, count: Long, face: Long, principal: Long): UTXO = {

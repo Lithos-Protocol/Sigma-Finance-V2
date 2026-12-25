@@ -4,7 +4,7 @@ package standard
 import org.lithosprotocol.sigmafi.app.Protocol._
 import org.lithosprotocol.sigmafi.app._
 import org.ergoplatform.appkit.ErgoValue
-import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
 import scala.collection.mutable
 import scala.util.Try
@@ -92,33 +92,79 @@ trait StandardBatch extends AppBase { self: StandardApp =>
       s"returns lot ${lot.box.id} to its seller, for its ${Fmt.erg(taken)} refund fee")
   }
 
+  /** The oracle price an early liquidation of `b` reads: None from maturity on, or when the bond has no oracle terms. */
+  private def liquidationOracle(b: StdBond): Option[OracleState] = protocol.ruleOf(b.liqHash) match {
+    case Some(OracleRatio(_)) if height.toLong < b.maturity && b.payload.size >= 2 =>
+      val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
+      if (height.toLong + 1L - price.created > b.payload(1))
+        fail(s"the oracle price is from height ${price.created}, older than bond ${b.box.id} accepts (${b.payload(1)} blocks)")
+      Some(price)
+    case _ => None
+  }
+
+  /** The vault output of a liquidation, holding at least `value`, and the borrower's output when something is due. */
+  private def liquidationOutputs(b: StdBond, value: Long, proceeds: Seq[Token], back: Option[(Long, Seq[Token])]): Seq[UTXO] = {
+    def funded(u: UTXO, least: Long): UTXO = u.setValue(math.max(least, minBoxValue(u.setValue(math.max(least, MinBox)))))
+    val tag = bytesValue(b.box.id.getBytes)
+    funded(UTXO(protocol.contracts.vault, MinBox, b.box.tokens.head +: proceeds, Seq(tag, ErgoValue.of(1.toByte))), value) +:
+      back.toSeq.map { case (erg, tokens) => funded(UTXO(Contract(bondBorrowerTree(b)), MinBox, tokens, Seq(tag)), erg) }
+  }
+
+  /** The bond with its rule in var 0, the vault output's index in var 1 and, when there is one, the borrower's in var 2. */
+  private def liquidationInput(b: StdBond, first: Int, refund: Boolean): InputUTXO = {
+    val rule = protocol.ruleOf(b.liqHash).getOrElse(fail(s"bond ${b.box.id} names a liquidation expression this client does not know"))
+    val input = b.box.withCtxVar(0.toByte, bytesValue(rule.expression.valueBytes)).withCtxVar(1.toByte, intValue(first))
+    if (refund) input.withCtxVar(2.toByte, intValue(first + 1)) else input
+  }
+
   /**
-   * A bond's liquidation: its rule from context var 0, its vault output named in var 1. An oracle-rule bond
-   * before maturity reads the oracle pool as data input 0. Its fee reserve goes to the runner.
+   * A liquidation that needs no buyer: an early split or, from maturity, the split or the whole collateral. An early
+   * one reads the oracle pool as data input 0. The bond's fee reserve goes to the runner, less what it adds to
+   * outputs under their box minimum. A bond whose collateral is up for sale is refused: `buy-lot` buys it.
    */
   private[standard] def liquidation(b: StdBond): Piece = {
-    val rule = protocol.ruleOf(b.liqHash).getOrElse(fail(s"bond ${b.box.id} names a liquidation expression this client does not know"))
-    val matured = height.toLong >= b.maturity
-    val reads = rule match {
-      case AtMaturity(_) if !matured => fail(s"bond ${b.box.id} matures at height ${b.maturity}; it can be liquidated from then on")
-      case OracleRatio(_, _) if !matured =>
-        if (b.payload.size < 2) fail(s"bond ${b.box.id} has no oracle terms; it can be liquidated from maturity, height ${b.maturity}")
-        val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
-        val (ratio, age) = (b.payload(0), b.payload(1))
-        if (height.toLong + 1L - price.created > age)
-          fail(s"the oracle price is from height ${price.created}, older than bond ${b.box.id} accepts ($age blocks)")
-        val below = protocol.ruleCover(b, price.price).exists { case (c, d) => c * 10000 < d * ratio }
-        if (!below) fail(s"bond ${b.box.id} is at ${protocol.ruleRatioBps(b, price.price).fold("?")(Units.percent)}, " +
-          s"not below its ${Units.percent(ratio)}; it can be liquidated at maturity, height ${b.maturity}")
-        Some(price)
-      case _ => None
+    val reads = liquidationOracle(b)
+    protocol.liquidationOf(b, height.toLong, reads.map(_.price)) match {
+      case Left(why) => fail(s"bond ${b.box.id}: $why")
+      case Right(sale: OnSale) => fail(s"bond ${b.box.id}'s collateral is up for sale at ${Units.amount(sale.price, b.market)} " +
+        s"(`buy-lot ${b.box.id}`); unsold, it can be liquidated from height ${sale.ends}")
+      case Right(s: SettleNow) =>
+        val outputs = liquidationOutputs(b, s.vaultErg, s.proceeds, s.back)
+        val reward = b.box.value - outputs.map(_.value).sum
+        Piece(b.box.id.toString, i => liquidationInput(b, i, s.back.isDefined), outputs, reward,
+          s"liquidates bond ${b.box.id} (${b.market}), for ${Fmt.erg(reward)} of its fee reserve: " +
+            (if (s.whole) "all the collateral goes to the lender"
+             else s"${Fmt.contents(outputs.head.value, s.proceeds)} to the lender" +
+               outputs.lift(1).fold("")(o => s", ${Fmt.contents(o.value, o.tokens)} back to the borrower")), reads)
     }
-    val vault = UTXO(protocol.contracts.vault, b.box.value - b.feeReserve, b.box.tokens,
-      Seq(bytesValue(b.box.id.getBytes), ErgoValue.of(1.toByte)))
-    Piece(b.box.id.toString,
-      i => b.box.withCtxVar(0.toByte, bytesValue(rule.expression.valueBytes)).withCtxVar(1.toByte, intValue(i)),
-      Seq(vault), b.feeReserve, s"liquidates bond ${b.box.id} (${b.market}), for its ${Fmt.erg(b.feeReserve)} fee reserve", reads)
   }
+
+  /**
+   * Buy a matured bond's collateral at its auction's current price, in the loan's currency. The lender's vault gets
+   * the debt and the borrower the rest; this wallet gets all the collateral, which may pay part of the price, and
+   * the bond's fee reserve. The price only falls, so a purchase priced now stays valid at later heights.
+   */
+  def buyCollateral(b: StdBond): Prepared =
+    protocol.liquidationOf(b, height.toLong, None) match {
+      case _ if height.toLong < b.maturity => fail(s"bond ${b.box.id} matures at height ${b.maturity}: nothing is for sale before that")
+      case Left(why) => fail(s"bond ${b.box.id}: $why")
+      case Right(_: SettleNow) => fail(s"bond ${b.box.id}'s collateral is not for sale: `liquidate ${b.box.id}` settles it")
+      case Right(sale: OnSale) =>
+        val m = b.market
+        // ERG due under a box minimum needs no output for the borrower: the vault gets the whole price.
+        val hasBack = if (m.token.isEmpty) sale.due >= MinBox else sale.due > 0L
+        val outputs = m.token match {
+          case None => liquidationOutputs(b, if (hasBack) sale.debt else sale.price, Seq.empty,
+            if (hasBack) Some(sale.due -> Seq.empty[Token]) else None)
+          case Some(id) => liquidationOutputs(b, MinBox, Seq(Token(id, sale.debt)),
+            if (hasBack) Some(0L -> Seq(Token(id, sale.due))) else None)
+        }
+        prepare(s"Buy the collateral of bond ${b.box.id}", plan(Seq(liquidationInput(b, 0, hasBack)), outputs), Seq(
+          s"price now: ${Units.amount(sale.price, m)}, falling to ${Units.amount(sale.debt, m)} by height ${sale.ends}",
+          s"you receive ${Fmt.contents(b.collateralErg, b.collateral)} and the ${Fmt.erg(b.feeReserve)} fee reserve; any ${m.name} " +
+            "among it pays part of the price",
+          s"the lender gets ${Units.amount(sale.debt, m)} and the borrower ${Units.amount(if (hasBack) sale.due else 0L, m)}"))
+    }
 
   /**
    * A paid refresh (StandardProtocol.RefreshAge): the box re-created unchanged, keeping at most the bounty and never
@@ -269,14 +315,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
 
     val liveBonds = self.bonds()
     liveBonds.foreach { b =>
-      val rule = protocol.ruleOf(b.liqHash)
-      val due = rule.isDefined && (now >= b.maturity || ((rule, usableOracle) match {
-        case (Some(OracleRatio(_, _)), Some(o)) if b.payload.size >= 2 =>
-          next - o.created <= b.payload(1) && protocol.ruleCover(b, o.price).exists { case (c, d) => c * 10000 < d * b.payload(0) }
-        case _ => false
-      }))
-      if (due && b.feeReserve > 0L)
-        work += packWork(s"liquidate bond ${b.box.id} (${b.market})", s"liquidate ${b.box.id}", b.feeReserve, b.box.id.toString)
+      // What needs a buyer is not a job for a fee, and is left to `buy-lot`.
+      Try(liquidation(b)).toOption.filter(_.reward > 0L).foreach(p =>
+        work += packWork(s"liquidate bond ${b.box.id} (${b.market})", s"liquidate ${b.box.id}", p.reward, b.box.id.toString))
     }
 
     // Paid refreshes: anything more than two years old that pays a bounty. A bond that is also due is liquidated

@@ -58,7 +58,7 @@ object StandardMetadata {
   /** The fields naming a bond's liquidation rule. */
   def ruleText(rule: Option[LiquidationRule], payload: Seq[Long], liqHash: Array[Byte]): Seq[Field] = rule match {
     case Some(AtMaturity(_)) => Seq("rule" -> str("maturity"))
-    case Some(OracleRatio(_, _)) if payload.nonEmpty => Seq("rule" -> str("oracle"), "ratio" -> percent(payload.head))
+    case Some(OracleRatio(_)) if payload.nonEmpty => Seq("rule" -> str("oracle"), "ratio" -> percent(payload.head))
     case _ => Seq("rule" -> str("other"), "ruleHash" -> str(Base16.encode(liqHash).take(8)))
   }
 

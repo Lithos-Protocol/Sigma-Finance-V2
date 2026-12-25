@@ -48,16 +48,15 @@ is ErgoTree version 3 with the size bit set, so deployment needs the 6.0 soft fo
 
 | Expression | Market | Expression bytes | Expression hash |
 |---|---|---:|---|
-| MaturityLiquidation | all | 102 | `caa76cff5dc32ccc9546daa3025f4a051690d5970528ce9198b63fd3a76ba8fb` |
-| ERG_SigUSD_Liquidation | ERG | 484 | `bd55b5c986032ad2ad4abe9eb98b8864584b772b8e44a2fc97c35f6f91d552d2` |
-| ERG_SigUSD_CollateralPolicy | ERG | 513 | `46e567ce0f55faeba92af61563ff1901bcbf94df6e06fdba4e5deb525ae8d1a5` |
+| AuctionLiquidation | all | 791 | `cdaa8b06282d2566a486d1ef5fe74305bfb90dd8ec7405a7ccd16bfa16871a62` |
+| ERG_SigUSD_Liquidation | all | 1264 | `fd344a8c5dd8a9dcbc74163eee5e11292efd0008bae9f958c1a7f7eeb31c5d9c` |
+| ERG_SigUSD_CollateralPolicy | ERG | 544 | `cd6f4ef09d299a5047674218ff3e987d9458b8a6e203a46ff62ff56f272dfd1c` |
 | ERG_SigUSD_FillGuard | ERG | 433 | `ec271fdf4ba21aac5fa69cf39ddd4d84b3956b972b555cd4cdecb5ef111577d2` |
 | YieldOrder_Pricing | ERG | 267 | `b801b8bb90eee4d58d64810d77e25489e0f44d0a3dc4acfa2d17dd08c6dbb358` |
 | YieldAsk_Pricing | ERG | 496 | `80d7d5f3ccde5ad6e6653e501bf2f20e012d76d7dbdc79accb4b6a4f29f3403a` |
 | ERG_SigUSD_GuardedYield_Pricing | ERG | 860 | `688f5687c8f89002bce4c439edb26f198edf6db73caa0e23c5a470afb58df0f3` |
 | CurveOrder_Pricing | ERG | 475 | `f36ac43bdb81abe069be8193ad660f43164f35aec6decefeb3e86ae010000cd8` |
-| ERG_SigUSD_Liquidation | SigUSD | 484 | `828abc1cf9dd3ae75351c91531d2e9165fe0b3f59e742b4f68ccc55f4006e768` |
-| ERG_SigUSD_CollateralPolicy | SigUSD | 513 | `b7e78d141821aaa6e5a5f6826b708c9ba4a2789d8e6a3022a4b98a1650f399f2` |
+| ERG_SigUSD_CollateralPolicy | SigUSD | 544 | `f5677b86a025b63af5286c7e2d9d8c1d8ec2b431684db81098d6ee7e7b1bc2b0` |
 | ERG_SigUSD_FillGuard | SigUSD | 433 | `8ad1f2f6f7e323b27cd473d9cc939dabc2db99d03eec8e6c2a2efad349fd357d` |
 | YieldOrder_Pricing | SigUSD | 299 | `4d81f91815c84dcff9cc7df95c29dcf62318fdeb9254095b20771fd1b9825f3d` |
 | YieldAsk_Pricing | SigUSD | 528 | `3db4b2da77b72181ae0a87833cdef4f7f2a02b0af681e786809e95aef38f78d8` |

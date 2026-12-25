@@ -281,7 +281,7 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   /** The order's id is the bond asset, and it depends on every order register, the rule included. */
   private def liveFlow(ctx: BlockchainContext, kind: Kind, liq: Contract): Flow =
-    if (liq == null) flow(ctx, kind) else flow(ctx, kind, extra = Seq(15000L, 30L), liq = liq)
+    if (liq == null) flow(ctx, kind) else flow(ctx, kind, extra = Seq(14000L, 30L), liq = liq)
 
   private def live(ctx: BlockchainContext, kind: Kind, unit: UTXO = null, liq: Contract = null): Live = {
     val f = liveFlow(ctx, kind, liq)
@@ -633,34 +633,77 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   /** A new-bond fill under the real policy, with the bond on the oracle rule and one fresh oracle. */
   private def policyTx(ctx: BlockchainContext, kind: Kind, floor: Long = 13000L, maxAge: Long = 30L,
-                       extra: Seq[Long] = Seq(15000L, 30L), liq: Contract = null, created: Int = -1,
-                       oracle: Boolean = true): UnsignedTransaction = {
-    val f = flow(ctx, kind, extra = extra, liq = if (liq == null) oracleRuleOf(ctx, kind) else liq)
+                       extra: Seq[Long] = Seq(14000L, 30L), liq: Contract = null, created: Int = -1,
+                       oracle: Boolean = true, price: Long = 500000000L, repayment: Long = -1L): UnsignedTransaction = {
+    val f = flow(ctx, kind, extra = extra, liq = if (liq == null) oracleRuleOf(ctx, kind) else liq, repayment = repayment)
     val policy = marketOf(ctx, kind).policy
     newBondTx(f, offerBox(ctx, kind, Terms(floorBps = floor, maxAge = maxAge), policy = policy), policy = policy,
-      data = if (oracle) Seq(oracleBox(f, created = if (created < 0) f.height else created)) else Seq.empty)
+      data = if (oracle) Seq(oracleBox(f, price, created = if (created < 0) f.height else created)) else Seq.empty)
   }
 
-  property("policy: collateral must cover the lender's floor now, measured against the repayment") {
+  property("policy: collateral must cover the bond's own ratio now, and that ratio the lender's floor") {
     withCtx { ctx =>
       // ERG: 10 ERG of collateral against a 7 ERG repayment is 142.857%.
-      accepts(executor(ctx), policyTx(ctx, ErgBond, floor = 14285L))
-      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, floor = 14286L))
+      accepts(executor(ctx), policyTx(ctx, ErgBond, floor = 14285L, extra = Seq(14285L, 30L)))
+      // At its own ratio it is not liquidatable. A hair above it is, at once, for 105% at a price that may lag.
+      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, floor = 13000L, extra = Seq(14286L, 30L)))
+      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, floor = 13000L, extra = Seq(1000000L, 30L)))
+      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, floor = 14286L, extra = Seq(14285L, 30L)))
       // SigUSD: 10 ERG at 0.5 ERG per USD is $20 against 700 raw SigUSD ($7): 285.714%.
-      accepts(executor(ctx), policyTx(ctx, TokenBond, floor = 28571L, extra = Seq(30000L, 30L)))
-      rejectsAtSigning(executor(ctx), policyTx(ctx, TokenBond, floor = 28572L, extra = Seq(30000L, 30L)))
+      accepts(executor(ctx), policyTx(ctx, TokenBond, floor = 28571L, extra = Seq(28571L, 30L)))
+      rejectsAtSigning(executor(ctx), policyTx(ctx, TokenBond, floor = 13000L, extra = Seq(28572L, 30L)))
+    }
+  }
+
+  property("policy: a borrower cannot take a loan and liquidate it in the same block") {
+    withCtx { ctx =>
+      for (kind <- Seq[Kind](ErgBond, TokenBond); ratio <- Seq(13000L, 14285L, 20000L, 28571L, 30000L, 500000L)) withClue(s"$kind $ratio: ") {
+        val f = flow(ctx, kind, extra = Seq(ratio, 30L), liq = oracleRuleOf(ctx, kind))
+        val bond = spendOutput(filled(f), 1)
+        val protocol = new org.lithosprotocol.sigmafi.standard.StandardProtocol(ZcStandardSpecBase.compiled(ctx))
+        val liquidatable = protocol.belowOwnRatio(protocol.asBond(bond).get, 500000000L)
+        if (liquidatable) rejectsAtSigning(executor(ctx), policyTx(ctx, kind, extra = Seq(ratio, 30L)))
+        else {
+          accepts(executor(ctx), policyTx(ctx, kind, extra = Seq(ratio, 30L)))
+          Seq(proceedsBox(f, bond) -> None, vaultBox(f, bond.id, bond.value - f.fee - minBox, bond.tokens.drop(1), 1.toByte) ->
+            Some(borrowerPart(f, bond, minBox))).foreach { case (vault, back) =>
+            rejectsAtSigning(executor(ctx), settleTx(f, bond, f.height, vault, back, Seq(oracleBox(f)))) }
+        }
+      }
+    }
+  }
+
+  property("policy: the fee reserve may be worth at most the rule's 5% charge") {
+    withCtx { ctx =>
+      // The specs' reserve is 0.005 ERG: 5% of 0.1 ERG, or of $0.20 at 0.5 ERG per USD.
+      batchingFee shouldBe 5000000L
+      // Judged alone, with the policy as the whole script of a box shaped like an offer, so no yield or price test interferes.
+      def judged(kind: Kind, repayment: Long, price: Long = 500000000L): UnsignedTransaction = {
+        val f = flow(ctx, kind, extra = Seq(13000L, 30L), liq = oracleRuleOf(ctx, kind), repayment = repayment)
+        val offer = offerBox(ctx, kind, Terms(floorBps = 13000L), policy = marketOf(ctx, kind).policy)
+        val shell = inputAt(UTXO(marketOf(ctx, kind).policy, 100 * minBox, offer.tokens.take(0), offer.registers), ctx, 5)
+        buildAt(ctx, f.height, Seq(shell, funding(ctx, f.holder, 1, slack, Seq(Token(f.asset, 2L)) ++ f.collateral)),
+          Seq(UTXO(lenderTree(ctx), minBox), f.bond), f.holder.getAddress, dataInputs = Seq(oracleBox(f, price)))
+      }
+      accepts(lender(ctx), judged(ErgBond, 100000000L))
+      rejectsAtSigning(lender(ctx), judged(ErgBond, 99999999L))
+      accepts(lender(ctx), judged(TokenBond, 20L))
+      rejectsAtSigning(lender(ctx), judged(TokenBond, 19L))
+      // ERG worth twice as much in dollars doubles the smallest loan.
+      accepts(lender(ctx), judged(TokenBond, 40L, 250000000L))
+      rejectsAtSigning(lender(ctx), judged(TokenBond, 39L, 250000000L))
     }
   }
 
   property("policy: the bond's own rule must be the oracle rule, fire at the floor, and accept the lender's oracle age") {
     withCtx { ctx =>
       accepts(executor(ctx), policyTx(ctx, ErgBond, floor = 13000L, extra = Seq(13000L, 30L)))
-      Seq(Seq(12999L, 30L), Seq(15000L, 29L), Seq(15000L, 100001L), Seq(15000L)).foreach { extra =>
+      Seq(Seq(12999L, 30L), Seq(14000L, 29L), Seq(14000L, 100001L), Seq(14000L)).foreach { extra =>
         rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, extra = extra))
       }
-      accepts(executor(ctx), policyTx(ctx, ErgBond, extra = Seq(15000L, 100000L)))
-      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, liq = scripts(ctx).maturity))
-      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, liq = oracleRuleOf(ctx, TokenBond)))
+      accepts(executor(ctx), policyTx(ctx, ErgBond, extra = Seq(14000L, 100000L)))
+      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, liq = scripts(ctx).auction))
+      rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, liq = alwaysTrue(ctx)))
     }
   }
 
@@ -671,13 +714,13 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
       rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, created = f.height - 31))
       rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, created = f.height + 1))
       rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, oracle = false))
-      Seq(0L, 100001L).foreach(age => rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, maxAge = age, extra = Seq(15000L, 100000L))))
+      Seq(0L, 100001L).foreach(age => rejectsAtSigning(executor(ctx), policyTx(ctx, ErgBond, maxAge = age, extra = Seq(14000L, 100000L))))
     }
   }
 
   property("policy: an existing bond is judged from its state box") {
     withCtx { ctx =>
-      val f = flow(ctx, ErgBond, extra = Seq(15000L, 30L), liq = oracleRuleOf(ctx, ErgBond))
+      val f = flow(ctx, ErgBond, extra = Seq(14285L, 30L), liq = oracleRuleOf(ctx, ErgBond))
       val fill = accepts(f.holder, standardFillTx(f))
       val l = Live(f, spendOutput(fill, 1), f.height + 5, fill)
       val policy = marketOf(ctx, ErgBond).policy

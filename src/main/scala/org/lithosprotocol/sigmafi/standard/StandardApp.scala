@@ -37,7 +37,7 @@ case class StdLoan(market: Market, principal: Long, repayment: Long, collateralE
                    collateralTokens: Seq[Token], schedule: Schedule, rule: RuleChoice,
                    expiry: Long, expiryFee: Long, requestedMaturity: Option[Long] = None,
                    allowLiquidatable: Boolean = false, fillRatio: Option[Long] = None,
-                   price: Option[OrderPrice] = None)
+                   price: Option[OrderPrice] = None, auctionOpening: Option[Long] = None)
 
 /**
  * The ZC Standard set over a single Ergo node: the CLI's default commands. It builds with the pinned trees
@@ -267,10 +267,14 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         fail("--curve on an order needs --window: a fixed or on-close order has one maturity, so one yield prices it")
       case _ =>
     }
+    loan.auctionOpening.foreach { o =>
+      if (o < MinAuctionOpening || o > MaxAuctionOpening) fail(s"the maturity auction opens at ${Units.percent(MinAuctionOpening)} to " +
+        s"${Units.percent(MaxAuctionOpening)} of the repayment, not ${Units.percent(o)}")
+    }
     val (rule, payload) = loan.rule match {
       case MaturityChoice =>
         if (loan.fillRatio.isDefined) fail("a fill guard needs the oracle liquidation rule")
-        (protocol.contracts.maturity, Seq.empty[Long])
+        (protocol.contracts.auctionRule, loan.auctionOpening.toSeq)
       case OracleChoice(ratio, age) =>
         if (ratio <= 0L) fail("the liquidation ratio must be positive")
         if (age < 1L || age > 100000L) fail("the oracle age must be 1 to 100000 blocks")
@@ -278,8 +282,11 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
           if (f < ratio) fail(s"the fill guard's ratio ${Units.percent(f)} is under the liquidation ratio " +
             s"${Units.percent(ratio)}: a fill could then start a bond already liquidatable")
         }
-        // The fill guard reads its minimum at payload index 2, after the rule's ratio and oracle age.
-        (protocol.market(m).oracleRule, Seq(ratio, age) ++ loan.fillRatio.toSeq)
+        // The fill guard reads its minimum at payload index 2, after the rule's ratio and oracle age, and the rule
+        // its auction's opening at index 3; without a guard, index 2 is only a placeholder.
+        val opening = loan.auctionOpening.toSeq
+        (protocol.contracts.oracleRule, Seq(ratio, age) ++ (if (opening.isEmpty) loan.fillRatio.toSeq
+          else loan.fillRatio.getOrElse(0L) +: opening))
     }
     val coverNotes = loan.rule match {
       case MaturityChoice => Seq.empty[String]
@@ -293,7 +300,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         val lastFill = math.min(loan.expiry - 1L, h - 2L)
         if (h - lastFill >= (h - height.toLong) / 2L) Seq.empty
         else Seq(s"WARNING: a fill at height $lastFill leaves only ${h - lastFill} blocks to repay; from maturity on " +
-          "anyone may liquidate the bond, sending all the collateral to the lender. An earlier --expires-in leaves more")
+          "the collateral can be sold for the debt and its 5% charge. An earlier --expires-in leaves more")
       case OnClose(_) | MaturityWindow(_, _) => Seq.empty
     }
     // One asset: an ERG loan's floor never binds; a token loan carries only box minimums beside its token.
@@ -348,10 +355,14 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
           "(zcs1 batchers prefer grid heights, multiples of 21,600)"
       },
       "liquidation: " + (loan.rule match {
-        case MaturityChoice => "from maturity on, all collateral to the lender"
+        case MaturityChoice => "only from maturity on"
         case OracleChoice(r, a) => s"below ${Units.percent(r)} of the repayment at a USD oracle price at most $a blocks old, " +
           "or from maturity on"
       }),
+      s"after a default the lender is owed ${owedText(loan.repayment, m)}. Before maturity the collateral is split at the " +
+        "oracle price and the rest returned to you. From maturity it is sold for " +
+        s"${Units.percent(loan.auctionOpening.getOrElse(MinAuctionOpening))} of the repayment, falling to that debt over $AuctionBlocks " +
+        "blocks; you get what the sale brings above it. Unsold, all the collateral goes to the lender",
       s"expiry: height ${loan.expiry}; from then anyone may return it to you and keep the ${Fmt.erg(loan.expiryFee)} " +
         "expiry fee, which a fill refunds to you instead") ++ coverNotes ++ termNotes :+
       "Output 0 is the order. Cancel it any time before it is filled with `cancel-order <its box id>`."
@@ -398,8 +409,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         val below = c * 10000 < d * ratio
         if (fill.isEmpty && below && !allow)
           fail(s"at the oracle price (ERG at ${usdPerErg(o.price)}) the collateral is $now of the repayment, already under " +
-            s"the order's ${Units.percent(ratio)} ratio: a fill would start a bond anyone could liquidate at once, sending " +
-            "all the collateral to the lender. Add collateral, keep the fill guard, or pass --allow-liquidatable")
+            s"the order's ${Units.percent(ratio)} ratio: a fill would start a bond anyone could liquidate at once, " +
+            "for the debt and its 5% charge. Add collateral, keep the fill guard, or pass --allow-liquidatable")
         Seq(s"cover now: $now of the repayment at ERG ${usdPerErg(o.price)}" +
           (if (below && fill.isEmpty) s", UNDER its ${Units.percent(ratio)} ratio (--allow-liquidatable)" else "")) ++
           fill.filter(f => c * 10000 < d * f).map(f => s"WARNING: at this price the fill guard refuses every fill: " +
@@ -451,7 +462,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
           val below = protocol.belowOwnRatio(bond, o.price)
           if (below && !allow)
             fail(s"$why at $now of its repayment, under its own ${Units.percent(ratio)} ratio at the oracle price: anyone " +
-              s"could liquidate it at once, sending all the collateral to the lender. $instead; --allow-liquidatable overrides")
+              s"could liquidate it at once, which pays the lender 105% of the repayment at the oracle's price. $instead; --allow-liquidatable overrides")
           Seq(s"cover: $now of the repayment at ERG ${usdPerErg(o.price)}; its ratio is ${Units.percent(ratio)}" +
             (if (below) " (UNDER it: liquidatable now)" else ""))
       }
@@ -487,8 +498,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     val rule = protocol.ruleOf(order.liqHash)
       .getOrElse(fail("the order names a liquidation expression this client does not know"))
     rule match {
-      case OracleRatio(rm, _) if rm != m => fail(s"the order's oracle rule measures a $rm repayment, but it repays in $m")
-      case OracleRatio(_, _) if order.payload.size < 2 =>
+      case OracleRatio(_) if order.payload.size < 2 =>
         fail("the order's oracle rule has no ratio or oracle age, so it could never liquidate before maturity")
       case _ =>
     }
@@ -500,7 +510,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     guardRefusal(order, prospect, guardOracle).foreach(r => fail(s"the order's fill guard refuses this fill: $r"))
     val coverNotes = coverCheck(prospect, allowLiquidatable, "the bond would start",
       "Wait for the price or for the borrower to cancel") ++
-      order.fillRatio.map(f => s"the order's fill guard (at least ${Units.percent(f)}) runs in this fill").toSeq
+      order.fillRatio.map(f => s"the order's fill guard (at least ${Units.percent(f)}) runs in this fill").toSeq ++
+      reserveNote(prospect)
     val borrower = borrowerTree(order.borrowerHash, order.box)
     val asset = order.box.id
 
@@ -527,6 +538,20 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       s"Your bond asset is $asset. Claim the bond's payout with `claim $asset`.") ++ windowNote ++ coverNotes
     prepare(s"Fill order $orderId", plan(Seq(orderInput(order)), Seq(unit, bond, principal), minted = Some(asset),
       dataInputs = guardOracle.map(_.box).toSeq), notes)
+  }
+
+  /** What a lender is owed after a default, in words. */
+  private[standard] def owedText(repayment: Long, m: Market): String = {
+    val owed = debtOf(repayment)
+    if (owed.isValidLong) s"${Units.amount(owed.toLong, m)} (the repayment and a 5% charge)" else "the repayment and a 5% charge"
+  }
+
+  /** A warning when the lender's fee reserve is worth more than the charge a default adds: they would lose the rest. */
+  private def reserveNote(bond: StdBond): Seq[String] = {
+    val price = if (bond.market.token.isEmpty) Some(1L) else Try(oracle()).toOption.flatten.map(_.price)
+    if (!price.exists(protocol.reserveOverCharge(bond, _))) Seq.empty
+    else Seq(s"WARNING: the ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than the 5% charge on this loan. Whoever liquidates " +
+      "keeps the reserve, so a default could leave you with less than a repayment. Lend offers and series refuse such a bond")
   }
 
   /** A new bond unit's zcs1 metadata, as EIP-4 registers, from the order and the fill's heights. */
@@ -730,10 +755,10 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     Try(treeFor(hash, box, Seq.empty)).toOption.flatten.isDefined
 
   def describeRule(rule: LiquidationRule, payload: Seq[Long]): String = rule match {
-    case AtMaturity(_) => "at maturity"
-    case OracleRatio(_, _) if payload.size >= 2 =>
-      s"below ${Units.percent(payload(0))} at an oracle price at most ${payload(1)} blocks old, or at maturity"
-    case OracleRatio(_, _) => "oracle rule without terms: at maturity only"
+    case AtMaturity(_) => "auctioned from maturity"
+    case OracleRatio(_) if payload.size >= 2 =>
+      s"split below ${Units.percent(payload(0))} at an oracle price at most ${payload(1)} blocks old, auctioned from maturity"
+    case OracleRatio(_) => "oracle rule without terms: auctioned from maturity only"
   }
 }
 

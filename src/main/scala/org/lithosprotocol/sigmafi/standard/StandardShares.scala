@@ -324,8 +324,14 @@ trait StandardShares extends AppBase { self: StandardApp =>
    * currency up to the current target. An excess auction: add its current price. Both fall with height, so a
    * purchase priced now stays valid later, except that an excess auction ends when its price reaches zero.
    */
-  def buyLot(vaultId: String): Prepared = {
-    val v = protocol.asShareVault(unspent(vaultId)).getOrElse(fail(s"$vaultId is not a share vault"))
+  def buyLot(boxId: String): Prepared = {
+    val box = unspent(boxId)
+    protocol.asBond(box).map(buyCollateral).getOrElse(
+      buyVaultLot(protocol.asShareVault(box).getOrElse(fail(s"$boxId is neither a share vault nor a bond"))))
+  }
+
+  private def buyVaultLot(v: StdShareVault): Prepared = {
+    val vaultId = v.box.id.toString
     if (!v.auctionOpen) fail("the vault has no open auction")
     if (v.auction(3) < 1L) fail("the auction has no length")
     val before = currencyHeld(v)

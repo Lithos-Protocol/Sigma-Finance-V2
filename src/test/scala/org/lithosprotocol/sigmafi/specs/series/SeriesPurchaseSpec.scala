@@ -156,10 +156,13 @@ class SeriesPurchaseSpec extends SeriesSuite {
         val waiting = World(ctx, kind, _.updated(22, w.h + 1L))
         rejectsAtSigning(w.runner, buy(in = waiting.poolIn()))
 
-        // A bond its seller made with a 1 ERG reserve must not raise the price later entrants pay.
-        val padded = Listing(w, Parameters.OneErg)
+        // A bond its seller made with a larger reserve must not raise the price later entrants pay.
+        val large = if (w.erg) 300000000L else 150000000L
+        val padded = Listing(w, large)
         accepts(w.runner, padded.buy())
-        rejectsAtSigning(w.runner, padded.buy(reserve = Parameters.OneErg))
+        rejectsAtSigning(w.runner, padded.buy(reserve = large))
+        // Over 5% of the repayment the policy refuses the bond whatever is counted.
+        rejectsAtSigning(w.runner, Listing(w, Parameters.OneErg).buy())
         rejectsAtSigning(w.runner, padded.buy(reserve = w.terms(4) + 1))
         val thin = Listing(w, minFee)
         accepts(w.runner, thin.buy())

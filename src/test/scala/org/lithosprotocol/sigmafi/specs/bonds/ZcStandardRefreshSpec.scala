@@ -26,7 +26,7 @@ class ZcStandardRefreshSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   /** A bond maturing `blocks` after the mocked height, filled; its creation height is its start. */
   private def longBond(ctx: BlockchainContext, blocks: Long, kind: Kind = ErgBond): (Flow, InputUTXO, InputUTXO) = {
-    val f = flow(ctx, kind, fixedMaturity = ctx.getHeight.toLong + blocks)
+    val f = flow(ctx, kind, fixedMaturity = ctx.getHeight.toLong + blocks, liq = alwaysTrue(ctx))
     val fill = accepts(f.holder, standardFillTx(f))
     (f, spendOutput(fill, 1), spendOutput(fill, 0))
   }

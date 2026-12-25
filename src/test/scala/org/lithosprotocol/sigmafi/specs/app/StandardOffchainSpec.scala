@@ -146,7 +146,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
   property("metadata: the template writes compact JSON with SigUSD amounts, oracle ratios and Dutch auctions exactly") {
     val asset = ErgoId.create("3fa2c1" + "00" * 29)
     val facts = StandardMetadata.BondFacts(Market.SigUsd, asset, 10000L, 10550L, 1712000L, 1749600L,
-      StandardMetadata.ruleText(Some(OracleRatio(Market.SigUsd, protocol.market(Market.SigUsd).oracleRule)),
+      StandardMetadata.ruleText(Some(OracleRatio(protocol.contracts.oracleRule)),
         Seq(15000L, 60L), Array.fill(32)(0.toByte)))
     val terms = """"principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150"""
     val note = """"note":"Verify on chain.""""
@@ -187,9 +187,9 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       // A standard order, spent by a fill whose unit was named after a stablecoin and given an asset type.
       val order = w.seed(UTXO(protocol.market(Market.Erg).order, erg("3") + fee, Seq.empty,
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h + 500L, fee, 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       val asset = order.id
-      val first = w.bond(Market.Erg, asset, erg("3"), Seq.empty, erg("2"), protocol.contracts.maturity,
+      val first = w.bond(Market.Erg, asset, erg("3"), Seq.empty, erg("2"), protocol.contracts.auctionRule,
         start = w.h.toLong, maturity = w.h + 1000L, moved = w.h)
       val txId = "ee" * 32
       val unit = UTXO(tree(l), MinBox, Seq(Token(asset, 1L)),
@@ -373,7 +373,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       w.run(l, w.app(l).fillOrder(order, reserve, allowLiquidatable = true))
       val bond = w.app(e).bonds().loneElement
 
-      // Its holder offers the unit; a buyer is told to liquidate it, which pays the holder all the collateral.
+      // Its holder offers the unit; a buyer is told to liquidate it, which pays the holder too.
       w.run(l, w.app(l).sell(bond.asset.toString, 1L, Market.Erg, FixedPrice(erg("5.5")), Some(1L), w.h + 100L, erg("0.002")))
       val ask = w.app(e).asks().loneElement.box.id.toString
       refused(w.app(e).buy(ask, None)) should include(s"Liquidate it instead (`liquidate ${bond.box.id}`)")
@@ -511,13 +511,13 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       w.fund(o, erg("1"))
       val order = w.seedFrom(b, UTXO(protocol.market(Market.Erg).order, erg("3") + fee, Seq(Token(collateralToken, 7L)),
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h.toLong, fee, 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       val offer = w.seedFrom(o, expiredOffer(w, o))
       // An ask whose refund fee, 0.0005 ERG, is under the miner fee: worth running only packed.
       val ask = w.seedFrom(l, UTXO(protocol.market(Market.Erg).saleOrder, MinBox + erg("0.0005"),
         Seq(Token(collateralToken, 3L)), Seq(bytesValue(hashOf(tree(l).ergoTree)), longsValue(1L, 1L, 1L, w.h.toLong))))
       val due = w.bond(Market.Erg, ErgoId.create("d1" * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
 
       val work = w.app(e).batchScan().work
       work.filter(_.packable).flatMap(_.packBox).toSet shouldBe Set(order, offer, ask, due).map(_.id.toString)
@@ -525,7 +525,8 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
 
       val (b0, l0, o0, e0) = (w.nano(b), w.nano(l), w.nano(o), w.nano(e))
       w.run(e, w.app(e).pack(Seq(order, offer, ask, due).map(_.id.toString)))
-      w.nano(b) shouldBe b0 + erg("3")
+      // The order's 3 ERG, and 0.9 of the bond's 3: its lender is owed 105% of 2 ERG.
+      w.nano(b) shouldBe b0 + erg("3") + erg("0.9")
       w.tokens(b).get(collateralToken) shouldBe Some(7L)
       w.nano(o) shouldBe o0 + erg("2") - fee
       w.tokens(l).get(collateralToken) shouldBe Some(3L)
@@ -603,9 +604,9 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       w.fund(e, erg("1"))
       def order(expiry: Long) = w.seedFrom(b, UTXO(protocol.market(Market.Erg).order, erg("3") + fee, Seq.empty,
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, expiry, fee, 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       def bond(asset: String, maturity: Long) = w.bond(Market.Erg, ErgoId.create(asset * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = maturity, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = maturity, moved = w.h - 100)
       val (early, due) = (order(w.h + 1L), order(w.h.toLong))
       val (earlyOffer, dueOffer) = (w.seedFrom(o, expiredOffer(w, o, expiry = Some(w.h + 1L))), w.seedFrom(o, expiredOffer(w, o)))
       val (young, matured) = (bond("d2", w.h + 1L), bond("d3", w.h.toLong))
@@ -686,7 +687,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       val funds = w.fund(e, erg("1"))
       val order = w.seedFrom(b, UTXO(protocol.market(Market.Erg).order, erg("3") + fee, Seq.empty,
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h.toLong, fee, 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(hashOf(tree(b).ergoTree)), bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       val spent = mutable.Set(order.id.toString, funds.id.toString)
       val app = w.app(e, AppSettings(spent = spent))
       refused(app.refundOrder(order.id.toString)) should include("spent by a transaction this session submitted")

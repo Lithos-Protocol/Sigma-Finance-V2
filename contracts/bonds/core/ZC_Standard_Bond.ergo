@@ -40,7 +40,8 @@
     //
     // PATHS AND CONTEXT VARS
     // Refresh:         9 Int successor output index. Selects this path whatever else is set.
-    // Liquidation:     0 Coll[Byte] liquidation expression; 1 Int settlement output index.
+    // Liquidation:     0 Coll[Byte] liquidation expression; 1 Int settlement output index. The expression
+    //                  may read others: both standard ones take 2 Int, the borrower's output index.
     // Recollateralize: 3 Int successor output index. Vars 0, 9 absent.
     // Repayment:       1 Int settlement output index; 2 Int collateral-return output index. Vars 0, 3, 9 absent.
     // Extinguish:      vars 0, 1, 3, 9 all absent. Borrower co-spend + all 3 bond units burned.
@@ -59,7 +60,7 @@
     // the collateral does not cover (for a token bond, also the ERG floor beside the token). Every
     // other collateral token returns exactly, and without the co-spend nothing may be kept back, so
     // a third party who repays cannot take any collateral. Without this, a borrower whose spare funds
-    // sit in the bond must find the repayment elsewhere or lose everything at maturity liquidation.
+    // sit in the bond must find the repayment elsewhere or have the collateral sold after maturity.
     //
     // RECOLLATERALIZE
     // The borrower adds collateral before maturity, e.g. to stay above an oracle ratio. It needs a

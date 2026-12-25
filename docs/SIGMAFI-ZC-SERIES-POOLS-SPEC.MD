@@ -140,8 +140,9 @@ including voluntary overpayments and residual ERG.
 The [standard bond](../contracts/bonds/core/ZC_Standard_Bond.ergo) pins
 the vault, two reserve units, originating bond box ID and liquidation tag.
 It executes the expression committed in R8. The [current oracle rule](../contracts/bonds/liquidations/ZC_Standard_ERG_SigUSD_Liquidation.ergo)
-requires the collateral to enter the vault. A new expression can enforce
-a different split at liquidation. The [collateral policy](../contracts/bonds/policies/ZC_Standard_ERG_SigUSD_CollateralPolicy.ergo)
+required the collateral to enter the vault. Since 24 December 2026 it pays the
+lender 105% of the repayment and returns the rest to the borrower. A new expression
+can enforce a different split at liquidation. The [collateral policy](../contracts/bonds/policies/ZC_Standard_ERG_SigUSD_CollateralPolicy.ergo)
 must authorize that exact new expression on primary and secondary purchases.
 A later auction is a separate spend. The [vault](../contracts/bonds/core/ZC_Standard_BondVault.ergo)
 alone does not bind the destinations of a holder's subsequent claim.
@@ -2634,6 +2635,10 @@ auction prices.
    purchase paths require `debt × 10000 <= face × floor`. The same loan now
    leaves the series no worse off. A larger reserve therefore needs larger
    loans: `face >= reserve / (floor - 100% - charge)`.
+   **Updated 24 December 2026.** The bond's own rule now returns the excess before the
+   slot sees it, so the slot can no longer recover the reserve. The collateral policy
+   closes the drain instead. It refuses a bond below its own ratio, and a reserve worth
+   more than the rule's 5% charge: `face >= 20 × reserve`.
 
 **Evidence.** The contract suites cover both markets, including counterfeit
 supply, every mint bound, forged proofs and 30-token lots. A lot with 30

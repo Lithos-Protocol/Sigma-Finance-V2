@@ -38,7 +38,7 @@ object ExchangeCommands {
     case "mint-shares" => app.submit(app.mintShares(one(a, "request box id")))
     case "cancel-share-request" => app.submit(app.cancelShareRequest(one(a, "request box id")))
     case "pull" => app.submit(app.pull(one(a, "share vault box id")))
-    case "buy-lot" => app.submit(app.buyLot(one(a, "Dutch vault box id")))
+    case "buy-lot" => app.submit(app.buyLot(one(a, "Dutch vault or matured bond box id")))
     case "claim-shares" => app.submit(app.claimShares(one(a, "share token id"), a.opt("amount").map(parseLong(_, "--amount"))))
 
     case "asks" => listAsks(app, a.flag("mine"))
