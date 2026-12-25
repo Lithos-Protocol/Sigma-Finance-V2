@@ -31,6 +31,7 @@ Four principles:
 | Deployment | Each tree pins the hashes of the trees it reads | Whether each market's constants agree (an order's repayment token and its bond's, an offer's five constants). Pinned in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md). |
 | Expressions | Their hashes only (bond R8, fixed order R8, priced order R8, offer R6, priced ask R6) | The expression bytes a spender supplies; whether a bond's liquidation rule is one the reader knows |
 | Verification | Origin and state checks inside the lend offer | Every other reader (wallet, UI, a direct purchase) runs the recipe in SigmaBonds.MD itself, and trusts an order or mint request only if it was spent under 1,051,200 blocks after its creation height |
+| Consent | A cancel, extinguish, recollateralization or repayment from collateral spends another box at the owner's script, under 1,051,200 blocks old | Picking a box young enough to still be so when the transaction lands, and telling an owner who has none to send themselves one |
 | Scripts behind hashes | Borrower, owner and seller as blake2b256 of their scripts | Finding the script to pay: **script disclosure** below |
 | Token metadata | A bond unit's EIP-4 R4 and R5 exist and R6 is "0"; a share's R4 to R6 copy its request's R9 | Every name and description: **token metadata** below |
 | Share count | 1 ≤ N ≤ 1,000,000,000 | N and decimals: **share count** below |

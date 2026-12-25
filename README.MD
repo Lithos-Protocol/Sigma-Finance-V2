@@ -33,6 +33,9 @@ How it works, in brief:
   asset genuine. Pullable vaults (`FractionalVault`, `DutchAuctionVault`, and series pools)
   pin `CONST_VAULT_HASH` explicitly.
 - A loan is lent and repaid in one asset, so every bond's simple yield to maturity is defined.
+- An owner consents by spending one of their own boxes, which must be under four years old. Past that age a box can be
+  taken for storage rent without its script running, so it no longer proves who spent it. An order that vouches for a
+  bond asset has the same limit.
 - Each market (ERG, SigUSD, ...) has one address per contract, and all markets share one template
   hash, so the Ergo indexed node lists them directly.
 - Nobody has to come back online: mints, pulls, liquidations and expiry refunds are run by anyone for

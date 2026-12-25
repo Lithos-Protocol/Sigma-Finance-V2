@@ -86,6 +86,22 @@ party can run (a mint, a pull, a liquidation, a refund) carries a fee the user c
 with a 0.002 ERG minimum where the contract sets one. Every box that waits on a user also has an
 exit a batcher can run without the user's signature (see "Exits").
 
+**Consent is a young co-spend.** Contracts name a borrower, owner or seller by the hash of their script, and take
+another input at that script as their consent: to cancel, extinguish, recollateralize or repay from collateral. The
+input must be under 1,051,200 blocks old, about four years. From that age the node may let anyone spend a box for
+storage rent without running its script, so its presence would prove nothing. Two things follow. An owner whose boxes
+are all older sends themselves a new one first. And a script that strangers can spend from gives those strangers the
+owner's rights, so a contract that acts as an owner must control who can spend its boxes.
+
+**One output settles one debt.** Several boxes can be spent in one transaction, and every script sees the same outputs.
+So each payout, refund, collateral return and settlement carries the id of the box it settles, and so does each
+continuation of an ask or an offer. Without the tag, one payment could satisfy two boxes that are owed the same.
+
+**Exact arithmetic, rounded one way.** Yield, cover and auction tests multiply both sides out in `BigInt` instead of
+dividing, so each boundary is exact to one raw unit. Where a contract must round, a price rounds up and a pro rata
+claim rounds down, so neither can be split into small pieces to gain from it. A falling price is safe to act on late:
+a purchase built at one height stays valid until the sale closes.
+
 ## The bond's life
 
 ### Order
@@ -114,17 +130,18 @@ units are minted.
 |---|---|
 | `OUTPUTS(0)` | The circulating unit, to any script the lender chooses: a wallet, a lend offer's owner, or a mint request. Its R4 to R6 are the asset's EIP-4 name, description and decimals ("0") |
 | `OUTPUTS(1)` | The bond: `(asset, 2)` then the order's tokens; value = collateral plus the lender's liquidation fee reserve |
-| `OUTPUTS(2)` | The principal plus the unused expiry fee, to the borrower |
+| `OUTPUTS(2)` | The principal plus the unused expiry fee, to the borrower, tagged R4 = the order's box id |
 
-The bond records the start height, which must lie within 8 blocks of the fill's `HEIGHT` (a script
-cannot pin `HEIGHT` exactly), and the maturity: the fixed height in mode 0, or start plus duration
-in mode 1. Maturity must leave at least one full block to repay. The bond box's creation height
-must equal the start height, because the bond counts its recollateralize wait from it; a lender
-cannot stamp a later one to lock the borrower out.
+The expiry fee must leave at least 0.001 ERG of collateral, and a fill must land before the expiry
+height. The bond records the start height, which must lie within 8 blocks of the fill's `HEIGHT` (a
+script cannot pin `HEIGHT` exactly), and the maturity: the fixed height in mode 0, or start plus
+duration in mode 1. Maturity must leave at least one full block to repay. The bond box's creation height
+must equal the start height, because the bond counts its recollateralize wait from it; a lender cannot
+stamp a later one to lock the borrower out.
 
-**Cancel and expire.** The borrower cancels at any height by co-spending a box under their script.
-From the expiry height on, anyone may return the order, tagged with its id, to the borrower and keep
-the expiry fee.
+**Cancel and expire.** The borrower cancels at any height by co-spending a box under their script, even
+when the order's terms are malformed and it could never fill. From the expiry height on, anyone may return
+the order, tagged with its id, to the borrower and keep the expiry fee.
 
 ### Priced order
 
@@ -215,9 +232,9 @@ context variables:
 
 `BondVault` holds `(asset, 2)` and the settlement. The holder claims by spending the vault with their
 circulating unit and burning all 3 units; the outputs are theirs to choose. One transaction can sweep
-many vaults, each by its own unit, and a contract (such as a fractional vault) can direct a claim
-into itself. Anyone may refresh a vault more than two years old (variable 9); its R4 keeps naming the
-bond box that settled.
+many vaults, each by its own unit, and a contract (such as a fractional vault) can direct a claim into
+itself. Anything a settlement pays above what is owed is the holder's too. Anyone may refresh a vault
+more than two years old (variable 9); its R4 keeps naming the bond box that settled.
 
 ### Liquidation rules
 
@@ -260,6 +277,19 @@ CLI refuses the first and warns of the second.
 
 Both parties must inspect the expression: its hash is a commitment, not a proof that it is fair.
 
+**Writing another rule.** The bond checks only that the output named by variable 1 is at the vault's script, holds the
+2 reserved units first, and carries the R4 tag and R5 = `1`. Everything else is the expression's to enforce:
+
+- **What the vault receives.** The bond counts no collateral. A rule that does not check it lets whoever liquidates keep
+  the rest.
+- **Other outputs.** Tag each with the bond's id, and require its index to differ from the vault's.
+- **A way through.** A bond that never settles locks both sides out, so no term a borrower writes may block every path.
+  Hold a bad value to a valid range rather than reject it.
+- **No foreign tokens in the vault.** Share vaults treat every token there as collateral, so a stray one can open an
+  auction or make the box too large to pull.
+- **Variables.** The standard rules use variable 2 for the borrower's output. Variable 9 always selects a refresh, and 64
+  to 127 are reserved for off-chain data.
+
 ## Verifying a bond asset
 
 A token X is a genuine standard bond if two things hold:
@@ -267,8 +297,10 @@ A token X is a genuine standard bond if two things hold:
 1. **Origin.** The box whose id is X was spent as an accepted `Order` or `PricedOrder`. Off-chain, fetch the box by id
    from the indexed node and compare its script. On-chain, a contract takes the serialized box as a
    context variable and checks `blake2b256(bytes) == X` and that `Global.deserializeTo[Box](bytes)`
-   carries the order script. Because that box minted X under the order's rules, the supply is 3
-   with 2 locked.
+   carries the order script. The box must also have been spent under 1,051,200 blocks after its creation
+   height, since an older one may have been taken for storage rent without its script running. A contract
+   cannot see when it was spent, so it requires the order to be under that age now. Because that box minted X
+   under the order's rules, the supply is 3 with 2 locked.
 2. **State.** The box holding 2 units of X is the state box. Under the bond script it is live, and
    its registers are the terms; under the vault script it has settled.
 
@@ -276,17 +308,26 @@ A hand-made box under the bond script proves nothing by itself: always check the
 
 Shares are verified one link further out. A share token Y is genuine if the box whose id is Y was
 spent under a standard mint script. That box held the bond unit X, and its R8 gives the share count
-N (and, for the Dutch mint, the auction terms). Then X is verified as above.
+N (and, for the Dutch mint, the auction terms). Then X is verified as above. The mints do not check that X is
+genuine, so a share proves nothing until X does. A share request is never older than the order behind its
+bond, because no output may be stamped below its inputs' creation heights, so checking the order's age covers both.
+A buyer of Dutch or Selective shares also reads the auction terms: a low floor can sell the collateral cheaply, and a
+long expiry holds back claims on an unsold lot.
 
 ## Fractional shares
 
 `FractionalMint` is a request box holding one bond unit. It commits to everything a mint needs in
 R7 to R9: the owner script hash, `(N, pull fee, mint fee)`, and the share token's EIP-4 metadata.
 Any batcher runs the mint for the mint fee, with the request as `INPUTS(0)`, so the share id is the
-request's box id. A fill can deliver its unit straight into a request.
+request's box id. A fill can deliver its unit straight into a request, but the shares need a second
+transaction: one transaction mints one token id, and the fill used it for the bond.
 
 The mint creates 2N+1 shares: N to the owner, and N+1 locked in a `FractionalVault` with the bond
 unit. As with the bond, the box holding N+1 shares is the shares' state box.
+
+The request pays for the share output (0.001 ERG), the vault (0.001 ERG plus the pull fee) and the mint fee. The vault
+must receive at least the request's value less the mint fee and 0.001 ERG, so anything funded above those amounts
+lands there as a refresh reserve and the minter cannot send it elsewhere. The Dutch pair and wraps follow the same rule.
 
 `FractionalVault` pins `CONST_VAULT_HASH` (one shared constant across all markets, keeping one
 universal vault address). Paths:
@@ -294,7 +335,8 @@ universal vault address). Paths:
 - **Pull** (anyone, for the pull fee): spends the settled bond vault (verified under
   `CONST_VAULT_HASH`) with this vault, burns all 3 bond units, and takes the settlement in.
 - **Partial claim**: burn u shares and take `floor(balance * u / outstanding)` of the nanoERG and of
-  each token. Small claims can round an asset to zero; the dust stays for later claimants.
+  each token. Small claims can round an asset to zero; the dust stays for later claimants. Whoever supplies the
+  shares names the payout, which is tagged with the vault's id, and claims on one vault follow each other one by one.
 - **Final claim**: burn every outstanding share and the reserve, and take everything. Before the pull,
   holding all shares returns the bond unit itself.
 
@@ -334,7 +376,9 @@ liquidated, the pull opens an auction that sells the collateral for the bond's r
   collateral in kind.
 - If the vault holds less currency than the floor target, it is the floor auction (state 1). The lot
   stays on sale at the floor from the end of the fall until the **expiry**. Partial claims wait for the
-  expiry; a claim after that takes the unsold collateral in kind and closes the auction.
+  expiry; a claim after that takes the unsold collateral in kind and closes the auction. Until that first
+  claim the lot can still be bought at the floor. The puller records the start within 8 blocks of `HEIGHT`,
+  so an auction can open up to 8 blocks into its fall.
 - If the vault already holds the floor target, it is the **excess auction** (state 4). Only the thin
   items are sold: the lot tokens under the threshold, and for a token currency the nanoERG if that is
   under it too. They are surplus that pro rata claims would round away, leaving them all to the last
@@ -386,7 +430,8 @@ ZC check. A wrap keeps such a capability token out of every transaction but its 
   (and at least `1,000,000`), guaranteeing that the owner's refresh reserve lands in `WrapVault`
   rather than being diverted to the receipt output. The request must be the transaction's **only input**,
   so nothing the token has authority over can be spent beside it; it pays the vault, the receipt and
-  the miner itself.
+  the miner itself. A cancel is the one spend with other inputs, so an owner script that strangers can spend from
+  would expose the token while it waits here.
 - `WrapVault` releases the token only when all 3 receipt units burn: the holder's and the vault's
   two. Its refresh, too, must be the only input. Nothing claims or compounds a LithosDex position's
   fees while it is wrapped (that would put the NFT in an input); they keep accruing and are claimed
@@ -417,7 +462,8 @@ vault's 0.001 ERG plus its pull fee while it still holds the bond unit, 0.001 ER
 consensus `360 nanoERG/byte` minimum if larger). At that floor a bond, bond vault or share vault is
 renewed for nothing with an external fee input; a `WrapVault` requires `INPUTS.size == 1`, so its
 bounty must cover the miner fee (without a refresh reserve, it waits for its owner to unwrap). Each
-extra 0.01 ERG in a box buys about two more years.
+extra 0.01 ERG in a box buys about two more years. A bond's successor is stamped at least 60 blocks back, and no output
+may be stamped below any input (EIP-39), so every input of its refresh must be at least 60 blocks old.
 
 Boxes need not hold a whole rent payment (1.5 to 2.5 ERG for these 1 to 2 KB boxes): whoever refreshes
 first takes the bounty, so the refresh lands as soon as it opens, two years before rent is due. The
@@ -443,17 +489,20 @@ pays for. The payment is the payout's nanoERG for an ERG price, or its `tokens(0
 The ask's own script enforces this.
 
 A buyer reads the payout, not the ask's price, and requires R5 to equal the units it received. So a
-batcher cannot have an ask sell 10 units, deliver 6 and charge the buyer for all 10. Any new kind of
-ask that keeps the convention works with existing offers.
+batcher cannot have an ask sell 10 units, deliver 6 and charge the buyer for all 10. An ask that sells in part
+continues under the same script and terms with no less ERG, tagged with the id of the box it continues. Any new
+kind of ask that keeps the convention works with existing offers.
 
 ### Sale order and priced ask
 
 `SaleOrder` sells at a fixed price per raw unit, `ceil(units × numerator / denominator)`, with
-partial fills and a minimum fill. `PricedAsk` does the same with a fixed floor price, plus a pricing
+partial fills and a minimum fill, which a purchase may go under only by taking everything left. For a token price the
+buyer funds the payout box's ERG. `PricedAsk` does the same with a fixed floor price, plus a pricing
 expression the seller pins in R6; a new pricing method is a new expression, not a new ask. An ask's
 box ERG (`0.001 ERG` minimum plus its refund fee, `0.003 ERG` by default) survives partial fills and
 is not returned separately on a **full fill**: it serves as a seller-paid closing/expiry fee (keep
-the refund fee small).
+the refund fee small). An ask funded with no more than 0.001 ERG pays nobody to return it after expiry, so its
+tokens wait for the seller to cancel.
 
 `YieldAsk_Pricing` prices a live bond, or u of its N shares, at a buyer's simple block yield to
 maturity that moves in a straight line between two points in time. Ask R5 is `(floor numerator,
@@ -461,7 +510,8 @@ floor denominator, minimum fill, expiry, N, start height, start yield, end heigh
 yield at HEIGHT is exactly `Y / L` with `L = end − start` and `Y = y0 × L + (y1 − y0) × (at − start)`,
 `at` being HEIGHT clamped to the two heights. A fill must satisfy `paid × N × (B × L + Y × D) ≥ sold × R × B × L`,
 `B = 10000 × 262800` and D the remaining blocks: exact, with no division. It stops at maturity and at
-settlement, because the state box is then no longer a live bond. Yields are quoted returns
+settlement, because the state box is then no longer a live bond; the units come back by a cancel or an expiry
+refund, and can then claim the settlement. Yields are quoted returns
 conditional on repayment, not collateral valuations or guaranteed returns.
 
 Both asks are paid in one asset, compiled in per market. `PricedAsk` retains the former `NavAsk`
@@ -504,12 +554,19 @@ R5(1) and R5(2) still bound which maturities are bought.
 The batcher fee per fill, R5(3), is at least 0.002 ERG, the floor every standard batching fee
 shares. An offer set below it never fills; its owner cancels it, or anyone refunds it after expiry.
 
+A token offer pays its fees in ERG, so R5(11) to R5(14) commit its original capital, a total ERG budget, a minimum
+fill of at least 1% of that capital, and a total batcher reward. Each fill may spend only its share of the two totals,
+`floor(total × price / original capital)`, so splitting a purchase never raises what batchers earn or the ERG that
+leaves. A fill whose reward would be under 0.002 ERG is refused rather than rounded up. Every fill leaves a
+continuation with the same terms, which on a token offer keeps enough ERG for the expiry refund.
+
 The offer buys from three sources, chosen by context variables:
 
 1. **A new bond**: it fills an accepted `Order` or `PricedOrder`, funding the bond's liquidation
    fee reserve at exactly `R5(4)`. The issuing script validates the bond.
 2. **An existing bond unit** from any ask: it verifies the origin from the order's serialized box
-   and requires the live bond as a data input with liquidation fee reserve at least `R5(4)`.
+   and requires the live bond as a data input with liquidation fee reserve at least `R5(4)`. The reserve is
+   what pays someone to liquidate, so this keeps an offer from being sold a bond nobody would settle.
 3. **Shares** from any ask: it also requires the live bond's liquidation fee reserve to be at least
    `R5(4)`, verifies the mint request's serialized box (which must be the Dutch-pair mint: Selective
    or Dutch; plain fractional shares are not bought), and requires its auction to clear the lender's
@@ -531,7 +588,10 @@ Each offer tags its delivery (R7) and continuation (R6) with its own input id, s
 secondary-market offers can fill in one transaction without sharing outputs (new-bond originations
 still run one per transaction because minting uses `INPUTS(0)`). Best execution is not enforced: a
 batcher chooses which ask it meets, and because no ask script is pinned a batcher can capture spread
-via an intermediary box; an offer still never does worse than its committed yield curve.
+via an intermediary box; an offer still never does worse than its committed yield curve. An offer never
+reads the ask's price. It judges the payout's whole value, so an ERG purchase priced under a box's minimum
+ERG is judged at that minimum. The mint request script in R9 is the lender's own choice and nothing checks it: a wrong
+hash strands the unit.
 
 ### Fill and sale guards
 
@@ -578,14 +638,9 @@ Every box that waits on someone has a way out.
 | Lot auction | Seller cancels | Purchase at the current price; from expiry, refund to the seller for the non-negative refund fee (or full value with zero fee if the fee exceeds `value - 0.001 ERG`) |
 
 Refunds are tagged with the box's id, so an owner that is a contract, which cannot co-sign a cancel,
-can recognise its funds. Nothing sweeps lost shares or a lost circulating unit: their claims stay
-stranded rather than going to someone else.
-
-**Consent has an age limit.** A cancel, an extinguish, a recollateralization and a repayment from collateral take
-another input at the owner's script as the owner's consent. That input must be under 1,051,200 blocks old, about four
-years. From that age the node may let anyone spend a box for storage rent without running its script, so its presence
-would prove nothing. An owner whose boxes are all older first sends themselves a new one. For the same reason a lend offer
-relies on an order, for a new bond or as the origin of one it buys, only while that order is under the same age.
+can recognise its funds. The fee cap on offers and lots protects a small leftover, such as a mostly filled offer,
+from going to whoever returns it. A box with a negative fee can only be cancelled by its owner. Nothing sweeps lost
+shares, a lost circulating unit or a lost wrap receipt: their claims stay stranded rather than going to someone else.
 
 ## Cost and size
 
@@ -674,7 +729,8 @@ input. In brief:
 - Liquidation expressions, collateral policies and pricing expressions are commitments, not proofs:
   the parties inspect them.
 - The ERG/SigUSD rules trust the USD oracle pool's identity NFT and value SigUSD at $1.
-- Only live bonds can be bought by an offer or priced by a yield ask; settled bonds cannot.
+- Only live bonds can be bought by an offer or priced by a yield ask; settled bonds cannot. Nor can an offer
+  buy a bond, or shares of one, once the order that issued it is four years old.
 - A share's value in the offer and a yield ask ignores the fractional vault's own nanoERG.
 - Storage rent is outside script evaluation. The paid refresh keeps bonds and vaults ahead of it only
   if someone sends it within two years of its opening; a box at its floor is renewed for nothing.

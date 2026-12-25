@@ -92,7 +92,8 @@ paid * (B * L + Y * D) >= F * B * L          i.e.  paid >= F / (1 + yield * D / 
 ```
 
 Products are widened to BigInt; there is no on-chain division, so the boundary is exact to one raw
-unit. The fixed principal or ask floor still binds. Fees are not included.
+unit. The least payment that passes is therefore the quotient rounded up, for each purchase on its own, so splitting
+one into parts never lowers the total. The fixed principal or ask floor still binds. Fees are not included.
 
 - **Rising yield**: the price falls while the box waits. A borrower who wants 8% now but would accept
   12% by expiry posts `--yield 8 --end-yield 12`.
@@ -216,7 +217,9 @@ Lender yield is a lower limit on the return it accepts (a maximum cost). Ignorin
 an ask offering 10% can cross a bid requiring 8%; one offering 6% cannot. For an ERG offer its cost
 includes the batcher fee: `cost = price + batcherFee`. A token offer pays fees separately in ERG,
 with a reward proportional to original capital filled, a proportional total ERG spending cap, and a
-minimum 1% fill of original capital. See `contracts/bonds/P2P/ZC_Standard_LendOffer.ergo` for the exact fee-budget rules.
+minimum 1% fill of original capital. A fill's reward is `floor(reward budget × price / original capital)`, and one under
+0.002 ERG refuses the fill. The ERG leaving with it, box funding and reserves included, is at most
+`floor(ERG budget × price / original capital)`.
 Equal rates may fail to match: short durations or small share fills may earn so little interest
 that the batcher fee exceeds it. On a 60-block loan, leaving room for a 0.005 ERG fee on a 0.12 ERG
 repayment takes a yield in the tens of thousands of percent.
