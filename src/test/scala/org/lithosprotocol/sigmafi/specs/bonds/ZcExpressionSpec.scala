@@ -23,7 +23,7 @@ class ZcExpressionSpec extends AnyPropSpec with ZcStandardSpecBase {
                          outputs: Seq[UTXO], data: Seq[InputUTXO]) {
     def allowed: Boolean = {
       val self = vars.foldLeft(inputAt(UTXO(script, 100 * minBox, tokens, regs), f.ctx, 5)) { case (b, (i, v)) => b.withCtxVar(i.toByte, v) }
-      val supply = Seq(Token(f.asset, 5L), Token(SigUSD, 5000L), Token(stableToken, 50L), Token(collateralToken, 200L))
+      val supply = Seq(Token(f.asset, 5L), Token(SigUSD, 200000L), Token(stableToken, 5000L), Token(collateralToken, 200L))
       scriptAllows(buildAt(f.ctx, f.height, Seq(self, funding(f.ctx, f.holder, 1, 10 * slack, supply)), outputs, f.holder.getAddress,
         dataInputs = data), 0)
     }
@@ -172,6 +172,85 @@ class ZcExpressionSpec extends AnyPropSpec with ZcStandardSpecBase {
         no(bond(_.withRegNum(9, longsValue(run.f.fee, run.f.start, run.f.height.toLong))), "matured")
         Seq(0L, -1L).foreach(r => no(bond(_.withRegNum(6, longs(run.f.data.updated(0, r)))), s"repayment $r"))
       }
+    }
+  }
+
+  // ═══ SHAPES THE HOST ALREADY CHECKS ═══════════════════════════════════════
+
+  for (kind <- kinds) property(s"$kind rules, guards and yield asks: a box of the wrong shape is refused without the host's help") {
+    withCtx { ctx =>
+      val live = flow(ctx, kind)
+      val f = live.copy(height = (live.maturity + 1440L).toInt)
+      for ((name, rule) <- Seq("auction" -> scripts(ctx).auction, "oracle" -> scripts(ctx).oracle)) withClue(s"$name: ") {
+        // Nobody bought by the end of the auction, so everything goes to the vault.
+        val run = Run(f, rule, f.bond.tokens, f.bond.registers, Seq(1 -> ErgoValue.of(0)), Seq(UTXO(scripts(ctx).vault, 100 * minBox - f.fee, f.bond.tokens)), Nil)
+        yes(run)
+        yes(run.reg(6, longs(f.data.take(7))))
+        no(run.reg(6, longs(f.data.take(6))), "6 terms")
+        no(run.reg(9, longsValue(f.fee, f.start, f.maturity, 0L)), "four lender values")
+      }
+      val guard = fillGuard(ctx, kind)
+      yes(guard)
+      no(guard.copy(outputs = Seq(guard.outputs.head, guard.outputs(1).withRegNum(9, longsValue(guard.f.fee, guard.f.start, guard.f.maturity, 0L)))), "four lender values")
+      for (guarded <- Seq(false, true)) {
+        val ask = yieldAsk(ctx, kind, guarded)
+        yes(ask)
+        no(ask.copy(tokens = ask.tokens :+ Token(stableToken, 1L)), "a second token for sale")
+      }
+    }
+  }
+
+  // ═══ CASES THE PRICE WOULD HIDE ═══════════════════════════════════════════
+
+  for (kind <- kinds) property(s"$kind order prices: a principal over the repayment hides no bad cap or matured bond, and every curve reaches its ends") {
+    withCtx { ctx =>
+      val m = ZcStandardSpecBase.compiled(ctx).market(if (kind == ErgBond) StdMarket.Erg else StdMarket.SigUsd)
+      val f = flow(ctx, kind, style = OnClose, principalValue = if (kind == ErgBond) repaymentErg + 1L else minBox,
+        principalAssets = if (kind == ErgBond) Nil else Seq(Token(SigUSD, 701L)))
+      def order(script: Contract, payload: Long*): Run =
+        Run(f, script, Nil, Seq(longs(f.data), blank, blank, blank, blank, longs(payload)), Nil, Seq(UTXO(lenderTree(ctx), minBox), f.bond), Nil)
+      def curve(points: Long*): Run = order(m.curveOrderPricing, 2000L +: points: _*)
+      val cap = 1000000L
+      yes(curve(0L))
+      no(curve(-1L), "a negative cap")
+      // The bond has 1000 blocks left: before the first point, after the last, and between two.
+      yes(curve(cap, 500000L, 5000L, 600000L, 6000L))
+      yes(curve(cap, 500000L, 5L, 600000L, 10L))
+      yes(curve(cap, 500000L, -5L, 600000L, 5000L))
+      Seq(curve(cap), order(m.yieldOrderPricing, 0L, cap, 10L, cap)).foreach { run =>
+        yes(run)
+        no(run.copy(outputs = Seq(run.outputs.head, run.outputs(1).withRegNum(9, longsValue(f.fee, f.start, f.height.toLong)))), "matured")
+      }
+    }
+  }
+
+  property("policy and guards: a reserve larger than its bond, or nothing to repay, is refused though the collateral covers") {
+    withCtx { ctx =>
+      // 100 ERG to repay on $1000 at 0.5 ERG a dollar, with a reserve of 4 ERG: within 5%.
+      val f = flow(ctx, ErgBond, repayment = 100L * Parameters.OneErg, collateral = Seq(Token(SigUSD, 100000L)), fee = 4L * Parameters.OneErg,
+        extra = Seq(13000L, 30L, 14000L), liq = scripts(ctx).oracle)
+      val terms = Seq(0L, 1L, 100000L, batchingFee, batchingFee, 13000L, 1000000L, 1L, 30L, 0L, 0L)
+      val ask = Seq(1L, 1000000L, 1L, f.expiry, 1L, f.height - 10L, 500L, f.height + 10L, 500L, 13000L, 30L)
+      val m = marketOf(ctx, ErgBond)
+      def runs(bond: UTXO): Seq[(String, Run)] = Seq(
+        "policy" -> Run(f, m.policy, Nil, Seq(blank, longs(terms)), Nil, Seq(UTXO(lenderTree(ctx), minBox), bond), Seq(oracleBox(f))),
+        "fill guard" -> Run(f, m.fillGuard, Nil, Seq(longs(f.data)), Nil, Seq(UTXO(lenderTree(ctx), minBox), bond), Seq(oracleBox(f))),
+        "sale guard" -> Run(f, m.guardedYieldPricing, Seq(Token(f.asset, 1L)), Seq(blank, longs(ask), blank, bytesValue(f.asset.getBytes)),
+          Seq(0 -> ErgoValue.of(0), 3 -> ErgoValue.of(0)), Seq(UTXO(otherTree(ctx), f.data(0))), Seq(inputAt(bond, ctx, 31), oracleBox(f))))
+      runs(f.bond.setValue(f.fee)).foreach { case (name, run) => withClue(s"$name: ")(yes(run)) }
+      runs(f.bond.setValue(f.fee - 1L)).foreach { case (name, run) => no(run, name) }
+      runs(f.bond.withRegNum(9, longsValue(-1L, f.start, f.maturity))).foreach { case (name, run) => no(run, s"$name, a negative reserve") }
+      val free = f.bond.withRegNum(9, longsValue(0L, f.start, f.maturity))
+      yes(runs(free).head._2)
+      no(runs(free.withRegNum(6, longs(f.data.updated(0, 0L)))).head._2, "policy, nothing to repay")
+    }
+  }
+
+  for (kind <- kinds; guarded <- Seq(false, true)) property(s"$kind ${if (guarded) "guarded " else ""}yield ask: nothing sold has no price, and other money is no payment however much") {
+    withCtx { ctx =>
+      val run = yieldAsk(ctx, kind, guarded)
+      no(run.copy(vars = run.vars :+ (1 -> ErgoValue.of(1)), outputs = run.outputs :+ UTXO(otherTree(ctx), minBox, Seq(Token(run.f.asset, 1L)))), "nothing sold")
+      if (kind == TokenBond) no(run.copy(outputs = Seq(UTXO(otherTree(ctx), minBox, Seq(Token(stableToken, 5000L))))), "other money")
     }
   }
 }

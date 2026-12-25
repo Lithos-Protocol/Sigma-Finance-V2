@@ -40,7 +40,7 @@ class ZcOrderShellSpec extends AnyPropSpec with ZcStandardSpecBase {
   private def fill(f: Flow, unit: UTXO = null, bond: UTXO = null, principal: UTXO = null, extra: Seq[UTXO] = Nil,
                    height: Int = -1): UnsignedTransaction =
     buildAt(f.ctx, if (height < 0) f.height else height, Seq(f.orderIn, funding(f.ctx, f.holder, 1, 5 * slack,
-      Seq(Token(SigUSD, 5000L), Token(stableToken, 50L), Token(collateralToken, 50L)))),
+      Seq(Token(SigUSD, 5000L), Token(stableToken, 5000L), Token(collateralToken, 50L)))),
       Seq(Option(unit).getOrElse(f.unit), Option(bond).getOrElse(f.bond), Option(principal).getOrElse(f.principal)) ++ extra,
       f.holder.getAddress)
 
@@ -212,6 +212,65 @@ class ZcOrderShellSpec extends AnyPropSpec with ZcStandardSpecBase {
       }
       accepts(both.holder, fill(priced(policies(yes.hashedValueBytes, Array.emptyByteArray), Seq.fill(64)(1L))))
       rejectsAtSigning(both.holder, fill(priced(policies(yes.hashedValueBytes, Array.emptyByteArray), Seq.fill(65)(1L))))
+    }
+  }
+
+  // ═══ THE ORDER'S SCRIPT ALONE ═════════════════════════════════════════════
+
+  for (kind <- kinds; priced <- Seq(false, true)) property(s"$kind ${if (priced) "priced order" else "order"}, run alone: modes, negative terms and its own consent") {
+    withCtx { ctx =>
+      def allowed(tx: UnsignedTransaction): Boolean = scriptAllows(tx, 0)
+      val f = issued(flow(ctx, kind), priced)
+      allowed(fill(f)) shouldBe true
+      // An on-close loan in a mode nobody defined, right in every other way.
+      val closing = issued(flow(ctx, kind, style = OnClose), priced)
+      allowed(fill(closing)) shouldBe true
+      allowed(fill(issued(flow(ctx, kind, style = OnClose), priced, terms = _.updated(6, 3L)))) shouldBe false
+      if (kind == TokenBond) {
+        // The borrower asks for less than nothing: paid the expiry fee alone, or one nanoERG under it.
+        val under = issued(flow(ctx, kind), priced, terms = _.updated(1, -1L))
+        Seq(0L, -1L).foreach(d => allowed(fill(under, principal = under.principal.setValue(under.data(5) + d))) shouldBe false)
+      }
+      // A refund reads two terms only, so it must count them itself.
+      def refunded(terms: Seq[Long]): Boolean = {
+        val in = inputAt(f.order.withRegNum(4, longsValue(terms: _*)), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0))
+        allowed(buildAt(ctx, f.expiry.toInt, Seq(in, funding(ctx, executor(ctx), 9)),
+          Seq(tagged(borrowerTree(ctx), f.order.value - f.expiryFee, in.id, f.order.tokens)), executor(ctx).getAddress))
+      }
+      refunded(f.data.take(7)) shouldBe true
+      refunded(f.data.take(6)) shouldBe false
+      refunded(f.data.take(7) ++ Seq.fill(57)(1L)) shouldBe true
+      refunded(f.data.take(7) ++ Seq.fill(58)(1L)) shouldBe false
+      // An order whose borrower script is its own is not its own consent.
+      val self = inputAt(f.order.withRegNum(6, bytesValue(hashOf(f.order.contract))), ctx, 0)
+      allowed(buildAt(ctx, f.height, Seq(self, funding(ctx, executor(ctx), 9)), Seq(UTXO(otherTree(ctx), minBox)), executor(ctx).getAddress)) shouldBe false
+    }
+  }
+
+  property("priced order, run alone: a token loan is paid in its own token, for a real quote, with the ERG the order names") {
+    withCtx { ctx =>
+      val f = issued(flow(ctx, TokenBond), priced = true)
+      def paid(tokens: Seq[Token], g: Flow = f): Boolean = scriptAllows(fill(g, bond = g.bond.withRegNum(7, Protocol.tokensValue(tokens)),
+        principal = g.principal.setTokens(tokens: _*)), 0)
+      paid(Seq(Token(SigUSD, 600L))) shouldBe true
+      // The lender chooses what the bond records, so the order must know its own token.
+      paid(Seq(Token(stableToken, 600L))) shouldBe false
+      paid(Seq(Token(SigUSD, 600L), Token(stableToken, 1L))) shouldBe false
+      // `Token` refuses a zero amount, so this quote is written out.
+      def quote(n: Long): ErgoValue[_] = ErgoValue.of(sigma.Colls.fromArray(Array((sigma.Colls.fromArray(SigUSD.getBytes), n)))(
+        sigma.data.RType.pairRType(sigma.collRType(sigma.ByteType), sigma.LongType)),
+        ErgoType.pairType(ErgoType.collType(org.ergoplatform.appkit.scalaapi.scalaByteType), org.ergoplatform.appkit.scalaapi.scalaLongType))
+      def asking(n: Long): Flow = issued(flow(ctx, TokenBond), priced = true, order = _.withRegNum(5, quote(n)))
+      paid(Seq(Token(SigUSD, 1L)), asking(1L)) shouldBe true
+      paid(Seq(Token(SigUSD, 1L)), asking(0L)) shouldBe false
+      paid(Seq(Token(SigUSD, 1L)), asking(-1L)) shouldBe false
+      val more = f.data.updated(1, f.data(1) + 1L)
+      scriptAllows(fill(f, bond = f.bond.withRegNum(6, longsValue(more: _*)), principal = f.principal.addValue(1L)), 0) shouldBe false
+      // An ERG order that also asks for a token would never see it: the bond is free to record none.
+      val erg = issued(flow(ctx, ErgBond), priced = true)
+      scriptAllows(fill(erg), 0) shouldBe true
+      val both = issued(flow(ctx, ErgBond), priced = true, order = _.withRegNum(5, quote(600L)))
+      scriptAllows(fill(both, bond = both.bond.withRegNum(7, erg.order.registers(1))), 0) shouldBe false
     }
   }
 }

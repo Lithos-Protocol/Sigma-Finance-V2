@@ -299,4 +299,293 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
         no(sale(ask(p ++ Seq(2L, ctx.getHeight + 100L)), paid = 4L * per), s"a price of ${p.mkString("/")}"))
     }
   }
+
+  // ═══ NOBODY CONSENTS FOR THEMSELVES ═══════════════════════════════════════
+
+  property("a box whose owner script is its own does not consent to its own release") {
+    withCtx { ctx =>
+      val s = ZcStandardSpecBase.compiled(ctx)
+      val blank = bytesValue(Array.emptyByteArray)
+      for (kind <- Seq[Kind](ErgBond, TokenBond)) {
+        val m = marketOf(ctx, kind)
+        Seq("sale order" -> m.saleOrder -> 4, "priced ask" -> m.pricedAsk -> 4, "lot" -> m.lotAuction -> 4, "offer" -> m.offer -> 4,
+          "wrap request" -> s.wrapMint -> 4, "Dutch request" -> m.dutchMint -> 7, "share request" -> s.fractionalMint -> 7).foreach { case ((name, script), register) =>
+          val box = UTXO(script, slack, Seq(Token(share, 1L)), Seq.fill(register - 4)(blank) :+ bytesValue(hashOf(script)))
+          no(Move(ctx, inputAt(box, ctx, 0), Seq(UTXO(otherTree(ctx), minBox)), ctx.getHeight + 10), s"$kind $name")
+        }
+        // A bond's borrower may extinguish it with its unit; the unit's holder alone may not.
+        val f = flow(ctx, kind)
+        val bond = f.bond.withRegNum(5, bytesValue(hashOf(f.bond.contract)))
+        no(Move(ctx, inputAt(bond, ctx, 0), Seq(UTXO(otherTree(ctx), minBox)), f.height, Seq(Token(f.asset, 1L)), Seq(Token(f.asset, 3L))), s"$kind bond")
+      }
+    }
+  }
+
+  // ═══ THE BOND ═════════════════════════════════════════════════════════════
+
+  for (kind <- Seq[Kind](ErgBond, TokenBond)) property(s"$kind repayment: the full debt and the reserve reach the vault, whatever floor the order set") {
+    withCtx { ctx =>
+      // The floor is under an ERG loan's repayment, so only the repayment itself protects the lender.
+      val f = flow(ctx, kind, ergFloor = minBox)
+      def repay(fee: Long = f.fee, value: Long = f.bond.value, terms: Seq[Long] = f.data, more: Seq[Long] = Nil): Move = {
+        val in = inputAt(f.bond.setValue(value).withRegNum(6, longsValue(terms: _*)).withRegNum(9, longsValue(Seq(fee, f.start, f.maturity) ++ more: _*)), ctx, 0)
+          .withCtxVar(1.toByte, ErgoValue.of(0)).withCtxVar(2.toByte, ErgoValue.of(1))
+        val paid = UTXO(scripts(ctx).vault, math.max(fee, 0L) + (if (kind == ErgBond) f.data(0) else minBox), Token(f.asset, 2L) +: repaymentAssets(f),
+          Seq(bytesValue(in.id.getBytes), byte(0)))
+        Move(ctx, in, Seq(paid, tagged(borrowerTree(ctx), value - fee, in.id, f.collateral)), (f.maturity - 1L).toInt, Seq(Token(SigUSD, 5000L)))
+      }
+      yes(repay())
+      no(repay().out(0, _.subValue(1L)), "one nanoERG short")
+      if (kind == TokenBond) no(repay().out(0, b => b.setTokens(b.tokens.head, b.tokens(1) - 1L)), "one raw unit short")
+      no(repay(fee = -1L), "a negative reserve")
+      yes(repay(fee = f.bond.value - minBox), "a reserve that leaves a box")
+      no(repay(fee = f.bond.value - minBox + 1L), "a reserve that does not")
+      // Bonds no order makes: terms and lender values of the wrong length, and a floor under nothing.
+      yes(repay(terms = f.data.take(7) ++ Seq.fill(57)(1L)), "64 terms")
+      no(repay(terms = f.data.take(7) ++ Seq.fill(58)(1L)), "65 terms")
+      no(repay(terms = f.data.take(6)), "6 terms")
+      no(repay(more = Seq(0L)), "four lender values")
+      if (kind == TokenBond) no(repay(terms = f.data.updated(2, -5L)).out(0, _.setValue(f.fee - 1L)), "a negative floor, and the reserve short")
+    }
+  }
+
+  property("bond paths: stray variables change nothing, and a successor takes no third unit and no second entry of its token") {
+    withCtx { ctx =>
+      val f = flow(ctx, TokenBond, collateral = Seq(Token(SigUSD, 300L)))
+      val at = f.height + 60
+      val in = inputAt(f.bond, ctx, 0)
+      def grown(next: UTXO, vars: (Int, Int)*): Move = Move(ctx, in, Seq(next.setCreationHeight(at)), at, Seq(Token(SigUSD, 500L), Token(f.asset, 1L)),
+        beside = Seq(funding(ctx, borrower(ctx), 8))).vars(((3 -> 0) +: vars).map { case (i, v) => i -> ErgoValue.of(v) }: _*)
+      val more = f.bond.addValue(1L)
+      yes(grown(more))
+      yes(grown(more, 1 -> 0), "a settlement index beside a recollateralization")
+      no(grown(more.setTokens(Token(f.asset, 3L), f.bond.tokens(1))), "the holder's unit locked in the bond")
+      no(grown(more.setTokens(f.bond.tokens :+ Token(SigUSD, 5L): _*)), "its token listed twice")
+      val g = flow(ctx, TokenBond, liq = alwaysTrue(ctx))
+      val bond = inputAt(g.bond, ctx, 0)
+      val taken = Move(ctx, bond, Seq(proceedsBox(g, bond)), g.maturity.toInt)
+      yes(taken.vars(0 -> liqVar(g.liq), 1 -> ErgoValue.of(0)))
+      yes(taken.vars(0 -> liqVar(g.liq), 1 -> ErgoValue.of(0), 3 -> ErgoValue.of(0)), "a successor index beside a liquidation")
+    }
+  }
+
+  property("liquidation rules: taking everything names no part for the borrower, and only ERG and SigUSD loans are priced early") {
+    withCtx { ctx =>
+      for ((name, rule, extra) <- Seq(("auction", scripts(ctx).auction, Nil), ("oracle", scripts(ctx).oracle, Seq(15000L, 30L)))) withClue(s"$name: ") {
+        val f = flow(ctx, TokenBond, liq = rule, extra = extra)
+        val in = inputAt(f.bond, ctx, 0)
+        val whole = Move(ctx, in, Seq(proceedsBox(f, in), tagged(borrowerTree(ctx), minBox, in.id)), (f.maturity + 1440L).toInt)
+        yes(whole.vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0)))
+        no(whole.vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0), 2 -> ErgoValue.of(1)), "everything taken, and a part named")
+      }
+      // 1 ERG against $7: far under 150%, and too little to split.
+      def early(currency: ErgoId): Move = {
+        val f = flow(ctx, TokenBond, collateralValue = Parameters.OneErg, liq = scripts(ctx).oracle, extra = Seq(15000L, 30L))
+        val in = inputAt(f.bond.withRegNum(7, Protocol.tokensValue(Seq(Token(currency, 600L)))), ctx, 0)
+        Move(ctx, in, Seq(proceedsBox(f, in)), f.height, data = Seq(oracleBox(f))).vars(0 -> liqVar(f.liq), 1 -> ErgoValue.of(0))
+      }
+      yes(early(SigUSD))
+      no(early(stableToken), "a loan in a token no oracle prices")
+    }
+  }
+
+  // ═══ MORE OF THE SHARE VAULTS ═════════════════════════════════════════════
+
+  for (dutch <- Seq(false, true)) property(s"${if (dutch) "Dutch" else "plain"} vault: impossible share counts move nothing, and claims wait for the pull") {
+    withCtx { ctx =>
+      val h = ctx.getHeight + 10
+      val unit = ErgoId.create("4b" * 32)
+      val terms = Seq(700L, 12000L, 9000L, 100L, 200L, 100L)
+      val script = if (dutch) exchange(ctx).dutchVault else scripts(ctx).fractionalVault
+      def vault(n: Long, outstanding: Long, fee: Long, value: Long, tokens: Seq[Token], state: Int, reserve: Long = -1L, start: Long = 0L): UTXO =
+        UTXO(script, value, Token(share, if (reserve < 0L) n + 1L else reserve) +: tokens, Seq(bytesValue(unit.getBytes), longsValue(n, outstanding, fee)) ++
+          (if (dutch) Seq(byte(state), longsValue(terms :+ start: _*), bytesValue(SigUSD.getBytes)) else if (state >= 0) Seq(byte(state)) else Nil))
+      // Any path refuses a vault whose counts cannot be; a refresh asks for nothing else.
+      def refresh(n: Long, outstanding: Long, reserve: Long = -1L, edit: UTXO => UTXO = identity): Move = {
+        val H = 600000
+        val box = edit(vault(n, outstanding, pullFee, slack, Seq(Token(SigUSD, 700L)), 0, reserve))
+        Move(ctx, inputAt(box.setCreationHeight(H - 525601), ctx, 0).withCtxVar(9.toByte, ErgoValue.of(0)), Seq(box.setCreationHeight(H)), H)
+      }
+      yes(refresh(1000000000L, 1000000000L), "the most shares")
+      no(refresh(1000000001L, 1000000000L), "one more")
+      no(refresh(N, N, reserve = N), "a reserve of N")
+      no(refresh(N, 0L), "no shares outstanding")
+      no(refresh(N, N + 1L), "more outstanding than were minted")
+      yes(refresh(N, N), "as minted")
+      no(refresh(N, N, edit = _.withRegNum(5, longsValue(N, N, pullFee, 0L))), "a fourth share term")
+      if (dutch) no(refresh(N, N, edit = _.withRegNum(7, longsValue(terms ++ Seq(0L, 0L): _*))), "an eighth auction term")
+
+      def source(tokens: Seq[Token], value: Long = slack) = inputAt(UTXO(scripts(ctx).vault, value, Token(unit, 2L) +: tokens, Seq(other32, byte(0))), ctx, 3)
+      val paid = Seq(Token(SigUSD, 700L))
+      def pull(fee: Long, leaves: Long): Move = Move(ctx, inputAt(vault(N, N, fee, 5 * minBox, Seq(Token(unit, 1L)), if (dutch) 0 else -1), ctx, 0)
+        .withCtxVar(0.toByte, ErgoValue.of(0)), Seq(vault(N, N, fee, leaves, paid, 0)), h, burn = Seq(Token(unit, 3L)), beside = Seq(source(paid)))
+      yes(pull(5 * minBox, slack), "a fee that is the whole vault")
+      no(pull(5 * minBox + 1L, slack - 1L), "a fee that eats into the settlement")
+      no(pull(-1L, slack + 5 * minBox + 1L), "a negative fee")
+      val whole = pull(5 * minBox, slack)
+      val held = whole.in.toUTXO
+      def from(box: UTXO) = whole.copy(in = inputAt(box, ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)))
+      yes(from(held), "the same pull")
+      no(from(held.addToken(Token(stableToken, 9L))), "a second asset in the vault, for whoever pulls")
+      no(whole.copy(beside = whole.beside :+ inputAt(UTXO(otherTree(ctx), minBox, Seq(Token(unit, 1L))), ctx, 4), burn = Seq(Token(unit, 4L))),
+        "a unit from a second box")
+      if (dutch) no(whole.out(0, _.withRegNum(7, longsValue(terms ++ Seq(0L, 0L): _*))), "an auction term added at the pull")
+
+      def claim(burned: Long, assets: Seq[Token], state: Int, out: Seq[Token], kept: Seq[Token], left: Long): Move = {
+        val in = inputAt(vault(N, 800L, pullFee, slack, assets, state), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(1)).withCtxVar(1.toByte, ErgoValue.of(0))
+        Move(ctx, in, Seq(tagged(otherTree(ctx), slack * burned / 800L, in.id, out), vault(N, 800L - burned, pullFee, left, kept, state)), h,
+          Seq(Token(share, 800L)), Seq(Token(share, burned)))
+      }
+      yes(claim(200L, paid, 0, Seq(Token(SigUSD, 175L)), Seq(Token(SigUSD, 525L)), slack * 3 / 4))
+      no(claim(200L, Seq(Token(unit, 1L)), 0, Nil, Seq(Token(unit, 1L)), slack * 3 / 4), "a part claimed before the bond settled")
+      no(claim(800L, paid, 0, paid, Nil, minBox), "the last shares leaving an empty vault behind")
+      if (!dutch) {
+        // After the pull there is no second one, whoever brings a settlement of the same asset.
+        val again = Move(ctx, inputAt(vault(N, N, pullFee, 5 * minBox, Seq(Token(stableToken, 9L)), 0), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)),
+          Seq(vault(N, N, pullFee, slack + 5 * minBox, paid, 0)), h, burn = Seq(Token(unit, 2L)), beside = Seq(source(paid)))
+        no(again, "a second pull that takes what the vault holds")
+      }
+    }
+  }
+
+  property("Dutch vault auctions: opened only for thin items, never for free, and never a way to take currency out") {
+    withCtx { ctx =>
+      val h = ctx.getHeight + 10
+      val unit = ErgoId.create("4b" * 32)
+      def vault(state: Int, value: Long, tokens: Seq[Token], length: Long = 100L, start: Long = h.toLong) = UTXO(exchange(ctx).dutchVault, value,
+        Token(share, N + 1L) +: tokens, Seq(bytesValue(unit.getBytes), longsValue(N, N, pullFee), byte(state),
+          longsValue(700L, 12000L, 9000L, length, 200L, 100L, start), bytesValue(SigUSD.getBytes)))
+      val fat = Seq(Token(SigUSD, 100L), Token(collateralToken, 500L))
+      val source = inputAt(UTXO(scripts(ctx).vault, slack, Token(unit, 2L) +: fat, Seq(other32, byte(1))), ctx, 3)
+      val pulled = Move(ctx, inputAt(vault(0, 5 * minBox, Seq(Token(unit, 1L)), start = 0L), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)),
+        Seq(vault(2, slack + 5 * minBox - pullFee, fat, start = 0L)), h, burn = Seq(Token(unit, 3L)), beside = Seq(source))
+      yes(pulled, "every item splits, so holders are paid in kind")
+      no(pulled.copy(outputs = Seq(vault(1, slack + 5 * minBox - pullFee, fat))), "an auction nobody needs")
+
+      def sale(state: Int, held: Long, after: Long, lot: Seq[Token] = Seq(Token(collateralToken, 7L)), value: Long = slack, leaves: Long = minBox,
+               kept: Seq[Token] = Nil, length: Long = 100L): Move =
+        Move(ctx, inputAt(vault(state, value, Token(SigUSD, held) +: lot, length), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)),
+          Seq(vault(2, leaves, Token(SigUSD, after) +: kept, length)), h, Seq(Token(SigUSD, 5000L)))
+      yes(sale(1, 100L, 840L))
+      no(sale(1, 100L, 100L, length = 0L), "an auction of no length, for nothing")
+      yes(sale(1, 1000L, 1000L), "a vault already over the target")
+      no(sale(1, 1000L, 840L), "currency taken down to the target")
+      // ERG too thin to split is part of an excess lot; more than that stays.
+      yes(sale(4, 650L, 1490L, fat.tail :+ Token(secondCollateral, 7L), minBox + 50L, minBox, fat.tail), "thin ERG goes with the lot")
+      no(sale(4, 650L, 1490L, fat.tail :+ Token(secondCollateral, 7L), minBox + 100L, minBox, fat.tail), "ERG that splits taken with it")
+    }
+  }
+
+  // ═══ MORE OF THE MINTS ════════════════════════════════════════════════════
+
+  for (dutch <- Seq(false, true)) property(s"${if (dutch) "Dutch" else "plain"} mint: fees and counts are bounded by the terms alone, not by what the request happens to hold") {
+    withCtx { ctx =>
+      val f = flow(ctx, ErgBond)
+      val auction = if (dutch) Seq(12000L, 9000L, 100L, 200L, 100L) else Nil
+      val text = Seq("name", "about", "2").map(t => bytesValue(t.getBytes("UTF-8")))
+      val good = 2 * minBox + 2 * pullFee
+      def run(n: Long = N, pull: Long = pullFee, mint: Long = pullFee, holds: Long = good, vault: Long = -1L, repayment: Long = f.data.head,
+              state: InputUTXO = null, settled: Array[Byte] = null, ahead: Seq[Token] = Nil,
+              also: Seq[Token] = Nil, texts: Seq[String] = Seq("name", "about", "2")): Move = {
+        val box = UTXO(if (dutch) marketOf(ctx, ErgBond).dutchMint else scripts(ctx).fractionalMint, holds, Token(f.asset, 1L) +: also,
+          eip4() ++ Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(Seq(n, pull, mint) ++ auction: _*), textsValue(texts: _*)))
+        val base = inputAt(box, ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0))
+        val in = if (settled == null) base else base.withCtxVar(1.toByte, bytesValue(settled))
+        val locked = UTXO(if (dutch) exchange(ctx).dutchVault else scripts(ctx).fractionalVault, if (vault < 0L) minBox + pull else vault,
+          Seq(Token(in.id, n + 1L), Token(f.asset, 1L)), Seq(bytesValue(f.asset.getBytes), longsValue(n, n, pull)) ++
+            (if (dutch) Seq(byte(0), longsValue((repayment +: auction) :+ 0L: _*), bytesValue(Array.emptyByteArray)) else Nil))
+        val bond = f.bond.withRegNum(6, longsValue(f.data.updated(0, repayment): _*))
+        Move(ctx, in, Seq(UTXO(lenderTree(ctx), minBox, ahead :+ Token(in.id, n), text), locked), f.height, Seq(Token(stableToken, 5000L)),
+          data = Seq(Option(state).getOrElse(inputAt(bond, ctx, 31))))
+      }
+      yes(run())
+      yes(run(n = 1000000000L), "the most shares")
+      no(run(n = 1000000001L), "one more")
+      // The vault is funded past every floor, so only the fees' own bounds are left to refuse.
+      no(run(pull = pullFee - 1L, vault = slack), "a smaller pull fee")
+      no(run(mint = pullFee - 1L, vault = slack), "a smaller mint fee")
+      yes(run(mint = good - pullFee, vault = slack), "fees that take the whole request")
+      no(run(mint = good - pullFee + 1L, vault = slack), "fees over the whole request")
+      yes(run(holds = 2 * pullFee), "a request that holds only its fees")
+      no(run(holds = 2 * pullFee, vault = minBox + pullFee - 1L), "a vault short of its box minimum")
+      no(run(ahead = Seq(Token(stableToken, N))), "another token ahead of the shares")
+      no(run(also = Seq(Token(collateralToken, 9L))), "a second token in the request, for whoever mints")
+      no(run(texts = Seq("name", "about", "2", "more")), "a fourth text")
+      if (!dutch) no(run().out(1, _.withRegNum(6, byte(0))), "a vault that looks pulled")
+      if (dutch) {
+        no(run(repayment = 0L), "a bond that repays nothing")
+        val bond = inputAt(f.bond, ctx, 31)
+        def settledBy(b: InputUTXO, reserve: Token = Token(f.asset, 2L)) =
+          run(state = inputAt(UTXO(scripts(ctx).vault, slack, Seq(reserve), Seq(bytesValue(b.id.getBytes), byte(0))), ctx, 30), settled = b.bytes)
+        yes(settledBy(bond), "a settled bond, proved by its own box")
+        no(settledBy(bond, Token(stableToken, 2L)), "a settlement of something else")
+        // Another bond could have a repayment of its owner's choosing.
+        no(settledBy(inputAt(f.bond.setTokens(Token(stableToken, 2L) +: f.collateral: _*), ctx, 31)), "another bond's box")
+      }
+    }
+  }
+
+  property("wrap mint, alone in its transaction: the receipt and the vault are both funded, by no more than the request holds") {
+    withCtx { ctx =>
+      val s = ZcStandardSpecBase.compiled(ctx)
+      def wrap(holds: Long, fee: Long, receipt: Long = minBox, vault: Long = minBox, also: Seq[Token] = Nil,
+               texts: Seq[String] = Seq("name", "about", "0")): Boolean = {
+        val in = inputAt(UTXO(s.wrapMint, holds, Token(share, 7L) +: also, Seq(bytesValue(hashOf(lenderTree(ctx))), ErgoValue.of(fee), textsValue(texts: _*))), ctx, 0)
+        scriptAllows(buildAt(ctx, ctx.getHeight + 10, Seq(in), Seq(UTXO(lenderTree(ctx), receipt, Seq(Token(in.id, 1L)), eip4("name", "about", "0")),
+          UTXO(s.wrapVault, vault, Seq(Token(in.id, 2L), Token(share, 7L)))), executor(ctx).getAddress), 0)
+      }
+      wrap(10 * minBox, 9 * minBox) shouldBe true
+      withClue("a receipt in too small a box: ")(wrap(10 * minBox, 9 * minBox, receipt = minBox - 1L) shouldBe false)
+      withClue("a vault in too small a box: ")(wrap(10 * minBox, 9 * minBox, vault = minBox - 1L) shouldBe false)
+      wrap(10 * minBox, 10 * minBox) shouldBe true
+      wrap(slack, minBox * 5, vault = slack - 6 * minBox) shouldBe true
+      withClue("a second token in the request: ")(wrap(slack, minBox * 5, vault = slack - 6 * minBox, also = Seq(Token(stableToken, 9L))) shouldBe false)
+      withClue("a fourth text: ")(wrap(slack, minBox * 5, vault = slack - 6 * minBox, texts = Seq("name", "about", "0", "more")) shouldBe false)
+      withClue("a fee over the request: ")(wrap(10 * minBox, 10 * minBox + 1L) shouldBe false)
+    }
+  }
+
+  // ═══ MORE OF THE ASKS ═════════════════════════════════════════════════════
+
+  for (kind <- Seq[Kind](ErgBond, TokenBond)) property(s"$kind asks and lots: the last units sell below the minimum fill, and a lot is paid in its own currency") {
+    withCtx { ctx =>
+      val m = marketOf(ctx, kind)
+      val h = ctx.getHeight + 10
+      val seller = bytesValue(hashOf(lenderTree(ctx)))
+      val per = if (kind == ErgBond) minBox else 3L
+      def paid(n: Long, id: ErgoId, more: Seq[ErgoValue[_]], token: ErgoId = SigUSD, box: Long = 0L): UTXO =
+        if (kind == ErgBond) UTXO(lenderTree(ctx), n + box, Nil, bytesValue(id.getBytes) +: more)
+        else UTXO(lenderTree(ctx), minBox, Seq(Token(token, n)), bytesValue(id.getBytes) +: more)
+      for (priced <- Seq(false, true)) {
+        val box = UTXO(if (priced) m.pricedAsk else m.saleOrder, 3 * minBox, Seq(Token(share, 3L)), Seq(seller, longsValue(per, 1L, 5L, h + 100L)) ++
+          (if (priced) Seq(bytesValue(alwaysTrue(ctx).hashedValueBytes), other32) else Nil))
+        val base = inputAt(box, ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0))
+        val in = if (priced) base.withCtxVar(2.toByte, liqVar(alwaysTrue(ctx))) else base
+        yes(Move(ctx, in, Seq(paid(3L * per, in.id, Seq(ErgoValue.of(3L)))), h, Seq(Token(SigUSD, 500L))), s"priced=$priced: all 3 at a minimum of 5")
+        def all(edit: UTXO => UTXO): Move = {
+          val made = inputAt(edit(box), ctx, 0).setCtxVars(in.ctxVars: _*)
+          Move(ctx, made, Seq(paid(3L * per, made.id, Seq(ErgoValue.of(3L)))), h, Seq(Token(SigUSD, 500L)))
+        }
+        yes(all(identity))
+        no(all(_.addToken(Token(stableToken, 9L))), s"priced=$priced: a second token, for whoever buys the first")
+        def terms(extra: Int) = longsValue(Seq(per, 1L, 5L, h + 100L) ++ Seq.fill(extra)(1L): _*)
+        if (priced) yes(all(_.withRegNum(5, terms(60))), "64 terms")
+        no(all(_.withRegNum(5, terms(if (priced) 61 else 1))), s"priced=$priced: a term too many")
+        // With no minimum fill, only the count of units sold refuses a sale of none, which would re-create the ask at will.
+        val open = inputAt(box.withRegNum(5, longsValue(per, 1L, 0L, h + 100L)), ctx, 0).setCtxVars(in.ctxVars: _*).withCtxVar(1.toByte, ErgoValue.of(1))
+        def kept(n: Long) = Move(ctx, open, Seq(paid(math.max(3L - n, 1L) * per, open.id, Seq(ErgoValue.of(3L - n))),
+          open.toUTXO.setTokens(Token(share, n)).withRegNum(if (priced) 8 else 6, bytesValue(open.id.getBytes))), h, Seq(Token(SigUSD, 500L)))
+        yes(kept(2L), s"priced=$priced: one of 3 sold")
+        no(kept(3L), s"priced=$priced: none sold")
+      }
+      val lot = inputAt(UTXO(m.lotAuction, 3 * minBox, Seq(Token(share, 3L)), Seq(seller, longsValue(500L, 500L, h - 10L, h + 10L, h + 100L, 0L))), ctx, 0)
+        .withCtxVar(0.toByte, ErgoValue.of(0))
+      def sold(n: Long, token: ErgoId = SigUSD) = Move(ctx, lot, Seq(paid(n, lot.id, Nil, token, 3 * minBox)), h, Seq(Token(SigUSD, 500L), Token(stableToken, 500L)))
+      yes(sold(500L))
+      no(sold(499L), "one raw unit short")
+      // With an R5 the payout could also count as an ask's, and pay for units in a lend offer.
+      no(sold(500L).out(0, _.withRegNum(5, ErgoValue.of(3L))), "a payout that also names units")
+      if (kind == TokenBond) no(sold(500L, stableToken), "paid in other money")
+    }
+  }
 }

@@ -447,3 +447,83 @@ the pool's guard, already refuses the case:
 | `BuySecondary` | the ask is not the pool, `rate > 0`, the pool has three tokens |
 | `DepositRedeem` | `delta < supply`, `closed` in the last line |
 | `LithosOrder` | `size >= 0`, `slots.size == size`, `shares > 0` |
+
+## Every other check, each alone (2026-12-25)
+
+The second review also left 366 conditions outside those five series contracts. Each was removed again, one at a time, with the unchanged
+contract run beside it as a control. **185 now make a spec fail. The other 181 are redundant**, listed below by reason. No contract changed. All 1,091 tests pass.
+
+New suites, and what was added to the others:
+
+- `ZcOfferShellSpec`: the lend offer alone. It names no ask, so an ask of any script is used: who vouches for a bond or a share, what is
+  delivered, what stays in the box, and the token budgets.
+- `SeriesShellSpec`: `FillPrimary`, `SweepSlots` and `RefillErg` each as the script of a pool-shaped box, the pool guard with an operation
+  that allows everything, and the bond slot's refresh, pull, release and last resort.
+- `ZcOrderShellSpec`, `ZcCustodySpec` and `ZcExpressionSpec`: negative and undefined terms, boxes of the wrong shape, a second token that
+  whoever acts first could keep, self-consent, fees and share counts at their bounds, and cases a high price would hide.
+
+**Redundant because the next line reads what is missing.** A script that reads an output, input, token or term that is not there fails, and
+a script that fails refuses.
+
+| Contract | Conditions |
+|---|---|
+| All with a context index | `index < 0` and `index >= size`, on every path |
+| Bond, orders, asks, lot, offer, mints, pricing | `tokens.size > 0` before `tokens(0)`; in the bond and orders, of the settlement, the bond and the lender's box |
+| `Order`, `PricedOrder` | Under 7 terms or 3 outputs, on a fill. `payload.size > 0` |
+| `PricedAsk` | Under 4 terms |
+| Share and wrap mints | Under 2 outputs |
+| Oracle rule, policy, guards, yield and curve pricing | Too few terms |
+| `DutchAuctionVault` | `next.tokens.size > 1` |
+| `FillPrimary` | `SELF.tokens.size == 3` |
+| `BondSlot` | `holding` in a sweep: in an auction R5 holds bytes, so reading it as a `Byte` fails |
+
+**Redundant because of Ergo's own rules**
+
+| Rule | Conditions |
+|---|---|
+| A box never holds 0 of a token | `Order`, `PricedOrder`: a principal over 0. Asks: 1 unit left. Offer: `units >= 1`. Share mints: `shares >= 1` |
+| A token is minted under the first input's id | Orders and mints: `SELF.id == INPUTS(0).id` |
+| A token is minted once | Share vaults: `burned < 0` |
+| Heights are never negative | Oracle rule, policy, guards: `created >= 0` |
+| A register has one type | One output in two roles that read R4 or R5 differently: asks, offer (payout and continuation), `FillPrimary` (`index >= 3`) |
+
+**Redundant because another condition says it**
+
+| Contract | Condition | What covers it |
+|---|---|---|
+| Bond | the return is not the settlement | The reserve units would count as returned collateral |
+| Orders | `bond.value >= collateralERG`, `bond.value - fee >= 1000000` | `fee >= 0`, and the value over the collateral is at least the fee |
+| Orders | the lender's box holds 1 unit | 3 are minted and the bond holds 2 |
+| `Order` | `principal.value >= expiryFee` | The value over the fee is at least R4(1), which is not negative |
+| `PricedOrder` | the same, and `borrower(1) >= 0` in a token market | Each covers the other. Removing both fails a spec |
+| `PricedOrder` | `resolved.size` | The terms from 2 on are equal |
+| `PricedOrder` | `payload(0) >= borrower(3)` | The duration is at least one and at most the other |
+| `PricedOrder` | both hashes are 32 bytes | They equal a blake2b256 hash |
+| Asks | `next < have`, `sold >= 1` | Each covers the other. Removing both fails a spec |
+| Offer | terms 11 and 14 and the price in the fee | A reward of 0 is under the 0.002 ERG floor, and the capital check repeats them |
+| Offer | `wholeUnits >= 1` | Between 1 and that many units are bought |
+| Offer | `budget > 0`, `terms(14) > 0`, `minPercent <= 10000`, `left >= 0` | The reward is under the budget and over the fee floor; the price is within the capital; no box holds a negative amount |
+| Offer, `CurveOrder_Pricing` | `points == 0` | No point lies below either |
+| Lot, Dutch vault | `!paysERG` | No token has an empty id. In the vault, an ERG lot without tokens has nothing thin |
+| Mints | `pullFee <= SELF.value` | What is left covers the mint fee |
+| `WrapMint` | the owner's 32 bytes, and the receipt's id and count | A hash equals it. The request is the only input, and its one token goes to the vault |
+| Share vaults | `supply(0) >= 1` | `supply(1)` is at least 1 and no larger |
+| Share vaults | the source's first token is the bond's | It holds that token, and any left in its proceeds would reach an output |
+| Share vaults | `next.value >= SELF.value - pullFee` | It is also at least the source's value over that |
+| Share vaults | a claim's payout is not the vault | R4 cannot be both the vault's id and the bond's asset |
+| Dutch vault | `liquidated` in `sells`, `began >= 1`, the first token is the currency | The state is 0 first; the start is at most 8 blocks old; the tokens are compared whole |
+| Liquidation rules | `erg` beside the box minimum | A bond always holds 0.001 ERG over its reserve, so a debt it does not cover is larger |
+| Oracle rule | `early`, twice | The price is read only before maturity, and from then on the split is entered only with the debt covered |
+| Oracle rule | `ratioBps <= 0`, `borrower(0) > 0` | No collateral is worth less than nothing |
+| Policy, guards | the market is supported | They are compiled for ERG and SigUSD alone |
+| Policy | `maxAge > 100000` | The bond's age is at least it and at most 100000 |
+| Yield asks, curve | `wholeUnits < 1`, `principal > 0` | The price test then fails |
+| Pool guard | the market is not ERG | No token has an empty id |
+| `BondSlot` | `start > 0` | The start is at most 8 blocks old |
+| `SweepSlots` | `erg` for a cash slot | An ERG cash slot holds its slot token alone |
+
+Two conditions first taken for redundant were not. A lend offer that splits its units must check that the seller's payout is not the delivery,
+since a seller can name the mint's script. It must also count its mint terms when it buys shares, which reads none of them.
+
+To repeat this, keep the project's own classes off the main classpath: compiled contracts are cached for the life of a class loader, so
+a second removal in one JVM would test the first one's build.
