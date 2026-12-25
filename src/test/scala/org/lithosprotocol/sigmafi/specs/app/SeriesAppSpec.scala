@@ -2,8 +2,9 @@ package org.lithosprotocol.sigmafi
 package specs.app
 
 import org.ergoplatform.appkit._
+import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.app.Protocol._
-import org.lithosprotocol.sigmafi.mutations.{Token, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
 import org.lithosprotocol.sigmafi.standard._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
@@ -396,6 +397,35 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     }
   }
 
+  /** Reads names as a wallet does: from R4 to R6 of the first output that holds the new token. */
+  for (m <- Market.all) property(s"$m series: every token it issues has an EIP-4 name, description and decimals") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = Scene(m)
+      def named(outputs: Seq[InputUTXO], id: ErgoId): Seq[String] = {
+        val issuing = outputs.find(_.tokens.exists(_.id == id)).get
+        (4 to 6).map(r => StandardMetadata.text(bytesReg(issuing, r).get))
+      }
+      val posted = w.cli(lender(ctx), s.create)
+      val maturity = w.h + 4000L
+      named(posted, posted.head.tokens.head.id) shouldBe Seq(s"ZCS-Series-Slot-$m-$maturity",
+        s"""{"zcs":1,"type":"series slot","market":"$m","maturity":$maturity,"note":"Verify on chain."}""", "0")
+
+      val minted = w.cli(executor(ctx), s"mint-series ${posted.head.id}")
+      val id = posted.head.id
+      named(minted, id) shouldBe StandardMetadata.series(m, w.pool(id).terms)
+      named(minted, id).head shouldBe s"ZCS-Series-$m-$maturity"
+
+      val back = Units.amount(s.raw(5) * 103 / 100, m).split(" ").head
+      val order = w.cli(borrower(ctx), s.order(5, back, if (s.erg) 9 else 600, maturity)).head
+      val lent = w.cli(executor(ctx), s"lend-series $id --order ${order.id}")
+      val bond = named(lent, order.id)
+      bond.head shouldBe s"ZCS-Bond-Unit-${order.id.toString.take(6)}"
+      bond(1) should include(s""""market":"$m"""")
+      bond(2) shouldBe "0"
+    }
+  }
+
   property("a series on rules this client does not know: it mints and is shown, but takes no money and lends none") {
     withCtx { ctx =>
       val w = funded(ctx)
@@ -410,7 +440,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         r.copy(settlement = odd) -> "settlement rule")) withClue(s"$role: ") {
         val posted = w.cli(l, s.create).head
         w.chain.unspent.remove(posted.id.toString)
-        val id = w.cli(l, s"mint-series ${w.seed(posted.toUTXO.withRegNum(6, bytesValue(rules.bytes))).id}")(1).tokens.head.id
+        val id = w.cli(l, s"mint-series ${w.seed(posted.toUTXO.withRegNum(7, bytesValue(hashOf(l.getAddress.getErgoAddress.script) ++ rules.bytes))).id}")(1).tokens.head.id
         w.pool(id).rules.same(rules) shouldBe true
         w.prints(o, s"series $id") should include(s"runs a $role this client does not know")
         w.prints(o, "series") should include(s"runs a $role this client does not know")

@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 9 · 23 December 2026 · Pricing and settlement chosen per series**
+**Revision 10 · 24 December 2026 · First live run, and a name for the slot token**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -16,7 +16,8 @@ the discounted model.
 support and a live test plan. §8.7 describes them and records where they
 differ from the design in §4 and §6. Each series also chooses its pricing and
 settlement rules at the mint (§8.8). All are signed offline in both markets.
-No node has validated them, and no deployment or audit is claimed.
+An ERG series has run from mint to close on mainnet. The mint contract changed
+after that run (§8.7), and no audit is claimed.
 
 The `series-pools` branch of `Sigma-Finance-V2` starts at `master` `17b7079`.
 The two committed `EXP_*` families are engineering baselines and neither is
@@ -28,7 +29,7 @@ Repository links resolve from the `docs` directory of that branch.
 | Fundraising with cash-only reopening | Implemented in `d0e7385` | [Guide](SERIES_POOLS.md) · [Pins](SERIES_POOLS_REFERENCE.md) |
 | Continuous deposits | Implemented in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
-| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
+| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD, ERG run live | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
 | Protected Lithos order | Contract implemented and signed. Filling it needs a block builder | §6.7–6.10, §8.7 |
 | Client batching and auction routing | Proposed integration with `Lithos-Client` at `dc3961771` | §6.1–6.6 |
 | Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
@@ -2309,8 +2310,8 @@ asset lists, metadata, scripts and transaction combinations.
 
 **Product 1.** Items 1, 2 and 5 are done offline in §8.7 and §8.8. In item 3 the bounds
 and early redemption are done. §8.7 shows how to choose a curve for average
-pricing, and each creator picks their own. Item 4 and
-everything on a node are open. No integrated market, hard recovery cap or
+pricing, and each creator picks their own. An ERG series has run live (§8.7).
+Item 4 and a live SigUSD series are open. No integrated market, hard recovery cap or
 periodic cycle is needed for this release.
 
 1. **Contracts.** Move the prototype into a full family with mint, secondary
@@ -2639,11 +2640,34 @@ supply, every mint bound, forged proofs and 30-token lots. A lot with 30
 tokens is 2,928 bytes. The CLI suite runs both markets from mint to close,
 also with each transaction landing three blocks late. The live plan's 65
 transactions are signed in two different orders and return every token, for
-miner fees alone. The full repository run passed 829 tests in 55 suites. A Lithos
+miner fees alone. The full repository run passed 831 tests. A Lithos
 check of 200 loans costs about 73,000 units and
 15,500 bytes, and the fill after it about 24,000 units.
 
-**Not shown.** Nothing has run on a node. The Lithos IDs compiled into the
+**Live run.** `sbt livetest-series` ran its ERG tracks on mainnet on 23 December
+2026, from height 1,944,825 to 1,944,901. Two series went from mint to close and a
+third request was cancelled. Every step passed except the first listing, which
+was launched without the node's API key and did not touch a contract. The test
+now stops before its first step when the node will not answer for its wallet.
+
+**Slot token name.** In that run the slot token had no readable name. Posting a mint
+request issues the token, so wallets take its EIP-4 fields from the request's R4
+to R6, which held the creator's hash, the terms and the rules. The request now
+keeps those three registers for the name:
+
+| Request field | Value |
+|---|---|
+| R4, R5, R6 | The slot token's name, description and decimals |
+| R7 `Coll[Byte]` | Creator script hash, then the policy, pricing and settlement hashes, 128 bytes |
+| R8 `Coll[Long]` | Mint fee, initial ERG reserve, then the 27 to 35 terms |
+| R9 `Coll[Coll[Byte]]` | The series unit's name, description and decimals |
+
+Only the two `ZC_Series_PoolMint` trees changed. The new ones are signed offline
+and have not run on a node. No request in the old layout was open when they
+changed.
+
+**Not shown.** A SigUSD series, a filled protected order and a refresh have not run
+on a node. The Lithos IDs compiled into the
 protected order come from a local export of the mainnet contracts and should
 be checked against the release configuration before use.
 
@@ -2654,7 +2678,7 @@ sbt livetest-series
 
 ### 8.8 Pricing and settlement rules
 
-**Implemented and signed offline. Not run on a node.** A series now chooses
+**Implemented. The default rules have run on a node, in ERG.** A series now chooses
 three expressions at its mint: the collateral policy as before, a pricing rule
 and a settlement rule. Their hashes never change afterwards, so a new rule
 reaches the next series and never a live one.
@@ -2674,7 +2698,7 @@ existing suites check them against models written apart from the contracts.
 
 | Box | Field | Content |
 |---|---|---|
-| Mint request | R6 | Policy, pricing and settlement hashes, 96 bytes |
+| Mint request | R7 | Creator script hash, then policy, pricing and settlement hashes, 128 bytes |
 | Pool | R6 | Policy, slot tree, intent tree, pricing and settlement hashes, 160 bytes |
 | Pool | R5 | The 27 terms, then up to 8 parameters that only the series' rules read |
 | Slot | R7 | Series id, borrower script hash, settlement hash, 96 bytes |
@@ -2752,6 +2776,6 @@ resort opens and ends. `SeriesAppSpec` covers the client's refusals and its use 
 the last resort. The protected order, the live plan and the pins pass on the new
 layout.
 
-**Next.** The live test, `sbt livetest-series`, on a mainnet wallet. It exercises
+**Next.** Repeat the live test with the new mint contract and `--sigusd`. It exercises
 the default rules only. The experimental rules need their own review before
 anyone uses them.

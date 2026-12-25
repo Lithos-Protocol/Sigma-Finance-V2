@@ -303,8 +303,8 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val wallet = funding(ctx, creator, 3, value + 10000000L, w.currency(amount))
     val text = Seq("ZCS-Series", "Series LP", if (w.erg) "9" else "8")
     val request = UTXO(w.c.mint, value + minBox + batchingFee, Token(wallet.id, markers) +: w.currency(amount),
-      Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(w.terms: _*), bytesValue(w.rules().bytes),
-        longsValue(batchingFee, if (w.erg) 0L else w.buffer), textsValue(text: _*)))
+      eip4("ZCS-Series-Slot", "Series slot", "0") ++ Seq(bytesValue(hashOf(lenderTree(ctx)) ++ w.rules().bytes),
+        longsValue(Seq(batchingFee, if (w.erg) 0L else w.buffer) ++ w.terms: _*), textsValue(text: _*)))
     val in = output(accepts(creator, build(ctx, Seq(wallet), Seq(request), creator.getAddress)), 0)
     val initial = w.pool(amount, amount * w.units, id = in.id, marker = wallet.id)
       .setTokens((Seq(Token(in.id, issued - amount * w.units), Token(wallet.id, markers)) ++ w.currency(amount)): _*)

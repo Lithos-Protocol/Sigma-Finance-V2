@@ -128,7 +128,7 @@ class SeriesMintSpec extends SeriesSuite {
           val g = genesis(w)
           val in = inputAt(edit(w.terms) match {
             case t if t.size == w.terms.size => g.input.toUTXO
-            case t => g.input.toUTXO.withRegNum(5, longsValue(t: _*))
+            case t => g.input.toUTXO.withRegNum(8, longsValue(t: _*))
           }, ctx, 0)
           def cancel(by: org.ergoplatform.appkit.ErgoProver) = buildAt(ctx, maturity, Seq(in, funding(ctx, by, 5)),
             Seq(UTXO(contractOf(by), in.value, in.tokens)), by.getAddress)

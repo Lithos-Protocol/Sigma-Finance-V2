@@ -575,16 +575,19 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
 
   private var walletChecked = false
 
-  /** A resumed run must act as the wallet address it started with. */
+  /**
+   * No step runs, not even a listing, until the node answers for its wallet: a launch without the right API key would
+   * otherwise record failures that outlast it. A resumed run must also act as the address it started with.
+   */
   private def sameWallet(): Boolean = walletChecked || {
-    state.address match {
-      case None => walletChecked = true
-      case Some(started) =>
-        Try(session.withStandard(launch, mempool = false)((app, _) => app.myAddress.toString)) match {
-          case Success(now) if now == started => walletChecked = true
-          case Success(now) => say(s"This run started as $started, but the wallet now acts as $now. Pass --address $started.")
-          case Failure(e) => SigmaFiCli.report(e)
-        }
+    Try(session.withStandard(launch, mempool = false)((app, _) => app.myAddress.toString)) match {
+      case Success(now) if state.address.forall(_ == now) => walletChecked = true
+      case Success(now) => state.address.foreach(started =>
+        say(s"This run started as $started, but the wallet now acts as $now. Pass --address $started."))
+      case Failure(e) =>
+        SigmaFiCli.report(e)
+        say("The live test needs the node's wallet, so no step has run. Start it with --api-key <key> (or SIGMAFI_API_KEY), " +
+          "and --wallet-pass <pass> if the wallet is locked.")
     }
     walletChecked
   }
@@ -641,7 +644,7 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
   def shell(): Unit = {
     say(LiveTest.Usage)
     if (state.started) status()
-    else say("Not started. `next` or `auto` runs the read-only listings first, then checks the wallet and asks before " +
+    else say("Not started. `next` or `auto` runs the read-only listings first, then checks the balance and the oracle and asks before " +
       "the first transaction.")
     var open = true
     while (open) {

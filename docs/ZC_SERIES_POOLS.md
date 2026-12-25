@@ -4,8 +4,9 @@ A series is a closed fund with one currency and one maturity. Lenders pool cash,
 ZC Standard orders (or buys live bonds from asks), and holders share what comes back. Its units are fungible and
 transferable.
 
-These are the production candidates for Product 1 of [the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD). They are
-tested offline only: no node has validated them, and there has been no independent audit. Every tree and hash is in
+These are the production candidates for Product 1 of [the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD). An
+ERG series has run from mint to close on mainnet, before the mint contract last changed. SigUSD series are tested
+offline only, and there has been no independent audit. Every tree and hash is in
 [the reference](ZC_SERIES_POOLS_REFERENCE.md); test coverage is in [TESTING.md](../TESTING.md#series-pools).
 
 ## Contracts
@@ -64,6 +65,15 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | 24 | Liquidation charge, of the repayment | 0 to 5,000 bps |
 | 25 | ERG up to which the pool buys ERG with its SigUSD | 0 to 100 ERG; 0 in an ERG series |
 | 26 | Premium over the oracle price it pays for that ERG | 0 to 1,000 bps; 0 in an ERG series |
+
+**Mint request.** Posting it issues the slot token, so its R4 to R6 are that token's name.
+
+| Register | Content |
+|---|---|
+| R4, R5, R6 `Coll[Byte]` | The slot token's EIP-4 name, description and decimals |
+| R7 `Coll[Byte]` | Hashes: creator's script, collateral policy, pricing rule, settlement rule |
+| R8 `Coll[Long]` | Mint fee, ERG reserve (0 in an ERG series), then the terms |
+| R9 `Coll[Coll[Byte]]` | The series unit's EIP-4 name, description and decimals, which the mint copies to its first output |
 
 **Slot.** R7 is the series id, the borrower's script hash and the settlement rule's hash. R8 holds the repayment, price
 paid, fees, auction terms, slope, counted reserve, what the series is owed after a default and what the loan cost, then

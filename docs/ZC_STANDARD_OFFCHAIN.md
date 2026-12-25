@@ -112,8 +112,8 @@ back to where the offer was posted.
 
 ## Token metadata (recommended)
 
-Three kinds of token are issued: **bond units** (3 per fill), **shares** (2N+1 per mint), and **wrap
-receipts** (3 per wrap mint). Offers, asks and lots issue nothing. An offer carries the metadata of
+Five kinds of token are issued: **bond units** (3 per fill), **shares** (2N+1 per mint), **wrap
+receipts** (3 per wrap mint), and a series' **units** and **slot token**. Offers, asks and lots issue nothing. An offer carries the metadata of
 shares it will have minted, and an ask only sells an existing token. One template covers every path.
 Fields the writer cannot know yet are omitted by rule, so any two clients write the same bytes for
 the same token.
@@ -127,6 +127,8 @@ the same token.
 | Lend offer that delivers shares | R8 share metadata | The lender | Shares, without the bond |
 | Mint request from `fractionalize` | R9 share metadata; R4 to R6 a copy of it (registers are dense) | The owner | Shares, with the bond |
 | Mint request an offer delivers a bought unit into | R9 = the offer's R8; R4 to R6 a copy of it | The batcher | Shares, without the bond |
+| Series mint request, the slot token's issuing box | R4 to R6 slot token metadata; R9 series unit metadata | The series' creator | Series slot, series unit |
+| A series mint's `OUTPUTS(0)`, the unit's issuing box | R4 to R6 = the request's R9 (the mint enforces this) | The batcher | As the request |
 | A mint's `OUTPUTS(0)`, the share issuing box | R4 to R6 = the request's R9 (the mint enforces this); R7 to R9 empty | The batcher | As the request |
 
 An offer's metadata is fixed when it is posted, before it knows which bond it will buy, and every
@@ -158,6 +160,8 @@ which is a hash over the request's registers, the name among them.
 | Bond unit | `ZCS-Bond-Unit-3fa2c1` |
 | Shares of that bond, plain, Selective or Dutch | `ZCS-Bond-Shares-3fa2c1` |
 | Shares delivered through an offer | `ZCS-Bond-Shares` |
+| Units of an ERG series maturing at 1944900 | `ZCS-Series-ERG-1944900` |
+| That series' slot token, which marks its loans | `ZCS-Series-Slot-ERG-1944900` |
 
 ### Descriptions
 
@@ -188,6 +192,8 @@ description.
 | Shares, bond known | `{"zcs":1,"type":"shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"note":"Verify on chain."}` |
 | Auction shares, bond known | `{"zcs":1,"type":"auction shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160},"note":"Verify on chain."}` |
 | Selective shares, bond known (279 bytes, the longest) | `{"zcs":1,"type":"selective shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}` |
+| Series unit (`lendFrom` only when lending waits) | `{"zcs":1,"type":"series unit","market":"ERG","maturity":1944900,"cutoff":1944865,"lendFrom":1944840,"note":"Verify on chain."}` |
+| Series slot token | `{"zcs":1,"type":"series slot","market":"ERG","maturity":1944900,"note":"Verify on chain."}` |
 | Shares, bond unknown | `{"zcs":1,"type":"shares","shares":100,"market":"SigUSD","via":"lend offer","note":"Verify on chain."}` |
 | Selective shares, bond unknown | `{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}` |
 
@@ -202,7 +208,7 @@ a trailing point removed, no exponent and no thousands separators. Percentages a
 written without escapes, since every one is ASCII without quotes or backslashes.
 
 Decimals (R6) are `0` for a bond unit, which the order enforces, and `6` for shares (see "Share
-count").
+count"). A series unit has `9` in ERG and `8` in SigUSD, and a slot token `0`.
 
 Descriptions are kept short. The bond's registers already hold every term, and a fill is built by
 batchers, whose block space is limited by size before cost (see "Cost and size" in SigmaBonds.MD). A

@@ -2,11 +2,12 @@
     // Accrual series genesis. Spend at input 0 to mint, no context required.
     // CONST_POOL_GUARD_HASH, CONST_SLOT_HASH, CONST_INTENT_HASH pin the three trees.
     // CONST_REPAYMENT_TOKEN empty for ERG. Otherwise tokens(1) holds all seed capital.
-    // R4 Coll[Byte] creator script hash. R6 Coll[Byte] = expression hashes: collateral policy ++
-    //   pricing rule ++ settlement rule.
-    // R7 Coll[Long] = mint fee, token-market ERG reserve (zero for ERG).
-    // R8 Coll[Coll[Byte]] = EIP-4 name, description, decimals.
-    // R5 Coll[Long] immutable pool terms:
+    // R4 to R6 = the slot token's EIP-4 name, description, decimals. Posting this box issues that token,
+    //   so wallets read its name here. Display only: nothing below reads them.
+    // R7 Coll[Byte] = creator script hash ++ expression hashes: collateral policy ++ pricing rule ++
+    //   settlement rule.
+    // R9 Coll[Coll[Byte]] = the LP token's EIP-4 name, description, decimals.
+    // R8 Coll[Long] = mint fee, token-market ERG reserve (zero for ERG), then the immutable pool terms:
     //  0 base bps, 1 minimum blocks, 2 maturity, 3 fill fee, 4 liquidation reserve,
     //  5 collateral floor bps, 6 deposit cutoff, 7 min fill, 8 max oracle age,
     //  9 kink bps, 10 kink rate, 11 full rate, 12 utilization cap, 13 min deposit,
@@ -33,7 +34,8 @@
     // Deposits stop with at least a quarter of the life still to run: late money shares the losses
     // with little time to earn. Auctions and their fallback last at most 21600 blocks each.
 
-    val creator = SELF.R4[Coll[Byte]].get
+    val hashes = SELF.R7[Coll[Byte]].get
+    val creator = hashes.slice(0, 32)
     val minted = OUTPUTS.fold(0L, { (a: Long, b: Box) =>
         b.tokens.fold(a, { (n: Long, t: (Coll[Byte], Long)) =>
             if (t._1 == SELF.id) n + t._2 else n
@@ -45,11 +47,12 @@
         }
         sigmaProp(owner)
     } else {
-        val terms = SELF.R5[Coll[Long]].get
-        val rules = SELF.R6[Coll[Byte]].get
-        val funding = SELF.R7[Coll[Long]].get
-        val metadata = SELF.R8[Coll[Coll[Byte]]].get
-        val fee = funding(0)
+        val config = SELF.R8[Coll[Long]].get
+        val terms = config.slice(2, config.size)
+        val rules = hashes.slice(32, 128)
+        val metadata = SELF.R9[Coll[Coll[Byte]]].get
+        val fee = config(0)
+        val ergReserve = config(1)
         val paysERG = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
         val seed = if (paysERG) SELF.value - fee - 2000000L else SELF.tokens(1)._2
         val shares = if (paysERG) seed else seed * 1000000L
@@ -77,17 +80,17 @@
             terms(18) >= 1L && terms(18) <= terms(19) && terms(19) <= 21600L &&
             terms(20) >= 1L && terms(20) <= 21600L
         val capital = if (paysERG) {
-            SELF.tokens.size == 1 && funding(1) == 0L && seed >= 100000000L &&
+            SELF.tokens.size == 1 && ergReserve == 0L && seed >= 100000000L &&
             pool.tokens.size == 2 && pool.value == seed + 1000000L
         } else {
             SELF.tokens.size == 2 && SELF.tokens(1)._1 == CONST_REPAYMENT_TOKEN &&
-            seed >= 1000L && funding(1) >= 1000000L && pool.value >= funding(1) &&
-            SELF.value - fee - 1000000L == funding(1) &&
+            seed >= 1000L && ergReserve >= 1000000L && pool.value >= ergReserve &&
+            SELF.value - fee - 1000000L == ergReserve &&
             pool.tokens.size == 3 && pool.tokens(2) == SELF.tokens(1)
         }
         val issuance = INPUTS(0).id == SELF.id && minted == 2000000000000001L &&
-            shares >= 1L && shares <= 1000000000000000L && funding.size == 2 && fee >= 2000000L &&
-            creator.size == 32 && blake2b256(issue.propositionBytes) == creator &&
+            shares >= 1L && shares <= 1000000000000000L && fee >= 2000000L &&
+            hashes.size == 128 && blake2b256(issue.propositionBytes) == creator &&
             issue.value >= 1000000L && issue.tokens == Coll((SELF.id, shares)) &&
             metadata.size == 3 && issue.R4[Coll[Byte]].get == metadata(0) &&
             issue.R5[Coll[Byte]].get == metadata(1) && issue.R6[Coll[Byte]].get == metadata(2)
@@ -95,7 +98,7 @@
             SELF.tokens(0)._1 != CONST_REPAYMENT_TOKEN && pool.tokens(1) == SELF.tokens(0) &&
             blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
             pool.tokens(0) == (SELF.id, reserve) && pool.R4[Coll[Long]].get == Coll(0L, 0L, 0L, 0L, 0L) &&
-            pool.R5[Coll[Long]].get == terms && rules.size == 96 &&
+            pool.R5[Coll[Long]].get == terms &&
             pool.R6[Coll[Byte]].get == rules.slice(0, 32).append(CONST_SLOT_HASH).append(CONST_INTENT_HASH)
                 .append(rules.slice(32, 96)) &&
             pool.R7[Coll[Byte]].isDefined == false

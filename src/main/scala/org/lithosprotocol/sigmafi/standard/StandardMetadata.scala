@@ -113,6 +113,13 @@ object StandardMetadata {
       Seq("note" -> str(Verify))),
     SeriesProtocol.unitDecimals(m).toString)
 
+  /** The token a series marks its loans with: one unit sits beside each, and the pool holds the rest. */
+  def seriesSlot(m: Market, t: SeriesTerms): Seq[String] = Seq(
+    s"ZCS-Series-Slot-${m.name}-${t.maturity}",
+    json(Seq("zcs" -> Version, "type" -> str("series slot"), "market" -> str(m.name), "maturity" -> t.maturity.toString,
+      "note" -> str(Verify))),
+    "0")
+
   /** The metadata as EIP-4 register bytes. */
   def bytes(metadata: Seq[String]): Seq[Array[Byte]] = metadata.map(_.getBytes("UTF-8"))
 

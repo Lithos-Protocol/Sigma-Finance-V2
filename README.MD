@@ -45,7 +45,8 @@ A series is a shared fund that lends at one maturity. Lenders deposit ERG or Sig
 the pool fills standard orders and buys bonds from asks, and holders share what comes back.
 [The guide](./docs/ZC_SERIES_POOLS.md) covers the `ZC_Series_*` contracts, prices, commands and limits, and
 [the reference](./docs/ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The CLI operates them, and
-[a live test](#series-pool-live-test) walks through them. They are tested offline only so far.
+[a live test](#series-pool-live-test) walks through them. An ERG series has run live, before the
+mint contract last changed; SigUSD series are tested offline only.
 
 Each series has its own rate curve, set by `create-series --rates`. A loan pays the average of the curve over the part
 of the pool it uses, so `4:10:50` earns about 7% with 80% lent, not 10%. See

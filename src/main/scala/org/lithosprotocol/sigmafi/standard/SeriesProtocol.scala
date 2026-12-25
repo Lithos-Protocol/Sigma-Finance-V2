@@ -357,15 +357,13 @@ class SeriesProtocol(val contracts: SeriesContracts) {
 
   def asRequest(box: InputUTXO): Option[SeriesRequest] = for {
     m <- marketWhere(box.input.getErgoTree, _.mint)
-    creator <- bytesReg(box, 4) if creator.length == 32
-    terms <- longsReg(box, 5) if terms.length >= TermCount && terms.length <= MaxTerms
-    rules <- bytesReg(box, 6) if rules.length == 96
-    funding <- longsReg(box, 7) if funding.length == 2
-    metadata <- bytesListReg(box, 8) if metadata.size == 3
+    hashes <- bytesReg(box, 7) if hashes.length == RequestHashes
+    config <- longsReg(box, 8) if config.length >= TermCount + 2 && config.length <= MaxTerms + 2
+    metadata <- bytesListReg(box, 9) if metadata.size == 3
     if box.tokens.size == (if (m.token.isEmpty) 1 else 2) && box.tokens.head.amount == Long.MaxValue
     if m.token.forall(id => box.tokens(1).id == id)
-  } yield SeriesRequest(box, m, creator, SeriesTerms(terms.toSeq),
-    SeriesRules(rules.take(32), rules.slice(32, 64), rules.drop(64)), funding(0), funding(1), metadata)
+  } yield SeriesRequest(box, m, hashes.take(32), SeriesTerms(config.toSeq.drop(2)),
+    SeriesRules(hashes.slice(32, 64), hashes.slice(64, 96), hashes.drop(96)), config(0), config(1), metadata)
 
   def asProtected(box: InputUTXO): Option[SeriesProtectedOrder] = for {
     m <- marketWhere(box.input.getErgoTree, _.lithosOrder)
@@ -377,9 +375,10 @@ class SeriesProtocol(val contracts: SeriesContracts) {
   } yield SeriesProtectedOrder(box, m, owner, ids, terms.toSeq, progress.toSeq)
 
   def isSlot(tree: ErgoTree): Boolean = marketWhere(tree, _.slot).isDefined
-  /** Whether `tree` is a series box naming its owner in R4. */
+  def isRequest(tree: ErgoTree): Boolean = marketWhere(tree, _.mint).isDefined
+  /** Whether `tree` is a series box naming its owner in R4. A mint request names its creator first in R7 instead. */
   def namesOwner(tree: ErgoTree): Boolean =
-    Seq[SeriesMarket => Contract](_.mint, _.intent, _.lithosOrder).exists(marketWhere(tree, _).isDefined)
+    Seq[SeriesMarket => Contract](_.intent, _.lithosOrder).exists(marketWhere(tree, _).isDefined)
 
   def nameOf(tree: ErgoTree): Option[String] =
     contracts.entries.find(e => !e.expression && sameTree(tree, e.contract.ergoTree)).map(e => s"ZC_Series_${e.name} ${e.market}")
@@ -389,6 +388,8 @@ object SeriesProtocol {
   val TermCount = 27
   /** With the most parameters a series' own rules may add. */
   val MaxTerms = 35
+  /** A mint request's R7: the creator's script hash, then the hashes of the three rules. */
+  val RequestHashes = 128
   /** A slot's R7: its series' unit id, the borrower's script hash and the settlement rule's hash. */
   val SlotIds = 96
   def borrowerOf(ids: Array[Byte]): Array[Byte] = ids.slice(32, 64)

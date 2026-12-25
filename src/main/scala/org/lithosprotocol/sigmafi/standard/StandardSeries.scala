@@ -138,7 +138,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
 
   /**
    * Post a series for a batcher to mint. The transaction issues the slot token, every unit of which goes into the
-   * request: its id is the id of the transaction's first input. The seed buys the first units, one per nanoERG.
+   * request: its id is the id of the transaction's first input. That makes the request the token's issuing box, so
+   * R4 to R6 name it. The seed buys the first units, one per nanoERG.
    */
   def createSeries(m: Market, seed: Long, terms: SeriesTerms, mintFee: Long, ergReserve: Long): Prepared = {
     if (seed < minimumSeed(m)) fail(s"a $m series starts with at least ${Units.amount(minimumSeed(m), m)}")
@@ -155,8 +156,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val value = addAmount(mintFee, if (m.token.isEmpty) addAmount(seed, 2L * MinBox) else addAmount(ergReserve, MinBox))
     val request = UTXO(series.market(m).mint, value,
       Token(wallet.id, Long.MaxValue) +: m.token.map(Token(_, seed)).toSeq,
-      Seq(bytesValue(hashOf(myTree)), longsValue(terms.values: _*), bytesValue(standardRules(m).bytes),
-        longsValue(mintFee, if (m.token.isEmpty) 0L else ergReserve), textsValue(StandardMetadata.series(m, terms): _*)))
+      StandardMetadata.seriesSlot(m, terms).map(utf8Value) ++ Seq(bytesValue(hashOf(myTree) ++ standardRules(m).bytes),
+        longsValue(Seq(mintFee, if (m.token.isEmpty) 0L else ergReserve) ++ terms.values: _*),
+        textsValue(StandardMetadata.series(m, terms): _*)))
     prepare(s"Create $m series", plan(Seq(wallet), Seq(request), minted = Some(wallet.id)),
       Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet") ++
         m.token.map(_ => s"ERG for loans' boxes, reserves and fees: ${Fmt.erg(ergReserve)}, part of what the units claim").toSeq ++

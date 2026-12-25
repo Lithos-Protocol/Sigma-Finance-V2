@@ -12,7 +12,7 @@ markets share.
 
 | Script | Market | Bytes | blake2b256 | Template hash |
 |---|---|---:|---|---|
-| ZC_Series_PoolMint | ERG | 1740 | `4189e5719fed4d128a4534f327572539d6618a46c43ad8105259bd9f9d3016d8` | `58edbfc33b7f95e939339da01414b638472d1548dc1d648ceb65846fbc57c78d` |
+| ZC_Series_PoolMint | ERG | 1733 | `c620d6e23ecdb7d035b6b7fba2553bb65e2aabe19bd296e3b8845464057cbe80` | `185c237c10362c9c4bd0066464ce9d77a61e336e61546cddf65b7dc14cc7e060` |
 | ZC_Series_PoolGuard | ERG | 786 | `ef6fa2db6047f689d89c0ca60607d506f195c1c802e3edbeda320ffca10b2f80` | `7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0` |
 | ZC_Series_BondSlot | ERG | 1446 | `a9680887a22893659117438989d0af4a9839a3da1ed12805792e07521916b020` | `cd45d1acf3777bf6190c3d4daf5a06070473f7cc54598dabf676664a77f97b4b` |
 | ZC_Series_PoolIntent | ERG | 412 | `e9b32ada29378523ff5e84790be7a1c2ecf324170f84779af8ccb0b7bea8583e` | `7128b11816f311d130c1ae41441af928dad2117009b9db8a4749a5f9561074ba` |
@@ -25,7 +25,7 @@ markets share.
 | ZC_Series_RefillErg | ERG | 391 | `92bb0344b620c881c1fe2d2b9453b322f556867b2c38c6a65d301d6c43673dfd` | - |
 | ZC_Series_CurvePricing | ERG | 368 | `fdf14cf82600f03f94d56cc7b9984d0b470b7cf1c4ad3d7718ac7aedb2d4dc3e` | - |
 | ZC_Series_AuctionSettlement | ERG | 630 | `d7cdb97eeb60eae11b4f38496452e75e658348a250a16bdade831ff9de8e1f46` | - |
-| ZC_Series_PoolMint | SigUSD | 1772 | `94141e173bbeedba1e04e0dd2fa18657a3ae5e7f556b465f87adafdeb3978528` | `58edbfc33b7f95e939339da01414b638472d1548dc1d648ceb65846fbc57c78d` |
+| ZC_Series_PoolMint | SigUSD | 1765 | `92dfad6b9218bcdacf939a90f05930c990bcfab5cdffdf5d4a26340a77c95e92` | `185c237c10362c9c4bd0066464ce9d77a61e336e61546cddf65b7dc14cc7e060` |
 | ZC_Series_PoolGuard | SigUSD | 818 | `243aa4daf9f079890fb1b4311bcf72b2ef11754bb348cb1320ac29c548d9a8c0` | `7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0` |
 | ZC_Series_BondSlot | SigUSD | 1478 | `95f80236e1b57d8704094409863b577ce645212e07ffb7d7d524377dc9a5f675` | `cd45d1acf3777bf6190c3d4daf5a06070473f7cc54598dabf676664a77f97b4b` |
 | ZC_Series_PoolIntent | SigUSD | 444 | `c9e43be39882605c57579677a1d03bf5a082e71f4f3010d5f60569c831f6a903` | `7128b11816f311d130c1ae41441af928dad2117009b9db8a4749a5f9561074ba` |
