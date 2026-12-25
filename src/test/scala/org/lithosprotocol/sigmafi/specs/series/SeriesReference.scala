@@ -40,7 +40,7 @@ object SeriesReference extends ContractSpecBase {
         |
         || Script | Market | Bytes | blake2b256 | Template hash |
         ||---|---|---:|---|---|
-        |""".stripMargin + rows.mkString("", "\n", "\n")
+        |""".stripMargin.replace("\r\n", "\n") + rows.mkString("", "\n", "\n")
     Seq(Pins -> SeriesPins.render(set), Page -> page)
   }
 

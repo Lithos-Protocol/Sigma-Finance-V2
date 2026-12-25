@@ -146,6 +146,32 @@ class SeriesSlotSpec extends SeriesSuite {
       }
     }
 
+    property(s"$kind a cash slot returns only to its own series, which gives up no unit for it, and surplus is paid in the currency") {
+      withCtx { ctx =>
+        val w = World(ctx, kind, _.updated(16, 25000L))
+        val face = if (w.erg) 1000000000L else 1000L
+        val slot = inputAt(w.settled(Cash, face, face), ctx, 2)
+        val t = slot.parseCollReg[Long](4).toArray.toSeq
+        def pool(id: ErgoId = lpId, shares: Long = w.seed * w.units) = w.poolIn(w.pool(state = Seq(1L, t.head, t(1), t(10), t(11)), id = id, shares = shares))
+        def tx(in: InputUTXO, edit: UTXO => UTXO = identity) =
+          w.sweep(in, Seq(slot), Nil, slot.value - w.terms(15), if (w.erg) 0L else face, w.h, editPool = edit)
+        accepts(w.runner, tx(pool()))
+        // The pool is input 0 and the slot input 1, each judged alone.
+        scriptAllows(tx(pool(), u => u.setTokens((u.tokens.head - 1L) +: u.tokens.tail: _*)), 0) shouldBe false
+        scriptAllows(tx(pool()), 1) shouldBe true
+        scriptAllows(tx(pool(id = otherBondAsset)), 1) shouldBe false
+        scriptAllows(tx(pool(shares = issued / 2 + 1L)), 1) shouldBe false
+        scriptAllows(tx(inputAt(pool().toUTXO.setContract(otherTree(ctx)), ctx, 1)), 1) shouldBe false
+        if (!w.erg) {
+          val owed = w.owed(face)
+          val lot = inputAt(w.settled(Auction, face, face / 10, w.h, Seq(Token(collateralToken, 5000L))), ctx, 1)
+          val due = face * 17 / 10 - owed
+          accepts(w.runner, w.sale(lot, w.h + 50, owed, Some(due)))
+          rejectsAtSigning(w.runner, w.sale(lot, w.h + 50, owed, Some(due), editRefund = _.setTokens(Token(collateralToken, due))))
+        }
+      }
+    }
+
     property(s"$kind a defaulted loan from the live bond: the settlement's surplus reaches the borrower") {
       withCtx { ctx =>
         val w = World(ctx, kind)

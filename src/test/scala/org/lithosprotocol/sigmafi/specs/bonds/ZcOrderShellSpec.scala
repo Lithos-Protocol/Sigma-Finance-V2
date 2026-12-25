@@ -188,6 +188,24 @@ class ZcOrderShellSpec extends AnyPropSpec with ZcStandardSpecBase {
       rejectsAtSigning(both.holder, fill(vars(both, yes, never)))
       val stopped = priced(policies(yes.hashedValueBytes, never.hashedValueBytes))
       rejectsAtSigning(stopped.holder, fill(vars(stopped, yes, never)))
+      // Only the committed expressions run: a lender's own would allow anything.
+      rejectsAtSigning(stopped.holder, fill(vars(stopped, yes, yes)))
+      val dear = priced(policies(never.hashedValueBytes, Array.emptyByteArray))
+      rejectsAtSigning(dear.holder, fill(vars(dear, yes, yes)))
+      // The plain order's guard, and the order's own checks beside a guard that allows everything.
+      def guarded(by: Contract) = issued(flow(ctx, kind, guard = by), priced = false)
+      def ran(f: Flow, by: Contract) = f.copy(orderIn = f.orderIn.withCtxVar(1.toByte, liqVar(by)))
+      accepts(stopped.holder, fill(ran(guarded(yes), yes)))
+      rejectsAtSigning(stopped.holder, fill(ran(guarded(never), yes)))
+      rejectsAtSigning(stopped.holder, fill(guarded(yes)))
+      rejectsAtSigning(stopped.holder, fill(ran(guarded(yes), yes), principal = guarded(yes).principal.subValue(1L)))
+      // The quote names the market's own token, and one of it.
+      if (kind == TokenBond) Seq(Nil, Seq(Token(stableToken, 1L)), Seq(Token(SigUSD, 1L), Token(stableToken, 1L))).foreach { quoted =>
+        val f = priced(policies(yes.hashedValueBytes, Array.emptyByteArray))
+        val odd = f.order.withRegNum(5, Protocol.tokensValue(quoted))
+        val g = issued(flow(ctx, kind), priced = true, order = _ => odd)
+        rejectsAtSigning(g.holder, fill(g, bond = g.bond.withRegNum(7, f.order.registers(1))))
+      }
       Seq(policies(yes.hashedValueBytes), policies(yes.hashedValueBytes, Array.emptyByteArray, Array.emptyByteArray)).foreach { regs =>
         val f = priced(regs)
         rejectsAtSigning(f.holder, fill(f))

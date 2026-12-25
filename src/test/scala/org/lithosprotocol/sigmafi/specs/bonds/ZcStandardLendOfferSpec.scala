@@ -366,6 +366,13 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
       def no(why: String, tx: UnsignedTransaction): Unit = withClue(s"$why: ")(ok(tx) shouldBe false)
       val spare = Seq(Token(f.asset, 1L))
       ok(buyTx(l, offer, ask, 1L, price)) shouldBe true
+      // Only the committed policy runs, for a new bond and for one bought: a batcher's own would allow anything.
+      val strict = offerBox(ctx, kind, policy = neverTrue(ctx))
+      no("another policy", buyTx(l, strict, ask, 1L, price))
+      scriptAllows(newBondTx(f, offer), 1) shouldBe true
+      withClue("another policy, new bond: ")(scriptAllows(newBondTx(f, strict), 1) shouldBe false)
+      withClue("a unit of something else: ")(scriptAllows(newBondTx(f, offer, delivery = f.unit.setTokens(Token(collateralToken, 1L)),
+        extra = Seq(funding(ctx, executor(ctx), 9, slack, Seq(Token(collateralToken, 1L))))), 1) shouldBe false)
       no("paid to another script", buyTx(l, offer, ask, 1L, price, payout = pay.setContract(contractOf(executor(ctx)))))
       no("another ask's tag", buyTx(l, offer, ask, 1L, price, payout = pay.withRegNum(4, bytesValue(originOrderId))))
       no("the payout names more units", buyTx(l, offer, ask, 1L, price, payout = pay.withRegNum(5, ErgoValue.of(2L))))

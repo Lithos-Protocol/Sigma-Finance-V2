@@ -317,6 +317,35 @@ class SeriesLithosOrderSpec extends SeriesSuite {
       }
     }
 
+    property(s"$kind an order trusts no lead and no pool but the genuine ones, and is paid to its own owner") {
+      // Each order's script is run alone: a look-alike lead or pool would refuse nothing by itself.
+      run(kind, 0) { (s, _) =>
+        def filled(in: UTXO, o: InputUTXO = s.order()): Boolean = scriptAllows(s.fill(Seq(o), in = inputAt(in, s.ctx, 3, "a3" * 32)), 1)
+        val pool = s.pool.toUTXO
+        filled(pool) shouldBe true
+        filled(pool.setContract(otherTree(s.ctx))) shouldBe false
+        filled(pool.setTokens((Token(lpId, issued / 2 - 1L) +: pool.tokens.tail): _*)) shouldBe false
+        filled(pool.setTokens(pool.tokens.updated(1, Token(otherBondAsset, Long.MaxValue)): _*)) shouldBe false
+        // The output goes to the scene's owner, and this order belongs to somebody else.
+        filled(pool, s.order(by = s.w.runner)) shouldBe false
+      }
+      run(kind, 3) { (s, _) =>
+        val mine = s.order(index = 2)
+        def followed(lead: InputUTXO): Boolean = scriptAllows(s.check(Seq(lead, mine), s.positions), 1)
+        val good = s.order()
+        followed(good) shouldBe true
+        followed(inputAt(good.toUTXO.setContract(otherTree(s.ctx)), s.ctx, 1)) shouldBe false
+        followed(inputAt(good.toUTXO.withRegNum(5, bytesValue(lpId.getBytes ++ otherBondAsset.getBytes)), s.ctx, 1)) shouldBe false
+        followed(s.order(progress = Seq(s.h, 1, 0), last = Array.fill[Byte](32)(1))) shouldBe false
+        followed(s.order(mode = 1L)) shouldBe false
+        def left(edit: UTXO => UTXO): Boolean = scriptAllows(s.check(Seq(good), s.positions, edit = edit), 0)
+        left(identity) shouldBe true
+        left(_.setContract(otherTree(s.ctx))) shouldBe false
+        left(_.withRegNum(7, bytesValue(Array.fill[Byte](32)(127)))) shouldBe false
+        left(u => u.setRegs(u.registers :+ emptyBytes: _*)) shouldBe false
+      }
+    }
+
     property(s"$kind a pool box missing from the parent block cannot fill") {
       run(kind, 3) { (s, u) =>
         val o = s.order()

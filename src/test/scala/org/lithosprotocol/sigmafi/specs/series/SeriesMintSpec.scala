@@ -75,7 +75,11 @@ class SeriesMintSpec extends SeriesSuite {
         rejectsAtSigning(w.runner, g.tx(pool = g.initial.removeToken(g.input.id, 1)))
         rejectsAtSigning(w.runner, g.tx(extra = Seq(UTXO(otherTree(ctx), minBox, Seq(Token(g.input.id, 1))))))
         rejectsAtSigning(w.runner, g.tx(out = g.issue.setContract(otherTree(ctx))))
-        rejectsAtSigning(w.runner, g.tx(out = g.issue.withRegNum(6, emptyBytes)))
+        Seq(4, 5, 6).foreach(r => rejectsAtSigning(w.runner, g.tx(out = g.issue.withRegNum(r, emptyBytes))))
+        // Nothing of the request may stay with whoever mints: a unit of the reserve, a slot token or the seed.
+        rejectsAtSigning(w.runner, g.tx(pool = g.initial.removeToken(g.input.id, 1), extra = Seq(UTXO(otherTree(ctx), minBox, Seq(Token(g.input.id, 1))))))
+        rejectsAtSigning(w.runner, g.tx(pool = g.initial.setTokens(g.initial.tokens.updated(1, g.initial.tokens(1) - 1L): _*)))
+        if (!w.erg) rejectsAtSigning(w.runner, g.tx(pool = g.initial.setTokens(g.initial.tokens.init :+ (g.initial.tokens.last - 1L): _*)))
         Seq(g.initial.subValue(1L), g.initial.withRegNum(4, longsValue(0, 0, 0)),
           g.initial.withRegNum(4, longsValue(0, 0, 0, 0, 1)), g.initial.withRegNum(5, longsValue(w.terms.updated(3, 6000000L): _*)),
           g.initial.withRegNum(6, bytesValue(w.zc.policy.hashedValueBytes)), g.initial.withRegNum(6, bytesValue(w.c.pins(

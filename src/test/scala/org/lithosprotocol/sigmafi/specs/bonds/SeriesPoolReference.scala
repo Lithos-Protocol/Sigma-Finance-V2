@@ -35,7 +35,7 @@ sealed abstract class SeriesPoolExporter(compiler: SeriesPoolCompiler, directory
         |
         || Script | Market | Bytes | Tree or expression hash | Tree template hash |
         ||---|---|---:|---|---|
-        |""".stripMargin)
+        |""".stripMargin.replace("\r\n", "\n"))
     Market.withOracle.foreach { m =>
       val p = compiled(m)
       val ops = if (m == Market.Erg) p.operations else p.operations.dropRight(1)

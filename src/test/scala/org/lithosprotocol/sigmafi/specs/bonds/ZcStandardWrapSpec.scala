@@ -64,6 +64,12 @@ class ZcStandardWrapSpec extends AnyPropSpec with ZcStandardSpecBase {
         w.vault.setTokens(Token(nft, 1L), Token(w.receipt, 2L))).foreach { bad =>
         rejectsAtSigning(executor(ctx), mintTx(ctx, w, vault = bad))
       }
+      Seq(4, 6).foreach(r => rejectsAtSigning(executor(ctx), mintTx(ctx, w, receipt = w.receiptOut.withRegNum(r, bytesValue("x".getBytes("UTF-8"))))))
+      // A fourth receipt, or the owner's own, in the minter's hands could be burned for the token or strand it.
+      def beside(receipt: UTXO, vault: UTXO) = build(ctx, Seq(w.in), Seq(receipt, vault,
+        UTXO(contractOf(executor(ctx)), minBox, Seq(Token(w.receipt, 1L)))), executor(ctx).getAddress, fee = mintFee - minBox)
+      rejectsAtSigning(executor(ctx), beside(w.receiptOut, w.vault))
+      rejectsAtSigning(executor(ctx), beside(w.receiptOut.setTokens(), w.vault))
       // The vault must hold the wrapped token: kept back, it would not be wrapped at all.
       rejectsAtSigning(executor(ctx), build(ctx, Seq(w.in), Seq(w.receiptOut, w.vault.setTokens(Token(w.receipt, 2L)),
         UTXO(contractOf(executor(ctx)), minBox, Seq(Token(nft, 1L)))), executor(ctx).getAddress, fee = mintFee - minBox))
