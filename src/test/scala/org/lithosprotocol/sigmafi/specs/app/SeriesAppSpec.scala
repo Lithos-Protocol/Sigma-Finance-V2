@@ -464,19 +464,19 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       }
       val posted = w.cli(lender(ctx), s.create)
       val maturity = w.h + 4000L
-      named(posted, posted.head.tokens.head.id) shouldBe Seq(s"ZCS-Series-Slot-$m-$maturity",
+      named(posted, posted.head.tokens.head.id) shouldBe Seq("ZC Bond Series Slot",
         s"""{"zcs":1,"type":"series slot","market":"$m","maturity":$maturity,"note":"Verify on chain."}""", "0")
 
       val minted = w.cli(executor(ctx), s"mint-series ${posted.head.id}")
       val id = posted.head.id
       named(minted, id) shouldBe StandardMetadata.series(m, w.pool(id).terms)
-      named(minted, id).head shouldBe s"ZCS-Series-$m-$maturity"
+      named(minted, id).head shouldBe "ZC Bond Series"
 
       val back = Units.amount(s.raw(5) * 103 / 100, m).split(" ").head
       val order = w.cli(borrower(ctx), s.order(5, back, if (s.erg) 9 else 600, maturity)).head
       val lent = w.cli(executor(ctx), s"lend-series $id --order ${order.id}")
       val bond = named(lent, order.id)
-      bond.head shouldBe s"ZCS-Bond-Unit-${order.id.toString.take(6)}"
+      bond.head shouldBe "ZC Bond Unit"
       bond(1) should include(s""""market":"$m"""")
       bond(2) shouldBe "0"
     }
@@ -556,10 +556,14 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       w.seed(slot.box.toUTXO.withRegNum(7, bytesValue(slot.ids.take(64) ++ Array.fill[Byte](32)(7))))
       def held = w.loans(id).head.slot
       if (s.erg) {
-        // All ERG: only the rule may divide it, or time move it on.
+        // All ERG: only the rule may divide it, or time move it on. The spec's chain stamps every output at one height,
+        // which would make this vault as old as the loan, so it is stamped now, as a node wallet does.
+        val vault = w.loans(id).head.state.asInstanceOf[SettledPosition].settlement.box
+        w.chain.unspent.remove(vault.id.toString)
+        w.seed(vault.toUTXO.setCreationHeight(w.now))
         w.no(e, s"pull-slot ${held.box.id}") should include("has not waited long enough")
         w.works.exists(_.startsWith("pull-slot")) shouldBe false
-        w.at(w.now + 21700)
+        w.at(w.now + 2200)
       }
       w.works should contain(s"pull-slot ${held.box.id}")
       w.cli(e, s"pull-slot ${held.box.id}")
@@ -568,7 +572,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       w.no(o, s"buy-slot ${held.box.id}") should include("without it after height")
       w.at(held.auctionEnd.toInt)
       w.no(o, s"buy-slot ${held.box.id}") should include("without it after height")
-      w.at(w.now + 10800)
+      w.at(w.now + 1080)
       // Halfway down from 250% of the repayment, on top of what the lot already holds.
       val price = held.held + held.face * 125 / 100
       held.lastResort(w.now) shouldBe Some(price)

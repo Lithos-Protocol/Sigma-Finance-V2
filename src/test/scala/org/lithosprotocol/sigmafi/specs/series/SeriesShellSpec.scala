@@ -15,7 +15,7 @@ object SeriesShellSpec {
   /** The pool guard from its own source, with an operation in the refresh's place that allows everything. */
   def openGuard(ctx: BlockchainContext, m: Market, open: Contract): Contract = synchronized {
     cache.getOrElseUpdate(m, {
-      val ops = Array.fill(6)(new Array[Byte](32)).updated(4, open.hashedValueBytes).map(Colls.fromArray(_))
+      val ops = Array.fill(7)(new Array[Byte](32)).updated(4, open.hashedValueBytes).map(Colls.fromArray(_))
       Contract.fromErgoContract(ctx.compileContract(ConstantsBuilder.create().item("CONST_REPAYMENT_TOKEN", Colls.fromArray(m.tokenBytes))
         .item("CONST_OP_HASHES", Colls.fromArray(ops)(sigma.collRType(sigma.ByteType))).build(), ScriptGenerator.mkScript("bonds/series/ZC_Series_PoolGuard")))
     })
@@ -186,8 +186,8 @@ class SeriesShellSpec extends SeriesSuite {
 
       val held = face / 2
       val lot = inputAt(w.settled(Auction, face, held, w.h, defaultCollateral), ctx, 1)
-      // Expiry and fallback are over, and so are the 21600 blocks in which the last resort asks for more.
-      def old(kept: Long) = w.sale(lot, w.h + 300 + 21700, kept, rule = None)
+      // Expiry and fallback are over, and so are the 2160 blocks in which the last resort asks for more.
+      def old(kept: Long) = w.sale(lot, w.h + 300 + 2200, kept, rule = None)
       yes("for what it holds", old(held))
       no("for one unit less", old(held - 1L))
     }

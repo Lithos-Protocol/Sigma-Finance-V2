@@ -1,5 +1,5 @@
 {
-    // Accrual series pool: one lending currency, one maturity, one fungible claim. One singleton per LP id.
+    // Accrual series pool: one lending currency, one maturity at a time, one fungible claim. One singleton per LP id.
     // tokens(0) is the LP reserve. tokens(1) is the dedicated slot-token reserve.
     // Only nonzero token-market cash follows, in position 2.
     // R4 Coll[Long] = unswept count, face, principal, slope, reserves. All five are zero together.
@@ -11,7 +11,8 @@
     //   cyclic pins. The creator chose the three expressions, and nothing changes them after the mint.
     //
     // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
-    // CONST_OP_HASHES: expression hashes in order primary, secondary, LP, sweep, refresh, ERG refill.
+    // CONST_OP_HASHES: expression hashes in order primary, secondary, LP, sweep, refresh, ERG refill,
+    //   renewal. Only the renewal may change R5, and it checks every term.
     // Var 0 is the operation. Purchases also run var 1, the collateral policy, and var 8, the pricing rule.
     // All are serialized expressions executed here with the pool as SELF. The policy and the pricing rule
     // can only refuse a purchase: every check of the operation holds beside them. The settlement rule
@@ -20,7 +21,7 @@
     //
     // ASSUMPTIONS
     // Readers verify mint provenance. The mint establishes the token and register shapes.
-    // Both purchase paths wait for the immutable first lending height R5(22). Zero is no wait.
+    // Both purchase paths wait for the first lending height R5(22). Zero is no wait.
     // A slot or intent relying on the pool input MUST run with its corresponding operation.
     // Matching by script here (before reading any partner registers) also fences off unrelated
     // batches. One guard input per market, independent of the chosen operation.
@@ -51,7 +52,7 @@
         next.propositionBytes == SELF.propositionBytes &&
         next.tokens(0)._1 == SELF.tokens(0)._1 &&
         next.value >= 1000000L &&
-        next.R5[Coll[Long]].get == SELF.R5[Coll[Long]].get &&
+        (op == 6 || next.R5[Coll[Long]].get == SELF.R5[Coll[Long]].get) &&
         next.R6[Coll[Byte]].get == pins &&
         next.R7[Coll[Byte]].isDefined == false
     }

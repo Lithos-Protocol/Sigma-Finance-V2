@@ -1,11 +1,12 @@
 # ZC Series pools
 
-A series is a closed fund with one currency and one maturity. Lenders pool cash, the pool lends it to ordinary
+A series is a closed fund with one currency and one maturity at a time. It ends after its maturity, or renews into another cycle. Lenders pool cash, the pool lends it to ordinary
 ZC Standard orders (or buys live bonds from asks), and holders share what comes back. Its units are fungible and
 transferable.
 
 These are the production candidates for Product 1 of [the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD). An
-ERG series has run from mint to close on mainnet, before the mint contract last changed. SigUSD series are tested
+ERG series has run from mint to close on mainnet, before renewal was added. Renewal, early closing and the shorter
+auctions are tested offline only. SigUSD series are tested
 offline only, and there has been no independent audit. Every tree and hash is in
 [the reference](ZC_SERIES_POOLS_REFERENCE.md); test coverage is in [TESTING.md](../TESTING.md#series-pools).
 
@@ -17,13 +18,14 @@ schema for its box.
 | Contract | Role |
 |---|---|
 | `ZC_Series_PoolMint` | The request that starts a series. Anyone mints it for the fee; only its creator cancels it |
-| `ZC_Series_PoolGuard` | The pool box. Runs one of six pinned operations from context variable 0 |
+| `ZC_Series_PoolGuard` | The pool box. Runs one of seven pinned operations from context variable 0 |
 | `ZC_Series_FillPrimary` | Operation 0: fill a standard order |
 | `ZC_Series_BuySecondary` | Operation 1: buy a live bond unit from an ask |
 | `ZC_Series_DepositRedeem` | Operation 2: deposits and redemptions, direct or up to 12 resting orders at once |
 | `ZC_Series_SweepSlots` | Operation 3: return up to 12 finished loans to the pool |
 | `ZC_Series_Refresh` | Operation 4: renew a pool box older than 525,600 blocks for at most 0.01 ERG |
 | `ZC_Series_RefillErg` | Operation 5: sell a SigUSD pool ERG for its SigUSD, or give it ERG |
+| `ZC_Series_Renew` | Operation 6: open a renewing series' withdrawal window, or start its next cycle |
 | `ZC_Series_BondSlot` | One loan in custody. Settles it, auctions collateral, returns the borrower's surplus |
 | `ZC_Series_PoolIntent` | A resting deposit or redemption a batcher fills |
 | `ZC_Series_LithosOrder` | A protected deposit, filled only beside a proof that every loan was live a block before |
@@ -41,7 +43,7 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | Register | Content |
 |---|---|
 | R4 `Coll[Long]` | Loans not swept: count, repayments, prices paid, slopes, counted reserves |
-| R5 `Coll[Long]` | The 27 terms below, then up to 8 parameters for the series' own rules. They never change |
+| R5 `Coll[Long]` | The 30 terms below, then up to 8 parameters for the series' own rules. Only a renewal changes any: 2, 6, 22 and 29 |
 | R6 `Coll[Byte]` | Hashes: collateral policy, slot tree, intent tree, pricing rule, settlement rule |
 
 **Terms.** Rates are simple yields in basis points per 262,800 blocks.
@@ -59,12 +61,15 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | 5, 8 | Collateral floor and oldest oracle price | Oracle age 1 to 100,000 blocks |
 | 7, 13 | Smallest loan and deposit | Positive |
 | 16, 17 | Auction opening and floor, of the repayment | Floor ≤ opening ≤ 1,000,000 bps |
-| 18, 19, 20 | Fall, last block of the floor, fallback to nothing | Fall ≤ expiry ≤ 21,600; fallback ≤ 21,600 |
+| 18, 19, 20 | Fall, last block of the floor, fallback to nothing | Fall ≤ expiry; expiry and fallback together ≤ 2,160 |
 | 21 | Most collateral tokens | 1 to 30 |
 | 23 | Fixed charge per loan, in the lending currency | 0 to 10^12 raw units |
 | 24 | Liquidation charge, of the repayment | 0 to 5,000 bps |
 | 25 | ERG up to which the pool buys ERG with its SigUSD | 0 to 100 ERG; 0 in an ERG series |
 | 26 | Premium over the oracle price it pays for that ERG | 0 to 1,000 bps; 0 in an ERG series |
+| 27 | Cycle length `L` | 0 for a series that closes, else at most `4 × (M - K)`, and at least `(M - K) + 2W + 1,440 + expiry + fallback + 720` |
+| 28 | Withdrawal window `W` | At least 720 blocks; 0 without cycles |
+| 29 | End of the open window | 0 at the mint and while the series runs |
 
 **Mint request.** Posting it issues the slot token, so its R4 to R6 are that token's name.
 
@@ -103,6 +108,40 @@ spent. The rest goes to the borrower in
 one output tagged with the slot's box id. A lot already in the lending currency is split as soon as it is
 pulled: all ERG in an ERG series, or in a SigUSD series only SigUSD, with at most 0.01 ERG beside it that goes to the series.
 Anything else is auctioned.
+
+## Series that renew
+
+A series minted with a cycle length keeps one unit token and runs again after each maturity.
+
+1. **Loans end.** Each is repaid or sold and swept. Holders may redeem from `M`, as in any series.
+2. **The window opens.** With no loan left, anyone runs `ZC_Series_Renew`. Term 29 becomes the height the window ends: `W`
+   blocks after the transaction, or up to 8 more so that a signed one can land later.
+3. **The next cycle starts.** From that height anyone runs it again. `M` and `K` move by the fewest whole cycles that leave
+   `W` blocks before the new `K`, and terms 22 and 29 return to 0. The contract works the dates out, so nobody chooses them.
+
+Each step pays its sender at most the sweep fee. Units, slot tokens, rules and all other terms stay the same. A pool with less
+cash than its smallest loan does not renew, and its holders redeem.
+
+**How long money is held.** Someone who stays is in for one more cycle. The bounds on `L` leave room for the slowest default:
+a bond's own 1,440-block auction, then the series' auction, with a day to spare. If nobody settles the loans or renews in
+time, a cycle can be skipped. The longest lock is then `L + (M - K) + W`.
+
+**Rules for clients and batchers**
+
+- Pull, sweep, fill waiting redemptions, then open the window. When it ends, fill waiting redemptions again, start the next
+  cycle, fill deposits, then lend. **The contract cannot see a resting redemption**, so never start a cycle past one that
+  can be filled.
+- A resting deposit must expire at or before the current `K`. A later one could fill in a cycle its owner did not choose.
+- To check a renewed pool against its mint request, compare every term except 2, 6, 22 and 29. The pool contract vouches
+  for those. A series with no cycle length must match in full.
+- Always show the next date to leave, what happens if the holder does nothing, and the longest lock.
+- The unit's description gives the cycle length as `"renews"` and no dates, since they change.
+
+## Closing early
+
+Whoever holds **every** unit may end a series at any height while no loan is out (`close-series`). It burns all units and slot
+tokens and pays out everything in the pool. It must be a direct withdrawal: a resting redemption still waits for `M`. Any
+other holder, even of one unit, makes closing wait for maturity.
 
 ## Choosing the rate curve
 
@@ -144,15 +183,18 @@ pull-slot <slot id>                        after a liquidation
 buy-slot <slot id>                         buy the collateral at auction
 refill-series <series id>                  sell a SigUSD series the ERG its loans need
 redeem-series <series id>                  from maturity
+renew-series <series id>                   open a renewing series' window, or start its next cycle
+close-series <series id>                   end it early, holding every unit
 ```
 
-`help` lists every option. The rates, collateral floor and auction prices have no defaults: the person creating the
-series must choose them. `batch --run` does series work too: mints, fills, sweeps, pulls, resting orders, refunds and
+`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates, collateral floor and auction prices have no defaults: the person creating the
+series must choose them. `batch --run` does series work too: mints, fills, sweeps, pulls, renewals, resting orders, refunds and
 refreshes. It sweeps before it fills deposits. Refills trade the batcher's own ERG, so it lists
 them but runs them only with `--refill`.
 
 The client also refuses some things the contracts allow:
 
+- Starting a cycle while a resting redemption can be filled, and a resting deposit that outlives the cutoff.
 - A deposit while a liquidated loan is unswept, unless `--allow-unswept` is given. That loan still counts in full, so
   the depositor could pay for a loss.
 - Redeeming before every loan is swept, unless `--early` is given. That gives up a share of what is still out.
@@ -186,6 +228,12 @@ The client also refuses some things the contracts allow:
 - **A bond settles by its own rule first.** The rule pays the series 105% and returns the rest to the borrower, so most
   lots reach the slot as currency. Collateral that needs a buyer is offered for 1,440 blocks from maturity before it can
   reach the slot, which then auctions it again.
+- **A slow default holds the pool for days.** At the defaults the series' own auction falls to its floor in 360 blocks and to
+  nothing in 360 more. With the bond's 1,440 that is about three days, and at most five. A lot may sell for less than it
+  would in a longer auction when few buyers are watching.
+- **A cash lot can be sent through the auction.** Whoever settles a bond chooses its vault's stamp, so they can make it look
+  over 2,160 blocks old. The lot then enters the auction state, where the default rule still only divides it, at once.
+  `batch` does that step, although it pays nothing until the sweep.
 - **Keep the auction floor under 105%.** After the bond's own rule, a lot is rarely worth more than that. With a higher floor it
   waits for the fallback, and the final sweep waits with it. The client notes this when a series is created.
 - **A bought bond needs at least the series' own liquidation reserve** (term 4). The reserve pays whoever liquidates. It is
@@ -210,7 +258,7 @@ A series fixes three expressions when it is created, and nothing changes them la
 are the same in every series.
 
 **Last resort.** If the settlement rule never sells a lot, anyone can buy it without the rule once the auction's expiry and
-fallback have passed. They pay the currency in it plus an extra that falls from the opening price to nothing over 21,600
+fallback have passed. They pay the currency in it plus an extra that falls from the opening price to nothing over 2,160
 blocks. The borrower gets nothing on this path. `buy-slot` uses it only when it does not know the series' rule.
 
 `EXP_Series_FlatRatePricing` and `EXP_Series_OracleSettlement` are experiments that show other rules work. The client does not

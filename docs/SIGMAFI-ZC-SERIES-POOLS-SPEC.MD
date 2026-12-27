@@ -90,7 +90,8 @@ a late lender is the next series.
 | Opening window | Agreed | An immutable first lending height `H`. Zero means immediate lending, otherwise `mint height < H < K` |
 | Earlier deposit cutoff | Agreed | `K` is at least a quarter of the series' life before `M` (§8.7). Return falls quickly for late entrants (§4.8) |
 | Redemption while slots remain | Agreed | From `M`, a holder may take their share of current cash and give up the unswept claims. One stuck slot then cannot block everyone |
-| Auction length limits | Agreed | Expiry and fallback are each at most 21,600 blocks (§8.7) |
+| Auction length limits | Agreed | Expiry and fallback together are at most 2,160 blocks (§8.9) |
+| Renewal and early closing | Agreed | A pool may renew after a withdrawal window, and its only holder may close it early (§8.9) |
 | ERG refill for SigUSD pools | Agreed | The pool buys ERG with its SigUSD, and anyone may give it ERG (§8.7) |
 | Few templates per maturity | Agreed | One or two standard term sets per date, so liquidity is not split |
 | Loan size cap | Not included | Any loan the pool can fund and price is allowed. Revisit only on evidence, perhaps through pricing |
@@ -2602,7 +2603,7 @@ promises only what that rule does (§8.8).
 **Values chosen during implementation.** Kirat confirmed the cutoff and auction
 limits on 23 December 2026. The rest are open to change. `K` is at least 30 blocks, the shortest
 loan and a quarter of the series' life before `M`. The auction's expiry and
-its fallback are each at most 21,600 blocks. The three fees are 0.002 to 1 ERG
+its fallback are each at most 21,600 blocks (2,160 together since 27 December 2026, §8.9). The three fees are 0.002 to 1 ERG
 each, the liquidation reserve is 0.005 to 1 ERG (Kirat, 24 December 2026), and the liquidation charge is at most 50%. Client defaults are an 80%
 kink, a 95% cap, a cutoff halfway to `M`, a 5% liquidation charge, a 1 ERG
 target with a 2% refill premium, and an
@@ -2814,3 +2815,29 @@ layout.
 **Next.** Repeat the live test with the new mint contract and `--sigusd`. It exercises
 the default rules only. The experimental rules need their own review before
 anyone uses them.
+
+### 8.9 Renewal, early closing and shorter auctions
+
+**Implemented on 27 December 2026, tested offline only.** This section replaces what §8.7 and §8.8 say about the
+number of terms and the auction limits. [The guide](ZC_SERIES_POOLS.md#series-that-renew) has the rules for clients.
+
+| Item | Now |
+|---|---|
+| Terms | 30. The new ones are 27 cycle length, 28 withdrawal window and 29 window end |
+| Parameters of a series' own rules | From R5(30), still at most 8, so 38 values in all. In the mint request's R8, 32 to 40 |
+| Slot R8 | Same layout. Its parameters are now copied from R5(30) on |
+| Pool guard | A seventh operation, `ZC_Series_Renew`. R5 may change in that one alone |
+| Auction and fallback | At most 2,160 blocks together. Client defaults 360 to fall, no hold, 360 to nothing |
+| Slot's last resort, and a cash lot's wait for the auction state | 2,160 blocks each |
+| Terminal redemption | Also before `M`, when it is direct, burns every unit and no loan is out |
+
+**Trees.** 16 series trees changed and two are new. `SweepSlots`, `Refresh`, `RefillErg`, `CurvePricing` and
+`AuctionSettlement` kept theirs, and so did every ZC Standard tree.
+
+**Window end.** The transaction's builder names it, from `W` to `W + 8` blocks after the block that includes it. Requiring
+exactly `W` would refuse any transaction mined later than the height it was signed for.
+
+**Vault stamps.** A cash lot may enter the auction state once its vault is 2,160 blocks old. Whoever settles the bond sets that
+stamp, and it may be as old as the bond. So this wait does not bind for a loan older than that, as was already true
+of 21,600 blocks for a loan of 30 days. The default rule divides such a lot at any height, so only time is lost. The client's
+batcher takes the extra step.

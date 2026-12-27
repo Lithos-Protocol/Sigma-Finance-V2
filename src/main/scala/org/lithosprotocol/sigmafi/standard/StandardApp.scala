@@ -140,12 +140,13 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       .flatMap(j => Try(NodeJson.box(j)).toOption)
     (outputs.lift(0), outputs.lift(1).flatMap(protocol.asBond)) match {
       case (Some(issuing), Some(first)) =>
-        val expected = StandardMetadata.bond(StandardMetadata.BondFacts.of(first, protocol.ruleOf(first.liqHash)))
+        val facts = StandardMetadata.BondFacts.of(first, protocol.ruleOf(first.liqHash))
+        val expected = StandardMetadata.bond(facts)
         val inputIds = fill.toSeq.flatMap(_.hcursor.downField("inputs").focus.flatMap(_.asArray).getOrElse(Vector.empty))
           .flatMap(_.hcursor.downField("boxId").as[String].toOption).toSet
         val taggedDelivery = issuing.registers.size == 4 && bytesReg(issuing, 7)
           .exists(tag => tag.length == 32 && inputIds.contains(Base16.encode(tag)))
-        metadataIssues(issuing, expected, Seq(expected)) ++
+        metadataIssues(issuing, expected, Seq(expected, StandardMetadata.oldBond(facts))) ++
           (if (!protocol.isShareMint(issuing.input.getErgoTree) && issuing.registers.size > 3 && !taggedDelivery)
             Seq("its issuing box sets R7 to R9, which zcs1 leaves empty") else Seq.empty)
       case _ => Seq("cannot read the fill that minted it")

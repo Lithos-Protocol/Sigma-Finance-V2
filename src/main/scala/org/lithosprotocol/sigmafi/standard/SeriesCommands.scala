@@ -11,7 +11,7 @@ object SeriesCommands {
 
   val Commands: Set[String] = Set("series", "create-series", "mint-series", "cancel-series", "deposit-series",
     "redeem-series", "lend-series", "sweep-series", "fill-series-orders", "cancel-series-order", "refund-series-order",
-    "pull-slot", "buy-slot", "refill-series")
+    "pull-slot", "buy-slot", "refill-series", "renew-series", "close-series")
 
   val Usage: String =
     s"""  Series pools (shared funds that lend at one maturity; docs/ZC_SERIES_POOLS.md). A series is named by the token
@@ -24,12 +24,17 @@ object SeriesCommands {
        |               [--min-blocks <n>] [--min-loan <amount>] [--min-deposit <amount>] [--max-tokens <n>]
        |               [--oracle-age <blocks>] [--loan-charge <amount>] [--liquidation-charge <percent>]
        |               [--auction-length <blocks>] [--auction-expiry <blocks>] [--auction-fallback <blocks>]
+       |               [--renews <blocks> [--window <blocks>]]
        |               [--fee-reserve <ERG>] [--fill-fee <ERG>] [--pull-fee <ERG>] [--sweep-fee <ERG>]
        |               [--mint-fee <ERG>] [--erg-reserve <ERG>] [--erg-target <ERG>] [--refill-premium <percent>] (SigUSD)
        |      --rates is the curve of simple yields per 262800 blocks: with nothing lent, at the --kink (default 80%
        |      lent) and with all of it lent. A loan pays the curve's average over the part it uses, so 4:10:50 earns 7%
        |      on 80% lent; the summary prints yours. --cap (default 95%) stops lending above that. Deposits stop at --cutoff
        |      (default halfway to maturity). --lend-from opens it to deposits first and to loans at that height.
+       |      --renews makes a series that starts again: every cycle is that many blocks long. Once the loans of one are
+       |      settled, holders can leave for at least --window blocks (default 2160, about three days, at least 720), and whoever
+       |      stays is in for the next. Without it the series ends after its maturity. The cutoff's distance to maturity stays
+       |      the same in every cycle; by default it is half a cycle, or halfway to the first maturity if that is nearer.
        |      Prices are yours to choose; everything else has a default, and none of it can change after the mint.
        |      A liquidated loan's collateral is auctioned from --auction-opening percent of its repayment; the borrower
        |      gets back what is over the repayment, --liquidation-charge (default 5%) and --fee-reserve (default 0.05
@@ -37,6 +42,8 @@ object SeriesCommands {
        |      collateral floor, or the first buyer takes that surplus instead of the borrower. Keep --auction-floor under
        |      105%: a bond pays the series 105% and returns the rest, so a lot is rarely worth more. A default already
        |      in the lending currency (with at most 0.01 ERG beside SigUSD) is not auctioned.
+       |      The auction falls to its floor over --auction-length (default 360), holds until --auction-expiry (default the
+       |      same), then falls to nothing over --auction-fallback (default 360). It lasts at most 2160 blocks in all.
        |      --erg-reserve (default 1 ERG) is what a SigUSD series pays its loans' boxes, reserves and fees from.
        |      It buys more from anyone while it holds under --erg-target (default the same), at the oracle price plus
        |      --refill-premium (default 2%); --erg-target 0 turns that off.
@@ -53,6 +60,9 @@ object SeriesCommands {
        |  redeem-series <series id> [--units <n>] [--early] [--queue [--min <amount>] [--batcher-fee <ERG>] [--expires-in <blocks>]]
        |      from maturity: burns units (default: all you hold) for their part of the cash. Before every loan is swept
        |      that needs --early, and gives up the loans still out to the holders who stay.
+       |  close-series <series id>           end a series at any height: only for whoever holds every unit, with no loan out
+       |  renew-series <series id>           anyone: open a renewing series' withdrawal window once its loans are settled, or
+       |                                     start its next cycle once the window has ended; keeps at most the sweep fee
        |  cancel-series-order <order box id>
        |  refund-series-order <order box id> anyone, after expiry; keeps its fee
        |  lend-series <series id> (--order <order box id> | --ask <ask box id>)
@@ -91,6 +101,8 @@ object SeriesCommands {
     case "refund-series-order" => app.submit(app.refundSeriesOrder(one(a, "order box id")))
     case "refill-series" =>
       app.submit(app.refillSeries(one(a, "series id"), a.opt("amount").map(parseErg), a.flag("gift")))
+    case "renew-series" => app.submit(app.renewSeries(one(a, "series id")))
+    case "close-series" => app.submit(app.closeSeries(one(a, "series id")))
     case "pull-slot" => app.submit(app.pullSlot(one(a, "slot box id")))
     case "buy-slot" => app.submit(app.buySlot(one(a, "slot box id")))
   }
@@ -111,7 +123,8 @@ object SeriesCommands {
     val m = ExchangeCommands.market(a)
     app.series.market(m) // Refuses a market without an oracle.
     val now = app.height.toLong
-    val maturity = schedule(a, app.height) match {
+    // --window is the withdrawal window here, not an order's range of maturities.
+    val maturity = schedule(a.copy(options = a.options - "window"), app.height) match {
       case FixedMaturity(h) => if (a.flag("exact-maturity")) h else StandardProtocol.snapMaturity(h, now)
       case _ => throw CliError("a series has one fixed maturity: give --maturity or --term")
     }
@@ -119,23 +132,27 @@ object SeriesCommands {
     if (rates.size != 3) throw CliError("--rates takes three yields: nothing lent, at the kink, and all lent, such as 4:10:50")
     val fees = Seq("fill-fee", "pull-fee", "sweep-fee").map(erg(a, _, "0.005"))
     def amount(key: String, default: Long): Long = a.opt(key).map(Units.parse(_, m, s"--$key")).getOrElse(default)
-    val fall = blocks(a, "auction-length", 720L)
+    val fall = blocks(a, "auction-length", 360L)
+    val cycle = a.opt("renews").map(parseLong(_, "--renews")).getOrElse(0L)
+    if (cycle == 0L && a.opt("window").isDefined) throw CliError("--window is for a series that renews: add --renews <blocks>")
+    val life = if (cycle > 0L) math.min(cycle, maturity - now) else maturity - now
     val unit = if (m.token.isEmpty) 100000000L else 100L
     val terms = SeriesTerms(Seq(
       rates.head, blocks(a, "min-blocks", 720L), maturity, fees.head, erg(a, "fee-reserve", "0.05"),
       price(a, "collateral-floor", "the least collateral a loan starts with"),
-      blocks(a, "cutoff", now + (maturity - now) / 2L), amount("min-loan", unit), blocks(a, "oracle-age", 30L),
+      blocks(a, "cutoff", if (cycle > 0L) maturity - life / 2L else now + life / 2L), amount("min-loan", unit), blocks(a, "oracle-age", 30L),
       bps(a, "kink").getOrElse(8000L), rates(1), rates(2), bps(a, "cap").getOrElse(9500L), amount("min-deposit", unit),
       fees(1), fees(2), price(a, "auction-opening", "where a liquidated loan's collateral starts selling"),
       price(a, "auction-floor", "the least it holds at before the fallback"), fall,
-      math.max(fall, blocks(a, "auction-expiry", 2160L)), blocks(a, "auction-fallback", 5040L), blocks(a, "max-tokens", 10L),
+      math.max(fall, blocks(a, "auction-expiry", 360L)), blocks(a, "auction-fallback", 360L), blocks(a, "max-tokens", 10L),
       a.opt("lend-from").map(parseLong(_, "--lend-from")).getOrElse(0L),
       a.opt("loan-charge").map(s => if (Try(BigDecimal(s)).toOption.exists(_.signum == 0)) 0L else Units.parse(s, m, "--loan-charge"))
         .getOrElse(0L),
       bps(a, "liquidation-charge").getOrElse(500L),
       if (m.token.isEmpty) 0L else a.opt("erg-target").map(s => if (Try(BigDecimal(s)).toOption.exists(_.signum == 0)) 0L else parseErg(s))
         .getOrElse(erg(a, "erg-reserve", "1")),
-      if (m.token.isEmpty) 0L else bps(a, "refill-premium").getOrElse(200L)))
+      if (m.token.isEmpty) 0L else bps(a, "refill-premium").getOrElse(200L),
+      cycle, if (cycle > 0L) blocks(a, "window", SeriesProtocol.DefaultWindow) else 0L, 0L))
     if (m.token.isEmpty) Seq("erg-reserve", "erg-target", "refill-premium").find(a.opt(_).isDefined).foreach(k => throw CliError(s"--$k is for a SigUSD series: an ERG one pays its costs from its cash"))
     app.submit(app.createSeries(m, Units.parse(a.need("capital"), m, "--capital"), terms, erg(a, "mint-fee", "0.005"),
       if (m.token.isEmpty) 0L else erg(a, "erg-reserve", "1")))
@@ -159,7 +176,8 @@ object SeriesCommands {
         throw CliError("--min and the fees are for a resting deposit: add --queue or --protected")
       app.submit(app.depositSeries(id, amount, a.flag("allow-unswept")))
     } else {
-      val expiry = app.height + blocks(a, "expires-in", StandardCommands.DefaultExpiry)
+      val expiry = a.opt("expires-in").map(s => app.height + parseLong(s, "--expires-in"))
+        .getOrElse(math.min(app.height + StandardCommands.DefaultExpiry, p.terms.cutoff))
       if (a.flag("protected")) app.submit(app.queueProtected(id, amount, units(a, "min", p.market), erg(a, "batcher-fee", "0.01"),
         erg(a, "refund-fee", "0.002"), expiry, a.flag("lithos-only")))
       else app.submit(app.queueDeposit(id, amount, units(a, "min", p.market), erg(a, "batcher-fee", "0.005"), expiry, a.flag("allow-unswept")))
@@ -176,7 +194,7 @@ object SeriesCommands {
     } else {
       // Redemptions open at maturity and wait for sweeps, so by default the order rests well past both.
       val expiry = a.opt("expires-in").map(s => app.height + parseLong(s, "--expires-in"))
-        .getOrElse(math.max(app.height.toLong, p.terms.maturity) + p.terms.expiry + p.terms.fallback + StandardCommands.DefaultExpiry)
+        .getOrElse(math.max(app.height.toLong, p.terms.maturity) + StandardProtocol.AuctionBlocks + p.terms.expiry + p.terms.fallback + StandardCommands.DefaultExpiry)
       app.submit(app.queueRedemption(id, n, a.opt("min").map(Units.parse(_, p.market, "--min")), a.flag("early"),
         erg(a, "batcher-fee", "0.005"), expiry))
     }
@@ -189,10 +207,14 @@ object SeriesCommands {
     val t = p.terms
     val now = app.height.toLong
     val at = math.min(now, t.maturity)
-    val phase = if (now >= t.maturity) (if (p.empty) "matured: every loan is swept, redeem in full" else s"matured: ${p.count} loan(s) to sweep")
+    val phase = if (now >= t.maturity) (if (p.empty) "matured: every loan is swept, redeem in full" + (
+        if (!t.renews) "" else if (p.cash < t.minLoan) "; it holds too little to renew"
+        else if (t.windowEnd == 0L) "; its withdrawal window can open (renew-series)"
+        else if (now < t.windowEnd) s" until ${t.windowEnd}, when its next cycle can start" else ". Its next cycle can start now (renew-series)")
+      else s"matured: ${p.count} loan(s) to sweep")
       else if (now < t.lendFrom) s"collecting deposits, lends from ${t.lendFrom}"
       else if (now < t.cutoff) s"open to deposits until ${t.cutoff}" else "closed to deposits"
-    Seq(s"${p.lpId}  $m, matures at ${t.maturity}; $phase",
+    Seq(s"${p.lpId}  $m, matures at ${t.maturity}${if (t.renews) s" and renews every ${t.cycle} blocks" else ""}; $phase",
       s"    ${Units.amount(p.cash, m)} cash" + (if (p.erg) "" else s" and ${Fmt.erg(p.ergReserve)}") +
         s"; ${p.count} loan(s): ${Units.amount(p.principal, m)} lent for ${Units.amount(p.face, m)}; ${Units.percent(p.utilizationBps)} lent",
       s"    ${SeriesProtocol.formatUnits(p.supply, m)} units worth ${Units.amount(p.value(at), m)}" +

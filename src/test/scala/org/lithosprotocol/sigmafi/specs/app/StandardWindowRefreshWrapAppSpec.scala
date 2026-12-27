@@ -168,7 +168,7 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       w.run(l, command(w, l, s"wrap $nft --refresh-reserve 0.02"))
       val request = w.app(e).wrapRequests().loneElement
       request.wrapped shouldBe Token(nft, 1L)
-      StandardMetadata.text(request.metadata.head) shouldBe s"ZCS-Wrap-${StandardMetadata.id6(nft)}"
+      StandardMetadata.text(request.metadata.head) shouldBe "SigmaFi Wrap Receipt"
       w.app(e).batchScan().work.map(_.command) should contain(s"mint-wrap ${request.box.id}")
       val minted = w.run(e, w.app(e).mintWrap(request.box.id.toString))
       minted.getSignedInputs.size shouldBe 1

@@ -12,7 +12,7 @@ import scala.util.Try
 
 /** The series live test, offline: its shape, then every step run and signed over the in-memory chain, in order. */
 class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
-  private val script = new SeriesLivePlan(sigUsd = true)
+  private val script = new SeriesLivePlan(sigUsd = true, renew = true)
   private val plan = script.steps
   private val byId = plan.map(s => s.id -> s).toMap
   private def deps(s: Step): Seq[String] = if (s.last) plan.filterNot(_.last).map(_.id) else (s.after ++ s.settled).distinct
@@ -39,7 +39,7 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       }
     }
     // One pool transaction at a time: any two that move the same pool are ordered.
-    for (name <- Seq("poolP", "poolQ", "poolU")) {
+    for (name <- Seq("poolP", "poolQ", "poolU", "poolN")) {
       val moves = plan.filter(_.binds.exists(_.name == name))
       for (a <- moves; b <- moves if a.id < b.id) withClue(s"$name by ${a.id} and ${b.id}: ")(
         (closures(a.id)(b.id) || closures(b.id)(a.id)) shouldBe true)
@@ -50,14 +50,14 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
     // A bond offers its collateral for two days before a slot can, so no slot auction fits in the live test.
     (SeriesCommands.Commands -- run(plan)) shouldBe Set("buy-slot")
     // Only a SigUSD series needs refilling.
-    (SeriesCommands.Commands -- run(without)) shouldBe Set("refill-series", "buy-slot")
+    (SeriesCommands.Commands -- run(without)) shouldBe Set("refill-series", "buy-slot", "renew-series")
   }
 
-  for (dollars <- Seq(false, true); reversed <- Seq(false, true)) {
-    val script = new SeriesLivePlan(dollars)
+  for ((dollars, renew) <- Seq((false, false), (true, false), (false, true)); reversed <- Seq(false, true)) {
+    val script = new SeriesLivePlan(dollars, renew)
     val plan = script.steps
     property("every step runs: signed, checked, refused or listed as planned, and nothing is left at the end" +
-      (if (dollars) ", with the SigUSD track" else "") +
+      (if (dollars) ", with the SigUSD track" else "") + (if (renew) ", with the renewing track" else "") +
       (if (reversed) " (independent steps in the opposite order)" else "")) {
       withCtx { ctx =>
         val w = new SeriesWorld(ctx)
@@ -90,8 +90,9 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         while (done.size < plan.size) {
           order.find(s => !done(s.id) && ready(s) && open(s)) match {
             case None =>
-              w.now should be < heights("M") + 100
-              w.at(w.now + 1)
+              w.now should be < heights.values.max + 100
+              // Once the short series are over, only the renewing one waits, and only for its named heights.
+              w.at(if (w.now < heights("M") + 30) w.now + 1 else heights.values.filter(_ > w.now).reduceOption(_ min _).getOrElse(w.now + 1))
             case Some(s) => withClue(s"${s.id} at ${w.now}, M ${heights("M")}: ") {
               val line = LivePlan.fill(s.command, state.vars).right.get
               val expect = s.expect.map(LivePlan.fill(_, state.vars).right.get)
@@ -122,7 +123,7 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
   }
 
   property("the command that starts it picks the plan, and an unknown track of variables is refused") {
-    script.setupVars.toSet shouldBe Set("token", "T0", "L", "K", "M")
+    script.setupVars.toSet shouldBe Set("token", "T0", "L", "K", "M", "NK", "NM", "NE")
     LivePlan.setupVars shouldBe LivePlan.SetupVars
     Try(new SeriesLivePlan(false).briefing(40, 75)).isSuccess shouldBe true
   }

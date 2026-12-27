@@ -39,7 +39,7 @@ class SeriesMintSpec extends SeriesSuite {
         pins(c.lithosOrder, SeriesContracts.Lithos.gate.hashedPropBytes)
         val ops = c.guard.ergoTree.constants.find(_.tpe == sigma.ast.SCollection(SByteArray)).get
           .value.asInstanceOf[Coll[Coll[Byte]]].toArray.toSeq.map(_.toArray.toSeq)
-        ops shouldBe Seq(c.fillPrimary, c.buySecondary, c.depositRedeem, c.sweepSlots, c.refresh, c.refillErg).map(_.hashedValueBytes.toSeq)
+        ops shouldBe Seq(c.fillPrimary, c.buySecondary, c.depositRedeem, c.sweepSlots, c.refresh, c.refillErg, c.renew).map(_.hashedValueBytes.toSeq)
       }
     }
   }
@@ -117,7 +117,9 @@ class SeriesMintSpec extends SeriesSuite {
         if (kind == ErgBond) { no(25, 1); no(26, 1) }
         else { ok(25, 0); ok(25, 100000000000L); no(25, 100000000001L); no(25, -1); ok(26, 0); ok(26, 1000); no(26, 1001); no(26, -1) }
         no(17, 12001); no(17, -1); no(16, 1000001); no(18, 0); no(18, 201)
-        ok(19, 21600); no(19, 21601); ok(20, 21600); no(20, 21601); no(20, 0)
+        // The auction and its fallback share one limit.
+        ok(19, 2060); no(19, 2061); ok(20, 1960); no(20, 1961); no(20, 0)
+        no(27, 1); no(28, 1); no(29, 1); no(27, -1)
         val (w, short) = mints(_.dropRight(1)); rejectsAtSigning(w.runner, short)
         // Up to eight parameters may follow for the series' own rules, and nothing is assumed about them.
         for (extra <- Seq(Seq(0L), Seq(Long.MinValue), Seq.fill(8)(Long.MaxValue))) { val (v, tx) = mints(_ ++ extra); accepts(v.runner, tx) }

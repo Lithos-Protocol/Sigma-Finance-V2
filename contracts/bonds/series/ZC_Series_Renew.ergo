@@ -1,0 +1,49 @@
+{
+    // Operation 6, both markets. Var 4 selects the pool's successor. Only a pool minted with a cycle length can pass.
+    // Once every loan is settled in the pool, a renewing series opens a withdrawal window, then starts its next cycle
+    // with the same units. Anyone may send either step, for at most the sweep fee.
+    //
+    // R5 terms read: 2 maturity M, 6 deposit cutoff K, 7 smallest loan, 15 sweep fee, 22 first lending height,
+    //   27 cycle length L, 28 window W, 29 window end (0 while the pool runs).
+    // OPEN, while term 29 is 0: from maturity on, term 29 becomes W blocks from now. A builder signs before the block is
+    //   known, so it may name up to 8 blocks more. Holders never get less than W.
+    // NEXT CYCLE, from the window's end on: M and K move by the fewest whole cycles that leave W blocks of deposits,
+    //   and terms 22 and 29 return to 0. Nobody chooses the dates.
+    //
+    // ASSUMPTIONS
+    // The pool guard checks the script, pins, value floor and no R7, and admits no slot or intent. This is the only
+    // operation it lets change R5, so every term is checked here.
+    // The mint bounds L and W: L is positive or the pool does not renew, and a slow default fits inside a cycle.
+    // Redemptions stay open from maturity until the next cycle starts, and close with it. The script cannot see resting
+    // redemptions: whoever starts the cycle must fill them first.
+    // A pool left with less than its smallest loan does not renew. Its holders redeem.
+    val next = OUTPUTS(getVar[Int](4).get)
+    val terms = SELF.R5[Coll[Long]].get
+    val renewed = next.R5[Coll[Long]].get
+    val state = SELF.R4[Coll[Long]].get
+    val now = HEIGHT.toLong
+    val length = terms(27)
+    val window = terms(28)
+    val end = terms(29)
+    // The guard fixes the token shape: a third token is the lending currency.
+    val cash = if (CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)) next.value - 1000000L
+        else if (next.tokens.size == 3) next.tokens(2)._2 else 0L
+
+    if (length <= 0L || state(0) != 0L) {
+        sigmaProp(false)
+    } else {
+        val dated = if (end == 0L) {
+            val until = renewed(29)
+            now >= terms(2) && until >= now + window && until <= now + window + 8L &&
+                renewed == terms.updated(29, until)
+        } else {
+            val moved = (now + window - terms(6) + length - 1L) / length * length
+            now >= end && renewed == terms.updated(2, terms(2) + moved).updated(6, terms(6) + moved)
+                .updated(22, 0L).updated(29, 0L)
+        }
+        sigmaProp(
+            dated && next.tokens == SELF.tokens && next.R4[Coll[Long]].get == state &&
+            SELF.value - next.value <= terms(15) && cash >= terms(7)
+        )
+    }
+}

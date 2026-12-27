@@ -44,12 +44,12 @@ How it works, in brief:
 
 ## Series pools
 
-A series is a shared fund that lends at one maturity. Lenders deposit ERG or SigUSD for fungible units,
+A series is a shared fund that lends at one maturity at a time, and can renew. Lenders deposit ERG or SigUSD for fungible units,
 the pool fills standard orders and buys bonds from asks, and holders share what comes back.
 [The guide](./docs/ZC_SERIES_POOLS.md) covers the `ZC_Series_*` contracts, prices, commands and limits, and
 [the reference](./docs/ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The CLI operates them, and
 [a live test](#series-pool-live-test) walks through them. An ERG series has run live, before the
-mint contract last changed; SigUSD series are tested offline only.
+series contracts last changed; SigUSD series are tested offline only.
 
 Each series has its own rate curve, set by `create-series --rates`. A loan pays the average of the curve over the part
 of the pool it uses, so `4:10:50` earns about 7% with 80% lent, not 10%. See
@@ -175,9 +175,9 @@ output, regenerating `WrapMint`'s pin and address only.
 Every transaction follows the zcs1 off-chain rules in
 [docs/ZC_STANDARD_OFFCHAIN.md](./docs/ZC_STANDARD_OFFCHAIN.md). It discloses each script its boxes name
 by hash in context variable 64, unless an input or output already carries it, so any batcher can pay
-it. A fill names the lender's bond unit `ZCS-Bond-Unit-<first6>`, with a compact JSON description of
+it. A fill names the lender's bond unit `ZC Bond Unit`, with a compact JSON description of
 the bond's terms. Shares default to 100 with 6 decimals (1.0 shares is 1% of the bond) and are named
-`ZCS-Bond-Shares-<first6>`, plain, Selective or Dutch. The listings flag anything nonstandard.
+`ZC Bond Shares`, plain, Selective or Dutch. The listings flag anything nonstandard.
 `help` lists every option.
 
 **First generation, with `--old`.** `info`, `orders`, `bonds`, `claims`, `fill-order [--batching-fee
@@ -258,7 +258,10 @@ sbt "livetest-series --node http://127.0.0.1:9053 --api-key <key> --wallet-pass 
   defaulting with test tokens that return to the borrower, one filled from a window order and defaulting in ERG alone, and one bought from
   an ask. Deposits are direct, resting, refunded and protected. After maturity it redeems early,
   sweeps, fills a resting redemption and closes.
-- **Track Q** collects deposits before its first lending height. **Track X** cancels a request.
+- **Track Q** collects deposits before its first lending height. **Track X** cancels a request. **Track C** closes a series before
+  its maturity.
+- **Track N** is a series that renews: it opens its withdrawal window, starts a second cycle and takes a deposit in it. Add
+  `--renew` to run it. It takes about three days, and you can `exit` in between.
 - **Track U** is a SigUSD series with one repaid and one defaulted loan, and a refill of its ERG. Add `--sigusd` to run it; it locks up to 4 ERG and needs
   25 SigUSD, all of which comes back.
 

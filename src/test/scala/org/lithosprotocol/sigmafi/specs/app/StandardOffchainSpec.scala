@@ -135,7 +135,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       val bond = w.liveBond(loan()(w), l)
       val maturity = w.h + 1000L
       val unit = w.app(l).walletBoxes.find(_.tokens.exists(_.id == bond.asset)).get
-      text(unit, 4) shouldBe Some(s"ZCS-Bond-Unit-${bond.asset.toString.take(6)}")
+      text(unit, 4) shouldBe Some("ZC Bond Unit")
       text(unit, 5) shouldBe Some(s"""{"zcs":1,"type":"bond unit","market":"ERG","principal":5,"repayment":6,""" +
         s""""start":${w.h},"maturity":$maturity,"rule":"maturity","note":"Verify on chain."}""")
       text(unit, 6) shouldBe Some("0")
@@ -151,15 +151,15 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
     val terms = """"principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150"""
     val note = """"note":"Verify on chain.""""
     val unit = StandardMetadata.bond(facts)
-    unit shouldBe Seq("ZCS-Bond-Unit-3fa2c1", s"""{"zcs":1,"type":"bond unit","market":"SigUSD",$terms,$note}""", "0")
+    unit shouldBe Seq("ZC Bond Unit", s"""{"zcs":1,"type":"bond unit","market":"SigUSD",$terms,$note}""", "0")
     val shares = StandardMetadata.shares(Market.SigUsd, None, Some(facts))
-    shares shouldBe Seq("ZCS-Bond-Shares-3fa2c1",
+    shares shouldBe Seq("ZC Bond Shares",
       s"""{"zcs":1,"type":"shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,$note}""", "6")
     // Dutch auction shares take the same name; the description's type and auction tell them apart.
     val auction = Some(AuctionTerms(12000L, 9050L, 720L, 720L, StandardProtocol.DutchThreshold))
     val sale = """"auction":{"from":120,"to":90.5,"blocks":720,"expiry":720}"""
     val dutch = StandardMetadata.shares(Market.SigUsd, auction, Some(facts))
-    dutch shouldBe Seq("ZCS-Bond-Shares-3fa2c1",
+    dutch shouldBe Seq("ZC Bond Shares",
       s"""{"zcs":1,"type":"auction shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,$sale,$note}""", "6")
     // Selective shares carry the threshold under which their auction runs.
     val selective = StandardMetadata.shares(Market.SigUsd, Some(AuctionTerms(12000L, 9050L, 720L, 2160L, 100L)), Some(facts))
@@ -168,9 +168,9 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
     io.circe.parser.parse(selective(1)).isRight shouldBe true
     // Without the bond, as an offer writes them: the market and where they came from.
     val viaOffer = StandardMetadata.shares(Market.Erg, None, None)
-    viaOffer shouldBe Seq("ZCS-Bond-Shares", s"""{"zcs":1,"type":"shares","shares":100,"market":"ERG","via":"lend offer",$note}""", "6")
+    viaOffer shouldBe Seq("ZC Bond Shares", s"""{"zcs":1,"type":"shares","shares":100,"market":"ERG","via":"lend offer",$note}""", "6")
     val dutchViaOffer = StandardMetadata.shares(Market.SigUsd, auction, None)
-    dutchViaOffer shouldBe Seq("ZCS-Bond-Shares",
+    dutchViaOffer shouldBe Seq("ZC Bond Shares",
       s"""{"zcs":1,"type":"auction shares","shares":100,"market":"SigUSD","via":"lend offer",$sale,$note}""", "6")
     StandardMetadata.json(StandardMetadata.ruleText(None, Seq.empty, Array.fill(32)(0xab.toByte))) shouldBe
       """{"rule":"other","ruleHash":"abababab"}"""
@@ -178,6 +178,46 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
     Seq(unit, shares, dutch, viaOffer, dutchViaOffer).foreach(m => io.circe.parser.parse(m(1)).isRight shouldBe true)
     io.circe.parser.parse(dutch(1)).toOption.flatMap(_.hcursor.downField("auction").get[BigDecimal]("to").toOption) shouldBe
       Some(BigDecimal("90.5"))
+  }
+
+  property("metadata: tokens made under the old names still check as zcs1, and a new name on other terms does not") {
+    withCtx { ctx =>
+      val w = new World(ctx)
+      val (b, l) = (borrower(ctx), lender(ctx))
+      w.fund(b, erg("20"), Token(collateralToken, 100L))
+      w.fund(l, erg("20"))
+      val bond = w.liveBond(loan()(w), l)
+      val app = w.app(l)
+      val facts = app.bondFacts(bond.asset).get
+      val id = bond.asset.toString.take(6)
+      val now = StandardMetadata.bond(facts)
+      // The fill as another client could have made it, its unit named `text`.
+      val (order, txId) = w.chain.spent(bond.asset.toString)
+      val made = w.chain.txs(txId)
+      def unit(text: Seq[String]): Seq[String] = {
+        val box = UTXO(tree(l), MinBox, Seq(Token(bond.asset, 1L)), text.map(utf8Value))
+          .toInput(ctx, ErgoId.create(txId), 0.toShort).input.asInstanceOf[InputBoxImpl].getErgoBox
+        w.chain.txs(txId) = FakeTx(made.inputs, box +: made.outputs.tail)
+        w.app(l).bondMetadataIssues(bond.asset)
+      }
+      unit(now) shouldBe empty
+      unit(s"ZCS-Bond-Unit-$id" +: now.tail) shouldBe empty
+      unit("ZCS-Bond-Unit-000000" +: now.tail).loneElement should include("its name is")
+      unit("ZC Bond Units" +: now.tail).loneElement should include("its name is")
+      unit(now.updated(1, now(1).replace("\"repayment\":6", "\"repayment\":60"))).loneElement should include("its description is")
+
+      def shares(text: Seq[String]): Seq[String] = {
+        val box = UTXO(protocol.contracts.fractionalMint, erg("0.02"), Seq(Token(bond.asset, 1L)),
+          text.map(utf8Value) ++ Seq(bytesValue(hashOf(tree(l).ergoTree)), longsValue(StandardMetadata.ShareCount, fee, fee), textsValue(text: _*)))
+        app.requestMetadataIssues(protocol.asShareRequest(w.seed(box)).get)
+      }
+      val named = StandardMetadata.shares(Market.Erg, None, Some(facts))
+      val generic = StandardMetadata.shares(Market.Erg, None, None)
+      Seq(named, generic, s"ZCS-Bond-Shares-$id" +: named.tail, "ZCS-Bond-Shares" +: generic.tail).foreach(t => shares(t) shouldBe empty)
+      shares("ZCS-Bond-Shares-000000" +: named.tail).loneElement should include("its name is")
+      shares(named.updated(1, "{}")).loneElement should include("its description is")
+      shares(named.updated(2, "0")).loneElement should include("decimals")
+    }
   }
 
   property("metadata: a misleading name or an R7 set on a fill's unit is flagged") {
@@ -221,7 +261,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       w.run(l, w.app(l).fractionalize(bond.asset.toString, ShareTerms(pullFee = fee, mintFee = fee, auction = auction)))
       val req = w.app(e).shareRequests().loneElement
       req.shares shouldBe 100000000L
-      StandardMetadata.text(req.metadata.head) shouldBe s"ZCS-Bond-Shares-${bond.asset.toString.take(6)}"
+      StandardMetadata.text(req.metadata.head) shouldBe "ZC Bond Shares"
       StandardMetadata.text(req.metadata(1)) shouldBe s"""{"zcs":1,"type":"auction shares","shares":100,""" +
         s""""bond":"${bond.asset.toString.take(6)}","market":"ERG","principal":5,"repayment":6,"start":${w.h},""" +
         s""""maturity":${w.h + 1000L},"rule":"maturity","auction":{"from":150,"to":90,"blocks":500,"expiry":500},""" +
@@ -236,7 +276,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       w.run(o, w.app(o).createOffer(offerSpec(w).copy(market = Market.SigUsd, capital = 1000L, fees = erg("0.5"),
         delivery = Some(OfferDelivery(ShareTerms(pullFee = fee, mintFee = fee, auction = auction))))))
       val offer = w.app(e).offers().loneElement
-      offer.metadata.map(StandardMetadata.text).head shouldBe "ZCS-Bond-Shares"
+      offer.metadata.map(StandardMetadata.text).head shouldBe "ZC Bond Shares"
       w.app(e).offerMetadataIssues(offer) shouldBe empty
       w.run(b, w.app(b).createOrder(loan(Market.SigUsd, principal = 600L, repayment = 700L,
         collateral = Seq(Token(collateralToken, 5L)), rule = OracleChoice(15000L, 60L))(w)))

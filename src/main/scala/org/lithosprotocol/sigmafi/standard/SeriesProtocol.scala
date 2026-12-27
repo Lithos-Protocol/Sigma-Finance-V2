@@ -8,8 +8,9 @@ import scorex.util.encode.Base16
 import sigma.ast.ErgoTree
 
 /**
- * The immutable terms of a series, R5 of its pool: 27 every series has, then up to 8 parameters of its own rules. Rates are simple yields in basis points per 262800 blocks,
- * amounts are raw units of the lending currency, and fees are nanoERG.
+ * The terms of a series, R5 of its pool: 30 every series has, then up to 8 parameters of its own rules. Only a renewal
+ * changes any: the maturity, cutoff, first lending height and window end. Rates are simple yields in basis points per
+ * 262800 blocks, amounts are raw units of the lending currency, and fees are nanoERG.
  */
 case class SeriesTerms(values: Seq[Long]) {
   def baseBps: Long = values(0)
@@ -51,8 +52,32 @@ case class SeriesTerms(values: Seq[Long]) {
   /** ERG up to which a SigUSD series buys ERG with its SigUSD, and the premium over the oracle price it pays. */
   def ergTarget: Long = values(25)
   def refillPremiumBps: Long = values(26)
+  /** Blocks each cycle moves the maturity by, or 0 for a series that closes after its maturity. */
+  def cycle: Long = values(27)
+  /** Least blocks holders have to leave between cycles, once every loan is settled. */
+  def window: Long = values(28)
+  /** Height the open withdrawal window ends, or 0 while the series runs. */
+  def windowEnd: Long = values(29)
+  def renews: Boolean = cycle > 0L
+  /** Blocks from the deposit cutoff to maturity, the same in every cycle. */
+  def gap: Long = maturity - cutoff
+  /** The most blocks a cycle can hold the money of someone who missed the window before it. */
+  def longestLock: Long = cycle + gap + window
+  /** The terms with the dates a renewal moves left out: what a renewed pool still shares with its mint request. */
+  def undated: Seq[Long] = if (!renews) values else Seq(2, 6, 22, 29).foldLeft(values)((v, i) => v.updated(i, 0L))
+  /** The terms with a withdrawal window ending at `end`. */
+  def opened(end: Long): SeriesTerms = SeriesTerms(values.updated(29, end))
+  /** The next cycle's terms if it starts at `height`: the fewest whole cycles on that leave a window's length of deposits. */
+  def nextCycle(height: Long): SeriesTerms = {
+    val moved = (height + window - cutoff + cycle - 1L) / cycle * cycle
+    SeriesTerms(values.updated(2, maturity + moved).updated(6, cutoff + moved).updated(22, 0L).updated(29, 0L))
+  }
   /** Parameters only the series' own rules read. The default rules use none. */
   def extra: Seq[Long] = values.drop(SeriesProtocol.TermCount)
+
+  /** The shortest cycle that fits deposits, the gap to maturity, a default's two auctions, a window and a day to spare. */
+  def shortestCycle: BigInt =
+    BigInt(gap) + BigInt(window) * 2 + StandardProtocol.AuctionBlocks + expiry + fallback + SeriesProtocol.CycleSlack
 
   /** ERG a new slot holds: two box floors and the fees that pull and sweep it. */
   def slotFunding: Long = 2L * MinBox + pullFee + sweepFee
@@ -87,8 +112,15 @@ case class SeriesTerms(values: Seq[Long]) {
       Some("the ERG target must be at most 100 ERG and the refill premium at most 10%")
     else if (floorBps < 0L || floorBps > openingBps || openingBps > 1000000L)
       Some("an auction opens at or above its floor, within 10,000%")
-    else if (fall < 1L || fall > expiry || expiry > 21600L || !within(fallback, 1L, 21600L))
-      Some("an auction falls, then holds, for at most 21600 blocks, and its fallback lasts at most 21600 more")
+    else if (fall < 1L || fall > expiry || fallback < 1L || BigInt(expiry) + fallback > SeriesProtocol.MaxAuction)
+      Some(s"an auction falls, then holds, then falls to nothing, all within ${SeriesProtocol.MaxAuction} blocks")
+    else if (windowEnd != 0L) Some("a new series has no withdrawal window open")
+    else if (cycle == 0L) { if (window == 0L) None else Some("a withdrawal window is for a series that renews") }
+    else if (window < SeriesProtocol.MinWindow) Some(s"the withdrawal window must be at least ${SeriesProtocol.MinWindow} blocks")
+    else if (BigInt(cycle) > BigInt(gap) * 4)
+      Some(s"a cycle of $cycle blocks is over four times the $gap blocks from the deposit cutoff to maturity: set an earlier cutoff")
+    else if (BigInt(cycle) < shortestCycle)
+      Some(s"a cycle of $cycle blocks is too short for a slow default: with these terms it needs at least $shortestCycle")
     else None
   }
 }
@@ -387,9 +419,9 @@ class SeriesProtocol(val contracts: SeriesContracts) {
 }
 
 object SeriesProtocol {
-  val TermCount = 27
+  val TermCount = 30
   /** With the most parameters a series' own rules may add. */
-  val MaxTerms = 35
+  val MaxTerms = 38
   /** A mint request's R7: the creator's script hash, then the hashes of the three rules. */
   val RequestHashes = 128
   /** A slot's R7: its series' unit id, the borrower's script hash and the settlement rule's hash. */
@@ -398,7 +430,14 @@ object SeriesProtocol {
   /** Fields of a slot's R8 before those parameters. */
   val SlotTerms = 14
   /** Blocks over which a lot no settlement rule has sold falls to nothing, once its auction has run out. */
-  val LastResortBlocks = 21600L
+  val LastResortBlocks = 2160L
+  /** The most blocks a series' own auction and its fallback last together. */
+  val MaxAuction = 2160L
+  /** The shortest withdrawal window, about a day, and what the client gives a renewing series by default. */
+  val MinWindow = 720L
+  val DefaultWindow = 2160L
+  /** Blocks a cycle keeps to spare, so that late batching does not make a renewal skip one. */
+  val CycleSlack = 720L
   /**
    * Whether a liquidated bond left `nano` ERG and `tokens` that are the series' own currency already. Such a lot is
    * divided at the pull instead of sold, as the slot and the settlement rule have it.
@@ -420,7 +459,7 @@ object SeriesProtocol {
 
   /** Slots or intents one pool transaction takes. */
   val BatchLimit = 12
-  /** Blocks a deposit's quote height may lead inclusion, and a purchase's stamp may trail it. */
+  /** Blocks a deposit's quote height and a window's end may lead inclusion, and a purchase's stamp may trail it. */
   val QuoteAhead = 8L
 
   /** The mint's smallest seeds, in raw units. */

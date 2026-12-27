@@ -12,11 +12,11 @@ import java.nio.charset.StandardCharsets.UTF_8
 
 /**
  * One market's accrual series pool. From `fillPrimary` on they are expressions a box commits to by `hashedValueBytes`: the
- * six operations every pool runs, then the default pricing and settlement rules, which a series chooses at its mint.
+ * seven operations every pool runs, then the default pricing and settlement rules, which a series chooses at its mint.
  */
 case class SeriesMarket(mint: Contract, guard: Contract, slot: Contract, intent: Contract, lithosOrder: Contract,
                         fillPrimary: Contract, buySecondary: Contract, depositRedeem: Contract,
-                        sweepSlots: Contract, refresh: Contract, refillErg: Contract,
+                        sweepSlots: Contract, refresh: Contract, refillErg: Contract, renew: Contract,
                         curvePricing: Contract, auctionSettlement: Contract) {
 
   /** The pool's R6: the collateral policy, the slot and intent it trusts, then its pricing and settlement rules. */
@@ -25,7 +25,7 @@ case class SeriesMarket(mint: Contract, guard: Contract, slot: Contract, intent:
 
   def entries: Seq[(String, Contract)] = Seq("PoolMint" -> mint, "PoolGuard" -> guard, "BondSlot" -> slot,
     "PoolIntent" -> intent, "LithosOrder" -> lithosOrder, "FillPrimary" -> fillPrimary,
-    "BuySecondary" -> buySecondary, "DepositRedeem" -> depositRedeem, "SweepSlots" -> sweepSlots, "Refresh" -> refresh, "RefillErg" -> refillErg,
+    "BuySecondary" -> buySecondary, "DepositRedeem" -> depositRedeem, "SweepSlots" -> sweepSlots, "Refresh" -> refresh, "RefillErg" -> refillErg, "Renew" -> renew,
     "CurvePricing" -> curvePricing, "AuctionSettlement" -> auctionSettlement)
 }
 
@@ -42,7 +42,7 @@ object SeriesRules {
 
 /**
  * The accrual series pools (contracts/bonds/series), built on the ZC Standard bonds. Hashes run one way:
- * the guard pins the six operations, the slot, intent and protected order pin the guard, and the mint writes the
+ * the guard pins the seven operations, the slot, intent and protected order pin the guard, and the mint writes the
  * slot and intent into a new pool's state.
  */
 case class SeriesContracts(markets: Map[Market, SeriesMarket]) {
@@ -58,7 +58,7 @@ object SeriesContracts {
     def label: String = s"Series $name $market"
   }
 
-  val Expressions: Set[String] = Set("FillPrimary", "BuySecondary", "DepositRedeem", "SweepSlots", "Refresh", "RefillErg",
+  val Expressions: Set[String] = Set("FillPrimary", "BuySecondary", "DepositRedeem", "SweepSlots", "Refresh", "RefillErg", "Renew",
     "CurvePricing", "AuctionSettlement")
 
   /**
@@ -116,7 +116,8 @@ object SeriesContracts {
         val secondary = purchase("BuySecondary")
         val lp = build(ctx, "DepositRedeem", asset)
         val sweep = build(ctx, "SweepSlots", asset, vault)
-        val ops = Array(primary, secondary, lp, sweep, refresh, refill).map(op => Colls.fromArray(op.hashedValueBytes))
+        val renew = build(ctx, "Renew", asset)
+        val ops = Array(primary, secondary, lp, sweep, refresh, refill, renew).map(op => Colls.fromArray(op.hashedValueBytes))
         val guard = build(ctx, "PoolGuard", asset,
           "CONST_OP_HASHES" -> Colls.fromArray(ops)(sigma.collRType(sigma.ByteType)))
         val guardPin = "CONST_POOL_GUARD_HASH" -> hash(guard)
@@ -124,7 +125,7 @@ object SeriesContracts {
         val intent = build(ctx, "PoolIntent", asset, guardPin)
         val mint = build(ctx, "PoolMint", asset, guardPin, "CONST_SLOT_HASH" -> hash(slot), "CONST_INTENT_HASH" -> hash(intent))
         m -> SeriesMarket(mint, guard, slot, intent, compileLithosOrder(ctx, m, guard, mainnetLithos),
-          primary, secondary, lp, sweep, refresh, refill,
+          primary, secondary, lp, sweep, refresh, refill, renew,
           compileRule(ctx, "ZC_Series_CurvePricing", m), compileRule(ctx, "ZC_Series_AuctionSettlement", m))
       }.toMap)
       cache = Some(result)
@@ -136,7 +137,7 @@ object SeriesContracts {
     def of(name: String): Contract = entries.find(e => e.name == name && e.market == m).map(_.contract)
       .getOrElse(throw new IllegalStateException(s"the pinned series set has no $name $m"))
     m -> SeriesMarket(of("PoolMint"), of("PoolGuard"), of("BondSlot"), of("PoolIntent"), of("LithosOrder"),
-      of("FillPrimary"), of("BuySecondary"), of("DepositRedeem"), of("SweepSlots"), of("Refresh"), of("RefillErg"),
+      of("FillPrimary"), of("BuySecondary"), of("DepositRedeem"), of("SweepSlots"), of("Refresh"), of("RefillErg"), of("Renew"),
       of("CurvePricing"), of("AuctionSettlement"))
   }.toMap)
 }

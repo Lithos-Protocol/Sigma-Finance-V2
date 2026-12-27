@@ -78,14 +78,14 @@
     val costs = (terms(23).toBigInt +
         costOf(terms(3) + terms(14) + terms(15) + (if (erg) 0L else 1000000L))).toLong
     // The slot carries what the series' rules need: the settlement rule's hash, the costs worked out here,
-    // and any parameters after term 26, which only those rules read.
+    // and any parameters after term 29, which only those rules read.
     val pins = SELF.R6[Coll[Byte]].get
     val slotValid = blake2b256(slot.propositionBytes) == pins.slice(32, 64) &&
         slot.value >= funding && slot.tokens == Coll((asset, 1L), (SELF.tokens(1)._1, 1L)) &&
         slot.R7[Coll[Byte]].get == id.append(bond.R5[Coll[Byte]].get).append(pins.slice(128, 160)) &&
         slot.R9[Byte].get == 0.toByte &&
         slot.R8[Coll[Long]].get == Coll(face, price, terms(14), terms(15), terms(16), terms(17),
-            terms(18), terms(19), terms(20), 0L, slope, counted, owed, costs).append(terms.slice(27, terms.size))
+            terms(18), terms(19), terms(20), 0L, slope, counted, owed, costs).append(terms.slice(30, terms.size))
 
     val principal = state(2) + price
     val updated = next.tokens(0) == SELF.tokens(0) &&

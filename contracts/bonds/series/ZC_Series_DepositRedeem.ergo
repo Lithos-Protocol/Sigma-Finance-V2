@@ -18,6 +18,8 @@
     // From maturity a holder takes their part of the cash held now. While positions remain that
     // gives up the unswept claims to whoever stays, so some units must stay, and an intent
     // must ask for it with action 2. The terminal burn needs an empty book.
+    // When it is direct it may come at any height: it burns every unit, so its sender is the only holder. A resting
+    // redemption asked to be paid from maturity, so it never closes the pool before then.
     //
     // ASSUMPTIONS: the pool guard carries terms, identity, token shape and minimum.
     // Direct depositors and redeemers authorize their own inputs and choose recipients.
@@ -102,7 +104,7 @@
             }
         }
     } else {
-        val windDown = HEIGHT.toLong >= terms(2) && (empty || !closed)
+        val windDown = (empty || !closed) && (HEIGHT.toLong >= terms(2) || (closed && n == 0))
         val assets = if (erg) 0L else before
         val nano = SELF.value - 1000000L
         val limit = (assets.toBigInt * delta.toBigInt / supply.toBigInt).toLong

@@ -268,9 +268,9 @@ class SeriesSlotSpec extends SeriesSuite {
             rejectsAtSigning(w.runner, w.sale(opened(settled(10000001L)), maturity, paid - due, if (due > 0L) Some(due) else None))
             rejectsAtSigning(w.runner, divide(settled(10000001L)))
           }
-          // Left for 21,600 blocks, it may take the auction's path instead, where it is still only divided, at once.
-          rejectsAtSigning(w.runner, auction(vault, maturity + 21600))
-          val late = maturity + 21601
+          // Left for 2,160 blocks, it may take the auction's path instead, where it is still only divided, at once.
+          rejectsAtSigning(w.runner, auction(vault, maturity + 2160))
+          val late = maturity + 2161
           val held = output(accepts(w.runner, auction(vault, late)), 0)
           accepts(w.runner, w.sale(held, late, paid - due, if (due > 0L) Some(due) else None))
           rejectsAtSigning(w.runner, w.sale(held, late, paid - due - 1L, if (due > 0L) Some(due) else None))

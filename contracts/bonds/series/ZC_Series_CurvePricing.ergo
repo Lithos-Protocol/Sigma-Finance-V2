@@ -13,7 +13,7 @@
     // reads the purchase there instead of authenticating it again: slot R8(0) face, R8(1) price, R8(13)
     // the loan's costs in the lending currency, and the slot's stamp, where its claim starts to accrue.
     // Var 2 (the ask) is present on a secondary purchase and refused on a primary one, as the policy uses it.
-    // A rule with parameters of its own reads them from pool R5(27) on.
+    // A rule with parameters of its own reads them from pool R5(30) on.
     //
     // R5 terms read: 0 base bps, 2 maturity, 9 kink bps, 10 kink rate, 11 full rate. PoolMint bounds them.
     val terms = SELF.R5[Coll[Long]].get

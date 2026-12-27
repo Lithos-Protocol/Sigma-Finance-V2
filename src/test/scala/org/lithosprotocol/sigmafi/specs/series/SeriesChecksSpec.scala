@@ -62,7 +62,7 @@ class SeriesChecksSpec extends SeriesSuite {
       no("a unit kept back from the creator", mint(w, issue = i => i.setTokens(i.tokens.head - 1L),
         extra = id => Seq(UTXO(otherTree(ctx), minBox, Seq(Token(id, 1L))))), 0)
       no("an underfunded issue", mint(w, issue = _.setValue(minBox - 1L)), 0)
-      no("a fourth metadata item", mint(w, edit = _.withRegNum(9, textsValue("ZCS-Series", "Series LP", if (w.erg) "9" else "8", "more"))), 0)
+      no("a fourth metadata item", mint(w, edit = _.withRegNum(9, textsValue("ZC Bond Series", "Series LP", if (w.erg) "9" else "8", "more"))), 0)
       no("bytes after the four hashes", mint(w, edit = r => r.withRegNum(7, bytesValue(r.parseCollReg[Byte](3).toArray :+ 0.toByte))), 0)
       // The largest supply leaves the pool its majority of units.
       val most = maxShares / w.units

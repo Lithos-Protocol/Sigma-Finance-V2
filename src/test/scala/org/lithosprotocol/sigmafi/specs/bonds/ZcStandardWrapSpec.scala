@@ -18,7 +18,7 @@ class ZcStandardWrapSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   private val nft: ErgoId = ErgoId.create("dd" * 32)
   private val mintFee: Long = 2000000L
-  private val meta: Seq[String] = Seq("ZCS-Wrap-dddddd", "{\"zcs\":1}", "0")
+  private val meta: Seq[String] = Seq("SigmaFi Wrap Receipt", "{\"zcs\":1}", "0")
 
   private def s(ctx: BlockchainContext) = ZcStandardSpecBase.compiled(ctx)
 

@@ -24,7 +24,7 @@ import scala.util.{Failure, Success, Try}
  *   sbt "livetest [node options] [--no-chain] [--maturity-blocks <n>] [--state <file>] [--log <file>]"
  *
  * `--series` walks the series pool plan (SeriesLivePlan) instead, with its own progress file and log; `--sigusd` adds
- * its SigUSD track. `--lit` walks the plan of a market without an oracle (LitLivePlan). `sbt livetest-series` and
+ * its SigUSD track and `--renew` a series that renews once. `--lit` walks the plan of a market without an oracle (LitLivePlan). `sbt livetest-series` and
  * `sbt livetest-lit` are the short forms.
  */
 object LiveTest {
@@ -64,11 +64,11 @@ object LiveTest {
     }
 
   def main(args: Array[String]): Unit = {
-    if (args.contains("--lit") && args.exists(Set("--series", "--sigusd"))) {
-      System.err.println("--lit is a live test of its own: run it without --series and --sigusd")
+    if (args.contains("--lit") && args.exists(Set("--series", "--sigusd", "--renew"))) {
+      System.err.println("--lit is a live test of its own: run it without --series, --sigusd and --renew")
       sys.exit(1)
     }
-    val script: LiveScript = if (args.contains("--lit")) LitLivePlan else if (args.contains("--series")) new SeriesLivePlan(args.contains("--sigusd")) else LivePlan
+    val script: LiveScript = if (args.contains("--lit")) LitLivePlan else if (args.contains("--series")) new SeriesLivePlan(args.contains("--sigusd"), args.contains("--renew")) else LivePlan
     var stateFile = script.defaultFile + ".json"
     var logFile = script.defaultFile + ".log"
     var chain = true
@@ -79,7 +79,7 @@ object LiveTest {
       case "--state" :: f :: tail => stateFile = f; it = tail
       case "--log" :: f :: tail => logFile = f; it = tail
       case "--no-chain" :: tail => chain = false; it = tail
-      case ("--series" | "--sigusd" | "--lit") :: tail => it = tail
+      case ("--series" | "--sigusd" | "--renew" | "--lit") :: tail => it = tail
       case "--maturity-blocks" :: n :: tail =>
         maturity = Try(n.toInt).filter(_ >= script.leastMaturityBlocks)
           .getOrElse { System.err.println(s"--maturity-blocks takes ${script.leastMaturityBlocks} or more"); sys.exit(1) }

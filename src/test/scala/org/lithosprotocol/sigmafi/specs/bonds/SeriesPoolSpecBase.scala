@@ -140,7 +140,7 @@ trait SeriesPoolSpecBase extends ZcStandardSpecBase {
     val creator = lender(ctx)
     val value = if (w.erg) amount + minBox else w.buffer
     val wallet = funding(ctx, creator, 3, value + 10000000L, w.currency(amount))
-    val name = "ZCS-Series"
+    val name = "ZC Bond Series"
     val decimals = if (w.erg) "9" else "8"
     val request = UTXO(w.p.mint, value + minBox + batchingFee, Token(wallet.id, markers) +: w.currency(amount),
       Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(terms: _*), bytesValue(w.zc.policy.hashedValueBytes),

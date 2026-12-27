@@ -128,8 +128,9 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       val found = o.metadata.map(StandardMetadata.text)
       (if (o.fractional.head != StandardMetadata.ShareCount)
         Seq(s"it delivers ${o.fractional.head} shares, not zcs1's ${StandardMetadata.ShareCount}") else Seq.empty) ++
-        (if (found != standard) Seq(s"its share name is '${found.headOption.getOrElse("")}', not zcs1's '${standard.head}'")
-        else Seq.empty)
+        (if (found == standard || found == StandardMetadata.oldShares(o.market, auction, None)) Seq.empty
+        else if (found.headOption.contains(standard.head)) Seq("its share description or decimals are not zcs1's")
+        else Seq(s"its share name is '${found.headOption.getOrElse("")}', not zcs1's '${standard.head}'"))
     }
 
   def cancelOffer(offerId: String): Prepared = {

@@ -37,7 +37,7 @@ case class SeriesPosition(slot: SeriesSlot, state: PositionState) {
 }
 
 /**
- * Series pools (docs/ZC_SERIES_POOLS.md): shared funds that lend at one maturity through the standard's own orders
+ * Series pools (docs/ZC_SERIES_POOLS.md): shared funds that lend at one maturity at a time through the standard's own orders
  * and asks. A series is named by its unit token id, which stays put while its pool box moves with every action.
  */
 trait StandardSeries extends AppBase { self: StandardApp =>
@@ -56,10 +56,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   /**
    * Whether the series mint made this pool. The unit token's id is the id of the box that minted it, so one lookup of
    * that box settles it: a spent request under this market's mint, which issues a fixed supply and keeps the majority
-   * in the pool. Anyone can put a box under the pool script; nobody can give it a genuine majority.
+   * in the pool. Anyone can put a box under the pool script; nobody can give it a genuine majority. A renewed pool has
+   * other dates than its request, and the pool contract vouches for those.
    */
   def seriesVerified(p: SeriesPool): Boolean = seriesOrigin(p.lpId).exists { r =>
-    r.market == p.market && r.slotToken.id == p.slotToken && r.terms == p.terms && r.rules.same(p.rules)
+    r.market == p.market && r.slotToken.id == p.slotToken && r.terms.undated == p.terms.undated && r.rules.same(p.rules)
   }
   private val origins = scala.collection.mutable.Map.empty[ErgoId, Option[SeriesRequest]]
   private def seriesOrigin(id: ErgoId): Option[SeriesRequest] = origins.getOrElseUpdate(id,
@@ -117,18 +118,19 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   }
 
   /**
-   * The script a slot returns a borrower's surplus to. A purchase and a pull disclose it; if neither did, it is the
-   * one the bond's own fill paid, found through the slot this one came from.
+   * The script a slot returns a borrower's surplus to. A purchase and a pull disclose it. If the transaction that made
+   * this slot did not, it is looked up the same way at each slot this one came from, then as the script the bond's fill paid.
    */
   private[standard] def slotBorrowerTree(s: SeriesSlot): ErgoTree = {
     def viaFill(asset: ErgoId): Option[ErgoTree] = Try(bondRecord(asset).map(bondBorrowerTree)).toOption.flatten
-    def ancestor(box: InputUTXO, hops: Int): Option[ErgoId] =
-      if (hops == 0) None
-      else nodeApi.transactionById(box.input.getTransactionId)
+    def before(slot: SeriesSlot): Option[SeriesSlot] =
+      nodeApi.transactionById(slot.box.input.getTransactionId)
         .flatMap(_.hcursor.downField("inputs").focus).flatMap(_.asArray).getOrElse(Vector.empty)
         .flatMap(j => Try(NodeJson.box(j)).toOption).flatMap(series.asSlot).find(_.marker.id == s.marker.id)
-        .flatMap(before => before.asset.orElse(ancestor(before.box, hops - 1)))
-    treeFor(s.borrowerHash, s.box, Seq.empty).orElse(s.asset.orElse(ancestor(s.box, 4)).flatMap(viaFill))
+    def along(slot: SeriesSlot, hops: Int): Option[ErgoTree] =
+      treeFor(s.borrowerHash, slot.box, Seq.empty).orElse(slot.asset.flatMap(viaFill))
+        .orElse(if (hops == 0) None else before(slot).flatMap(along(_, hops - 1)))
+    along(s, 4)
       .filter(t => hashOf(t).sameElements(s.borrowerHash))
       .getOrElse(fail(s"cannot find the script position ${s.box.id} returns a borrower's surplus to"))
   }
@@ -163,15 +165,23 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         m.token.map(_ => s"ERG for loans' boxes, reserves and fees: ${Fmt.erg(ergReserve)}, part of what the units claim").toSeq ++
         describeTerms(m, terms) ++
         Seq(s"any batcher mints it for its ${Fmt.erg(mintFee)} fee; output 0 is the request (`mint-series`, `cancel-series`)",
-          "nothing can change a series' terms once it is minted, and deposits stop at the cutoff"))
+          if (terms.renews) "nothing can change a series' terms once it is minted; only its dates move on, one cycle at a time"
+          else "nothing can change a series' terms once it is minted, and deposits stop at the cutoff"))
   }
+
+  /** When holders of a renewing series may leave, what staying means, and how long it can hold their money. */
+  private def stayNotes(t: SeriesTerms): Seq[String] = if (!t.renews) Nil else Seq(
+    "it renews: " + (if (t.windowEnd > 0L) s"withdrawals are open at least until height ${t.windowEnd}"
+      else s"the next date to leave is height ${t.maturity}, and withdrawals stay open at least ${t.window} blocks once every loan is settled"),
+    s"do nothing and your units stay in for another cycle, about ${t.cycle} blocks; missing a window can hold them up to ${t.longestLock} blocks",
+    "a resting redemption (`redeem-series --queue`) leaves for you: it can be posted now and fills once the pool pays out")
 
   /** A series' terms, in the words a depositor needs. */
   def describeTerms(m: Market, t: SeriesTerms): Seq[String] = {
     val left = t.maturity - height
     Seq(
       s"every loan matures at height ${t.maturity} (${if (left > 0) s"$left blocks from now" else "passed"}); deposits stop at ${t.cutoff}; " +
-        (if (t.lendFrom == 0L) "it lends at once" else s"it lends from height ${t.lendFrom}"),
+        (if (t.lendFrom == 0L) "it lends at once" else s"it lends from height ${t.lendFrom}")) ++ stayNotes(t) ++ Seq(
       s"rate curve: ${Units.percent(t.baseBps)} rising to ${Units.percent(t.kinkRateBps)} at ${Units.percent(t.kinkBps)} lent and " +
         s"${Units.percent(t.fullRateBps)} at 100%, never over ${Units.percent(t.capBps)} lent",
       s"a loan pays the average of the curve over what it uses: loans pay ${Units.percent(t.averageRateBps(t.kinkBps))} on average with " +
@@ -386,15 +396,20 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       plan(Seq(spend), Seq(next, UTXO(Contract(myTree), MinBox, Seq(Token(p.lpId, units))))),
       Seq(s"${Units.amount(amount, p.market)} buys ${formatUnits(units, p.market)} units, ${Units.percent((BigInt(units) * 10000 / (p.supply + units)).toLong)} of the series",
         s"redeem from height ${p.terms.maturity}: there is no earlier way out except selling the units") ++
-        (if (p.erg) Nil else Seq(s"plus ${Fmt.erg(erg)} for the units' part of the ERG the series lends with")) ++ notes)
+        stayNotes(p.terms) ++ (if (p.erg) Nil else Seq(s"plus ${Fmt.erg(erg)} for the units' part of the ERG the series lends with")) ++ notes)
   }
 
   private def checkDeposit(p: SeriesPool, amount: Long): Unit = {
-    if (height.toLong + 1L >= p.terms.cutoff) fail(s"the series stopped taking deposits at height ${p.terms.cutoff}")
+    if (height.toLong + 1L >= p.terms.cutoff) fail(s"the series stopped taking deposits at height ${p.terms.cutoff}" +
+      (if (p.terms.renews) "; it takes them again once its next cycle starts" else ""))
     if (amount < p.terms.minDeposit) fail(s"the series takes deposits of at least ${Units.amount(p.terms.minDeposit, p.market)}")
     val unknown = unknownRules(p.market, p.rules)
     if (unknown.nonEmpty) fail(s"the series runs a ${unknown.mkString(" and a ")} this client does not know, so it cannot say what backs its loans or what they earn")
   }
+
+  /** A deposit left resting past the cutoff could fill in a later cycle its owner did not choose. */
+  private def checkDepositExpiry(p: SeriesPool, expiry: Long): Unit =
+    if (expiry > p.terms.cutoff) fail(s"a resting deposit must expire by the deposit cutoff, height ${p.terms.cutoff}, not at $expiry")
 
   private def depositWarnings(p: SeriesPool, allowUnswept: Boolean): Seq[String] = {
     val held = positions(p)
@@ -415,8 +430,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
    */
   def redeemSeries(seriesId: String, units: Option[Long], early: Boolean = false): Prepared = {
     val p = seriesPool(seriesId)
-    if (height.toLong < p.terms.maturity) fail(s"the series pays out from its maturity, height ${p.terms.maturity}; until then its units can be sold with `sell`")
-    val mine = walletBoxes.flatMap(_.tokens).filter(_.id == p.lpId).map(_.amount).sum
+    val mine = unitsHeld(p)
+    if (height.toLong < p.terms.maturity) fail(s"the series pays out from its maturity, height ${p.terms.maturity}; until then its units can be sold with `sell`" +
+      (if (p.empty && mine == p.supply) ". This wallet holds every unit, so `close-series` can end the series now" else ""))
     val n = units.getOrElse(mine)
     if (n < 1L || n > mine) fail(s"this wallet holds ${formatUnits(mine, p.market)} units of the series")
     if (!p.empty && !early) fail(s"${p.count} loan(s) of ${Units.amount(p.face, p.market)} are not swept yet. Sweep them first " +
@@ -426,15 +442,74 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val loss = if (p.empty) Nil else Seq(s"WARNING: gives up this wallet's part of ${Units.amount(p.face, p.market)} still to be swept, " +
       s"about ${Units.amount((BigInt(p.face) * n / p.supply).toLong, p.market)}")
     if (n == p.supply) {
-      val holders = walletBoxes.filter(_.tokens.exists(_.id == p.lpId))
-      prepare(s"Close series $seriesId", sweep(poolInput(p, _.depositRedeem) +: holders,
-        burn = Seq(Token(p.lpId, Issued), p.box.tokens(1))),
-        Seq(s"burns the last ${formatUnits(n, p.market)} units and takes everything left: ${Fmt.contents(p.box.value, p.box.tokens.drop(2))}"))
+      closing(p)
     } else {
       val next = nextPool(p, p.box.value - nano, if (p.erg) 0L else p.cash - tokens, p.reserveUnits + n, p.state)
       prepare(s"Redeem from series $seriesId", plan(Seq(poolInput(p, _.depositRedeem).withCtxVar(4.toByte, intValue(0))), Seq(next)),
         Seq(s"${formatUnits(n, p.market)} units pay ${Fmt.contents(nano, p.market.token.filter(_ => tokens > 0L).map(Token(_, tokens)).toSeq)}") ++ loss)
     }
+  }
+
+  private def unitsHeld(p: SeriesPool): Long = walletBoxes.flatMap(_.tokens).filter(_.id == p.lpId).map(_.amount).sum
+
+  /** Burns every unit, all from this wallet, and takes all the pool holds. */
+  private def closing(p: SeriesPool): Prepared = {
+    val holders = walletBoxes.filter(_.tokens.exists(_.id == p.lpId))
+    prepare(s"Close series ${p.lpId}", sweep(poolInput(p, _.depositRedeem) +: holders,
+      burn = Seq(Token(p.lpId, Issued), p.box.tokens(1))),
+      Seq(s"burns the last ${formatUnits(p.supply, p.market)} units and takes everything left: ${Fmt.contents(p.box.value, p.box.tokens.drop(2))}"))
+  }
+
+  /** End a series at any height. Whoever holds every unit may, while no loan is out: nobody else has a claim on it. */
+  def closeSeries(seriesId: String): Prepared = {
+    val p = seriesPool(seriesId)
+    if (!p.empty) fail(s"the series has ${p.count} loan(s) not swept yet: it can close once each is settled and swept")
+    val mine = unitsHeld(p)
+    if (mine != p.supply) fail(s"this wallet holds ${formatUnits(mine, p.market)} of the series' ${formatUnits(p.supply, p.market)} units: " +
+      s"only whoever holds every unit can close it. From its maturity, height ${p.terms.maturity}, any holder can redeem")
+    closing(p)
+  }
+
+  // ─── renewal ──────────────────────────────────────────────────────────────
+
+  /** What a renewal step can pay its sender: the sweep fee, or what the pool can spare of it. */
+  private def renewalFee(p: SeriesPool): Long =
+    math.max(0L, math.min(p.terms.sweepFee, if (p.erg) p.cash - p.terms.minLoan else p.ergReserve))
+
+  /** Whether the contract would take a renewal step now, or why not. */
+  private[standard] def renewalRefusal(p: SeriesPool): Option[String] = {
+    val t = p.terms
+    val now = height.toLong
+    if (!t.renews) Some("the series does not renew: it closes after its maturity")
+    else if (now < t.maturity) Some(s"the series runs until height ${t.maturity}")
+    else if (!p.empty) Some(s"${p.count} loan(s) are not swept yet: the window opens once each is settled and swept")
+    else if (now < t.windowEnd) Some(s"the withdrawal window is open until height ${t.windowEnd}")
+    else if (p.cash < t.minLoan) Some(s"the series holds only ${Units.amount(p.cash, p.market)}, under its smallest loan, so it does not renew: its holders redeem")
+    else None
+  }
+
+  /**
+   * Take a renewing series one step on, for at most its sweep fee: open the withdrawal window once every loan is settled,
+   * or start the next cycle once the window has ended. The contract cannot see resting redemptions, so this refuses to
+   * start a cycle past one that can be filled.
+   */
+  def renewSeries(seriesId: String): Prepared = {
+    val p = seriesPool(seriesId)
+    renewalRefusal(p).foreach(fail)
+    val fee = renewalFee(p)
+    val opening = p.terms.windowEnd == 0L
+    val terms = if (opening) p.terms.opened(height.toLong + p.terms.window + QuoteAhead) else {
+      val waiting = fillableIntents(p).map(_.box.id.toString).filter(id => Try(fillSeriesOrders(seriesId, Seq(id))).isSuccess)
+      if (waiting.nonEmpty) fail(s"${waiting.size} resting redemption(s) can be filled first (`fill-series-orders $seriesId`): the next cycle would keep them in")
+      p.terms.nextCycle(height.toLong)
+    }
+    val next = UTXO(Contract(p.box.input.getErgoTree), p.box.value - fee, p.box.tokens, p.box.registers.take(3).updated(1, longsValue(terms.values: _*)))
+    prepare(if (opening) s"Open the withdrawal window of series $seriesId" else s"Start the next cycle of series $seriesId",
+      plan(Seq(poolInput(p, _.renew).withCtxVar(4.toByte, intValue(0))), Seq(next)),
+      (if (opening) Seq(s"holders can redeem until height ${terms.windowEnd}, and until someone starts the next cycle after that")
+      else Seq(s"every loan now matures at height ${terms.maturity}, and deposits are open until ${terms.cutoff}",
+        "units stay the same; whoever did not redeem is in for this cycle")) :+
+        s"you keep ${Fmt.erg(fee)} from the series, less the miner fee")
   }
 
   // ─── resting orders ───────────────────────────────────────────────────────
@@ -455,12 +530,13 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   def queueDeposit(seriesId: String, amount: Long, minimum: Option[Long], fee: Long, expiry: Long, allowUnswept: Boolean = false): Prepared = {
     val p = seriesPool(seriesId)
     checkDeposit(p, amount)
+    checkDepositExpiry(p, expiry)
     val notes = depositWarnings(p, allowUnswept)
     val least = minimum.getOrElse(restingMinimum(p, amount, expiry))
     val units = p.unitsFor(amount, height.toLong).getOrElse(0L)
     postIntent(p, 0L, if (p.erg) Nil else p.market.token.map(Token(_, amount)).toSeq,
       if (p.erg) amount else ergAllowance(p, units), least, fee, expiry, s"Queue deposit into series $seriesId",
-      Seq(s"deposits ${Units.amount(amount, p.market)} for at least ${formatUnits(least, p.market)} units (${formatUnits(units, p.market)} at this height)") ++
+      Seq(s"deposits ${Units.amount(amount, p.market)} for at least ${formatUnits(least, p.market)} units (${formatUnits(units, p.market)} at this height)") ++ stayNotes(p.terms) ++
         (if (p.erg) Nil else Seq(s"carries ${Fmt.erg(ergAllowance(p, units))} for the units' part of the series' ERG; what is not needed comes back with them")) ++ notes)
   }
 
@@ -585,6 +661,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
                      lithosOnly: Boolean): Prepared = {
     val p = seriesPool(seriesId)
     checkDeposit(p, amount)
+    checkDepositExpiry(p, expiry)
     if (fee < StandardProtocol.MinBatchingFee || refundFee < StandardProtocol.MinBatchingFee || refundFee > fee)
       fail(s"the fees must be at least ${Fmt.erg(StandardProtocol.MinBatchingFee)}, and the refund fee at most the fill fee")
     if (expiry <= height.toLong + 1L) fail(s"the expiry $expiry is not above the current height $height")
@@ -599,7 +676,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       s"fills only beside a proof that all of the series' unswept loans were live at the block before, for ${Fmt.erg(fee)}" +
         (if (lithosOnly) ", and only in a block a Lithos miner builds" else ""),
       "it needs a block builder that supports these orders; with none, it waits until it expires",
-      s"from height $expiry anyone may return it to you for ${Fmt.erg(refundFee)}; `cancel-series-order` takes it back at any time"))
+      s"from height $expiry anyone may return it to you for ${Fmt.erg(refundFee)}; `cancel-series-order` takes it back at any time") ++ stayNotes(p.terms))
   }
 
   // ─── cancel and refund ────────────────────────────────────────────────────
@@ -809,7 +886,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   /**
    * What series pools pay a batcher for now, given the scan's open orders and asks and the sources other work took. One
    * pool transaction at a time spends the pool box, so each pool's work is listed in the order it helps holders: collect
-   * finished loans, then fill resting orders, then lend to the source paying most over the series' own minimum.
+   * finished loans, then fill resting orders, then renew, then lend to the source paying most over the series' own minimum.
    */
   private[standard] def seriesWork(orders: Seq[StdOrder], asks: Seq[StdAsk], taken: Set[String],
                                    price: Option[OracleState]): Seq[Work] = {
@@ -832,6 +909,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         (knownSettlement(s) || Try(pullSlot(s.box.id.toString)).isSuccess) =>
         Work(s"pull the liquidated bond ${v.asset} into series ${p.lpId}", s"pull-slot ${s.box.id}", s.pullFee, Set(s.box.id.toString, v.box.id.toString))
       }
+      // A cash lot someone sent to the auction has nothing for sale. Dividing it pays nothing, but its sweep then does.
+      val divisions = held.collect { case SeriesPosition(s, AuctionPosition) if s.cashLot && knownSettlement(s) && s.sweepFee > 2L * minerFee &&
+        (!walletAvailable || Try(buySlot(s.box.id.toString)).isSuccess) =>
+        Work(s"divide the cash of series position ${s.box.id}, so that it can be swept", s"buy-slot ${s.box.id}", 0L, Set(s.box.id.toString))
+      }
       val refreshes = held.filter(h => old(h.slot.box)).flatMap(h => Try(slotRefresh(h.slot)).toOption.map(h.slot -> _)).filter(_._2.reward > 0L)
         .map { case (s, piece) => packWork(s"refresh series position ${s.box.id}", s"refresh ${s.box.id}", piece.reward, s.box) }
       val sweeps = held.filter(_.sweepable).take(BatchLimit)
@@ -846,6 +928,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       val fillWork = if (fills.nonEmpty && alone(fillFee)) Seq(Work(
         s"fill ${fills.size} ${if (fills.head.deposit) "deposit" else "redemption"}(s) of series ${p.lpId}",
         s"fill-series-orders ${p.lpId} ${fills.map(_.box.id).mkString(" ")}", fillFee, Set(pool) ++ fills.map(_.box.id.toString))) else Nil
+      // Redemptions first: a cycle must not start past one that a batcher could have filled.
+      val step = renewalFee(p)
+      val renew = if (fillWork.isEmpty && renewalRefusal(p).isEmpty && alone(step) && (!walletAvailable || Try(renewSeries(p.lpId.toString)).isSuccess))
+        Seq(Work(if (p.terms.windowEnd == 0L) s"open the withdrawal window of series ${p.lpId}" else s"start the next cycle of series ${p.lpId}",
+          s"renew-series ${p.lpId}", step, Set(pool))) else Nil
       def lending(id: String, bond: StdBond, paid: Long, seller: Long, primary: Boolean, refusal: => Option[String], flag: String): Option[(BigInt, String, Work)] =
         if (purchaseRefusal(p, bond, paid, seller, primary, price).orElse(refusal).nonEmpty) None
         else Some((BigInt(bond.repayment) - p.minimumFace(paid, now, primary, price.fold(0L)(_.price)), id,
@@ -875,7 +962,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       loan.foreach { case (_, id, _) => used += id }
       val renewal = if (old(p.box) && alone(p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox)))
         Seq(Work(s"refresh the pool of series ${p.lpId}", s"refresh ${p.box.id}", p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox), Set(pool))) else Nil
-      pulls ++ refreshes ++ sweepWork ++ fillWork ++ refill ++ loan.map(_._3) ++ renewal
+      pulls ++ divisions ++ refreshes ++ sweepWork ++ fillWork ++ renew ++ refill ++ loan.map(_._3) ++ renewal
     }
     mints ++ expired ++ pools
   }

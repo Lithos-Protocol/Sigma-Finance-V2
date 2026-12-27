@@ -698,10 +698,10 @@ input. In brief:
   seller by hash puts that script's ErgoTree in context variable 64 of `INPUTS(0)`, unless an input or
   output already carries it. Any batcher then finds every script in one lookup. Batchers skip boxes
   that do not do this. Variables 64 to 127 are reserved for off-chain data.
-- **Token metadata** (recommended). Short names, `ZCS-Bond-Unit-3fa2c1` for a bond unit and
-  `ZCS-Bond-Shares-3fa2c1` for its shares, plain, Selective or Dutch, and compact JSON
+- **Token metadata** (recommended). Plain names, `ZC Bond Unit` for a bond unit and
+  `ZC Bond Shares` for its shares, plain, Selective or Dutch, and compact JSON
   descriptions of the bond's terms (and any auction) with a fixed key order. Both are built only from
-  chain data, so any client writes the same bytes and readers can flag a mismatch. Shares minted
+  chain data, so any client writes the same bytes and readers can flag a mismatch. Descriptions of shares minted
   through a lend offer omit the bond, which the offer cannot know when it is posted.
 - **Share count** (recommended). 100 shares with 6 decimals (N = 100,000,000), so `1.000000` is 1%
   of the bond, and share prices are quoted as a percentage of face. It stays off-chain: it protects
@@ -726,7 +726,7 @@ input. In brief:
   script. A client that cannot find it there finds it in the fill that minted the bond asset, which
   paid the principal to it, so a refresh by anyone, zcs1-aware or not, never hides a borrower.
 - **Wraps.** A raw capability token never goes into an order, bond or ask; its receipt does. Receipts
-  are named `ZCS-Wrap-<id6 of the token>`, with a JSON description of the token and amount.
+  are named `SigmaFi Wrap Receipt`, with a JSON description of the token and amount.
 
 ## Markets
 

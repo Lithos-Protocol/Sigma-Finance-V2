@@ -138,31 +138,34 @@ comes from the chain (see "Displaying a token").
 
 ### Names
 
-Names are short and say only what a token is. The terms go in the description.
-
-```
-name     = "ZCS-Bond-" kind [ "-" id6 ]
-kind     = "Unit"       a bond unit
-         | "Shares"     shares from ZC_Standard_FractionalMint or ZC_Standard_DutchAuctionMint (Selective or Dutch)
-id6      = the first 6 lowercase hexadecimal characters of the bond asset id
-```
+Every token of one kind has the same plain name, with no number or hex in it. The terms go in the description.
 
 Plain, Selective and Dutch shares share a name on purpose: a holder sees shares of a bond, and the
 auction is a detail of how a liquidation pays out. The description's `type` and `auction` fields tell
 them apart.
 
-Bond units always carry the suffix, and for them it is the start of the token's own id. Shares carry
-the bond's suffix when the writer knows the bond (`fractionalize`) and leave it out when the writer
-does not (an offer). A share's own token id cannot be the suffix: it is the mint request's box id,
-which is a hash over the request's registers, the name among them.
-
 | Token | Name |
 |---|---|
-| Bond unit | `ZCS-Bond-Unit-3fa2c1` |
-| Shares of that bond, plain, Selective or Dutch | `ZCS-Bond-Shares-3fa2c1` |
-| Shares delivered through an offer | `ZCS-Bond-Shares` |
-| Units of an ERG series maturing at 1944900 | `ZCS-Series-ERG-1944900` |
-| That series' slot token, which marks its loans | `ZCS-Series-Slot-ERG-1944900` |
+| Bond unit | `ZC Bond Unit` |
+| Shares of a bond, plain, Selective or Dutch, however they were made | `ZC Bond Shares` |
+| Units of a series pool | `ZC Bond Series` |
+| A series' slot token, which marks its loans | `ZC Bond Series Slot` |
+| Wrap receipt | `SigmaFi Wrap Receipt` |
+
+- **Show the terms beside the name.** Two tokens of one kind look the same in a wallet list. The description and the token
+  id tell them apart.
+- **A name proves nothing.** Anyone can mint a "ZC Bond Unit". Check where a token came from (see "Displaying a token").
+
+**Names before 27 December 2026.** Tokens made until then keep the name they have. A reader accepts these as well as the new
+ones, with the same descriptions, and flags any other name. New tokens never get them. `id6` is the first 6 lowercase
+hexadecimal characters of the bond's asset id, or of the wrapped token's id for a receipt.
+
+| Token | Old name |
+|---|---|
+| Bond unit | `ZCS-Bond-Unit-<id6>` |
+| Shares, bond known; through an offer | `ZCS-Bond-Shares-<id6>`; `ZCS-Bond-Shares` |
+| Series unit; slot token | `ZCS-Series-<market>-<maturity>`; `ZCS-Series-Slot-<market>-<maturity>` |
+| Wrap receipt | `ZCS-Wrap-<id6>` |
 
 ### Descriptions
 
@@ -195,6 +198,8 @@ description.
 | Selective shares, bond known (279 bytes, the longest) | `{"zcs":1,"type":"selective shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}` |
 | Series unit (`lendFrom` only when lending waits) | `{"zcs":1,"type":"series unit","market":"ERG","maturity":1944900,"cutoff":1944865,"lendFrom":1944840,"note":"Verify on chain."}` |
 | Series slot token | `{"zcs":1,"type":"series slot","market":"ERG","maturity":1944900,"note":"Verify on chain."}` |
+| Unit of a series that renews: its cycle in blocks, and no dates | `{"zcs":1,"type":"series unit","market":"ERG","renews":21600,"note":"Verify on chain."}` |
+| Slot token of a series that renews | `{"zcs":1,"type":"series slot","market":"ERG","renews":21600,"note":"Verify on chain."}` |
 | Shares, bond unknown | `{"zcs":1,"type":"shares","shares":100,"market":"SigUSD","via":"lend offer","note":"Verify on chain."}` |
 | Selective shares, bond unknown | `{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}` |
 
@@ -482,7 +487,7 @@ A batcher following this profile:
   `DutchAuctionVault` (~2.2 KB ErgoTree) on `PULL`.
 - **Wraps.** A capability token (one whose presence among inputs grants authority elsewhere, such as a
   LithosDex position's owner NFT) never goes raw into an order, bond, ask or lot: its receipt does.
-  Receipts are named `ZCS-Wrap-<id6 of the token>` with decimals 0 and a description
+  Receipts are named `SigmaFi Wrap Receipt` with decimals 0 and a description
   `{"zcs":1,"type":"wrap receipt","token":"<id>","amount":<n>,"note":"Verify on chain."}`. A new wrap
   funds its vault with a refresh reserve, 0.03 ERG by default (three refreshes, about six years);
   `WrapMint` pins `vault.value >= SELF.value - mintFee - 1,000,000` so a minter cannot divert that

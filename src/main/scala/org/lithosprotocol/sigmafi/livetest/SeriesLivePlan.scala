@@ -13,6 +13,9 @@ import org.lithosprotocol.sigmafi.standard.Market
  *    After maturity an early redemption, the sweep, a resting redemption and the close.
  *  - Q: a series that collects deposits before its first lending height, then lends once and closes
  *  - X: a series request cancelled before anyone mints it
+ *  - C: a series its only holder closes before maturity
+ *  - N (with `--renew`): a series that opens its withdrawal window, starts a second cycle and takes a deposit in it, about
+ *    three days in all
  *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated, both on SigUSD collateral;
  *    and the ERG its loans use up bought back
  *
@@ -23,7 +26,7 @@ import org.lithosprotocol.sigmafi.standard.Market
  * series' maturity). The mint needs K at least 30 blocks before M, and pools stop lending 30 blocks before M, so everything
  * up to the cutoff has about 25 blocks; a step that comes too late says so, and its track can be skipped.
  */
-class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
+class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript {
   import Gate._
   import Kind._
   import SeriesLivePlan._
@@ -36,14 +39,19 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
   val minimumBalance = "5"
   override val minimumToken: Option[(Market, Long)] = if (sigUsd) Some(Market.SigUsd -> 2500L) else None
   def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)] = Seq("T0" -> setup, "L" -> (setup + LendWait),
-    "K" -> (setup + maturityBlocks - CutoffGap), "M" -> (setup + maturityBlocks))
+    "K" -> (setup + maturityBlocks - CutoffGap), "M" -> (setup + maturityBlocks)) ++
+    (if (renew) Seq("NK" -> (setup + RenewLife - RenewGap), "NM" -> (setup + RenewLife), "NE" -> (setup + RenewLife + RenewWindow + RenewSlack)) else Nil)
   def briefing(transactions: Int, maturityBlocks: Int): String =
     s"""Loans are 0.1 ERG${if (sigUsd) " and 1 SigUSD" else ""}. At most about ${if (sigUsd) "4 ERG and 18 SigUSD" else "3.5 ERG"} sits in contracts at once, and
        |all of it comes back to this wallet; the cost is the miner fees, about ${transactions + 5} x 0.001 ERG.
        |
        |The series mature $maturityBlocks blocks after the setup and close about 15 blocks later: roughly
        |${((maturityBlocks + 15) * 2 + 30) / 60} hours. Keep it running (`auto`) for the first hour: loans and deposits must land before the
-       |cutoff, ${maturityBlocks - CutoffGap} blocks after the setup. Later steps can wait as long as you like.""".stripMargin
+       |cutoff, ${maturityBlocks - CutoffGap} blocks after the setup. Later steps can wait as long as you like.""".stripMargin +
+      (if (!renew) "" else s"""
+       |
+       |Track N takes about three days: its series matures $RenewLife blocks after the setup, and its withdrawal window then stays
+       |open for $RenewWindow more. You can `exit` in between and start again to finish.""".stripMargin)
 
   private def tx(id: String, track: String, title: String, command: String, about: String, after: Seq[String] = Nil,
                  settled: Seq[String] = Nil, gate: Gate = Open, binds: Seq[Bind] = Nil, check: Check = Check.NoCheck): Step =
@@ -207,6 +215,34 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
       after = Seq("S1"), binds = Seq(out("seriesX", 0))),
     tx("X2", "X cancel", "Cancel it", "cancel-series {seriesX}", "The seed comes back and the slot token burns.", after = Seq("X1")))
 
+  // A series ended by its only holder.
+  private val C = "C close early"
+  private val early = Seq(
+    tx("C1", C, "Post series C", s"create-series --capital 0.1 $Terms --auction-opening 300 --auction-floor 200", "A series nobody else will join.",
+      after = Seq("S1"), binds = Seq(out("seriesC", 0))),
+    tx("C2", C, "Mint series C", "mint-series {seriesC}", "As P2.", after = Seq("C1"), binds = Seq(out("poolC", 1)), check = Check.PoolLoans("poolC", 0L)),
+    tx("C3", C, "Close it before maturity", "close-series {seriesC}", "Whoever holds every unit of a series with no loan out may end it at any height.",
+      settled = Seq("C2"), check = Check.TokenGone("seriesC")))
+
+  private val N = "N renewal"
+  private val renewal = Seq(
+    tx("N1", N, "Post series N, which renews", s"create-series --capital 0.1 $RenewTerms", "Its cycle is the shortest the mint allows with these terms.",
+      after = Seq("S1"), binds = Seq(out("seriesN", 0))),
+    tx("N2", N, "Mint series N", "mint-series {seriesN}", "As P2.", after = Seq("N1"), binds = Seq(out("poolN", 1)), check = Check.PoolLoans("poolN", 0L)),
+    read("N3", N, "It says when holders can leave", "series {seriesN}", "The next date to leave, what staying means and the longest lock.",
+      Seq("the next date to leave is height {NM}", "do nothing and your units stay in"), after = Seq("N2")),
+    refusal("N4x", N, "It cannot renew before maturity", "renew-series {seriesN}", "Loans still have to mature.", "the series runs until height",
+      settled = Seq("N2"), gate = Before("NM")),
+    tx("N4", N, "Open the withdrawal window", "renew-series {seriesN}", "Anyone may, once every loan is settled. The series pays the sender its sweep fee.",
+      after = Seq("N2", "N4x"), gate = Reached("NM"), binds = Seq(out("poolN", 0)), check = Check.PoolLoans("poolN", 0L)),
+    refusal("N5x", N, "The next cycle waits for the window", "renew-series {seriesN}", "Holders get the whole window to leave.", "the withdrawal window is open until",
+      after = Seq("N4"), gate = Before("NE")),
+    tx("N5", N, "Start the next cycle", "renew-series {seriesN}", "Maturity and cutoff move one cycle on. The units stay the same.",
+      after = Seq("N4", "N5x"), gate = Reached("NE"), binds = Seq(out("poolN", 0)), check = Check.PoolLoans("poolN", 0L)),
+    tx("N6", N, "Deposit 0.1 ERG in the second cycle", "deposit-series {seriesN} --amount 0.1", "Deposits are open again.",
+      settled = Seq("N5"), binds = Seq(out("poolN", 0)), check = Check.PoolLoans("poolN", 0L)),
+    tx("N7", N, "Close it", "close-series {seriesN}", "This wallet holds every unit.", settled = Seq("N6"), check = Check.TokenGone("seriesN")))
+
   private val dollar = s"${Market.SigUsdId}"
   private val dollars = Seq(
     tx("U1", U, "Post series U: 10 SigUSD and 0.4 ERG for its loans", s"create-series --market SigUSD --capital 10 --erg-reserve 0.4 $UsdTerms",
@@ -247,17 +283,25 @@ class SeriesLivePlan(sigUsd: Boolean) extends LiveScript {
     end("Z3", "no bonds as a borrower", "bonds --mine", "No bonds."),
     end("Z4", "no asks", "asks --mine", "No asks."))
 
-  val steps: Seq[Step] = basics ++ series ++ (if (sigUsd) dollars else Nil) ++ last
+  val steps: Seq[Step] = basics ++ series ++ early ++ (if (renew) renewal else Nil) ++ (if (sigUsd) dollars else Nil) ++ last
 }
 
 object SeriesLivePlan {
   /** Blocks from the setup to series Q's first lending height, and from the deposit cutoff to maturity. */
   val LendWait = 15
   val CutoffGap = 35
+  /** Track N: its first life, the gap from cutoff to maturity, the window, and spare blocks for opening it a little late. */
+  val RenewLife = 1300
+  val RenewGap = 1215
+  val RenewWindow = 720
+  val RenewSlack = 40
   private val OracleRule = "--liquidation oracle --ratio 150 --oracle-age 720"
   private val Rule = s"$OracleRule --maturity {M} --exact-maturity --expires-in 30"
-  private val Common = "--maturity {M} --exact-maturity --cutoff {K} --rates 5:20:100 --collateral-floor 130 --min-blocks 30 --oracle-age 720 " +
+  private val Common = "--maturity {M} --exact-maturity --cutoff {K} " + Rates
+  private lazy val Rates = "--rates 5:20:100 --collateral-floor 130 --min-blocks 30 --oracle-age 720 " +
     "--auction-length 10 --auction-expiry 20 --auction-fallback 10 --fill-fee 0.002 --pull-fee 0.002 --sweep-fee 0.002 --mint-fee 0.002 --fee-reserve 0.005"
   private val Terms = s"$Common --min-loan 0.05 --min-deposit 0.05"
+  private val RenewTerms = "--maturity {NM} --exact-maturity --cutoff {NK} " + Rates +
+    s" --min-loan 0.05 --min-deposit 0.05 --auction-opening 300 --auction-floor 200 --renews 4850 --window $RenewWindow"
   private val UsdTerms = s"$Common --min-loan 1 --min-deposit 1 --erg-target 0.7 --auction-opening 300 --auction-floor 190"
 }

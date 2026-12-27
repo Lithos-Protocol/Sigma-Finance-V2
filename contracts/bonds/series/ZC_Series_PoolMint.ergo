@@ -7,7 +7,7 @@
     // R7 Coll[Byte] = creator script hash ++ expression hashes: collateral policy ++ pricing rule ++
     //   settlement rule.
     // R9 Coll[Coll[Byte]] = the LP token's EIP-4 name, description, decimals.
-    // R8 Coll[Long] = mint fee, token-market ERG reserve (zero for ERG), then the immutable pool terms:
+    // R8 Coll[Long] = mint fee, token-market ERG reserve (zero for ERG), then the pool terms:
     //  0 base bps, 1 minimum blocks, 2 maturity, 3 fill fee, 4 liquidation reserve,
     //  5 collateral floor bps, 6 deposit cutoff, 7 min fill, 8 max oracle age,
     //  9 kink bps, 10 kink rate, 11 full rate, 12 utilization cap, 13 min deposit,
@@ -17,8 +17,10 @@
     //  currency, 24 liquidation charge in bps of face, kept before a borrower's refund,
     //  25 ERG up to which a token pool buys ERG with its currency, 26 the premium it pays in bps.
     //  25 and 26 are zero in an ERG pool, which has nothing to refill.
-    //  27 on: up to 8 parameters for rules that need more than the terms above. A pricing rule counts from
-    //  27 up and a settlement rule from the end down, so two rules need not claim the same one.
+    //  27 cycle length in blocks (0 for a pool that closes after maturity), 28 withdrawal window between cycles,
+    //  29 the open window's end, 0 at the mint. ZC_Series_Renew moves 2, 6, 22 and 29. Nothing moves the rest.
+    //  30 on: up to 8 parameters for rules that need more than the terms above. A pricing rule counts from
+    //  30 up and a settlement rule from the end down, so two rules need not claim the same one.
     //  Rates are bps per 262800 blocks. 5 and 8 are where the collateral policy reads them. 0, 9, 10 and 11
     //  belong to the default pricing rule and 16 to 20 to the default settlement rule. 16, 19 and 20 also
     //  set the slot's last resort. All keep their bounds under any rule.
@@ -35,7 +37,11 @@
     // later moving to each genuine slot and returning at sweep. LP issuance is 2N+1.
     // ERG seed excludes BOTH box floors so the initial LP price is one nanoERG.
     // Deposits stop with at least a quarter of the life still to run: late money shares the losses
-    // with little time to earn. Auctions and their fallback last at most 21600 blocks each.
+    // with little time to earn. An auction and its fallback last at most 2160 blocks together, about
+    // three days, so a slow default holds everyone's money for days.
+    // A cycle is at most four times the gap from cutoff to maturity, which keeps that quarter in later cycles. It also
+    // fits that gap, a bond's own 1440-block auction, this pool's auction, a window, 720 blocks to spare, and another
+    // window of deposits. So a default settled on time never makes a renewal skip a cycle.
 
     val hashes = SELF.R7[Coll[Byte]].get
     val creator = hashes.slice(0, 32)
@@ -67,7 +73,7 @@
         val reserve = 2000000000000001L - shares
 
         val now = HEIGHT.toLong
-        val schedule = terms.size >= 27 && terms.size <= 35 && terms(1) >= 30L && terms(2) <= 2147483647L &&
+        val schedule = terms.size >= 30 && terms.size <= 38 && terms(1) >= 30L && terms(2) <= 2147483647L &&
             now < terms(6) && terms(2) - terms(6) >= terms(1) &&
             (terms(2) - terms(6)) * 4L >= terms(2) - now &&
             (terms(22) == 0L || (now < terms(22) && terms(22) < terms(6)))
@@ -83,8 +89,12 @@
             (if (paysERG) terms(25) == 0L && terms(26) == 0L
              else terms(25) >= 0L && terms(25) <= 100000000000L && terms(26) >= 0L && terms(26) <= 1000L)
         val auction = terms(17) >= 0L && terms(17) <= terms(16) && terms(16) <= 1000000L &&
-            terms(18) >= 1L && terms(18) <= terms(19) && terms(19) <= 21600L &&
-            terms(20) >= 1L && terms(20) <= 21600L
+            terms(18) >= 1L && terms(18) <= terms(19) &&
+            terms(20) >= 1L && terms(19) + terms(20) <= 2160L
+        val gap = terms(2) - terms(6)
+        val cycle = terms(29) == 0L && (if (terms(27) == 0L) terms(28) == 0L
+            else terms(28) >= 720L && terms(27) <= gap * 4L &&
+                terms(27) >= gap + terms(28) * 2L + 1440L + terms(19) + terms(20) + 720L)
         val capital = if (paysERG) {
             SELF.tokens.size == 1 && ergReserve == 0L && seed >= 100000000L &&
             pool.tokens.size == 2 && pool.value == seed + 1000000L
@@ -108,6 +118,6 @@
             pool.R6[Coll[Byte]].get == rules.slice(0, 32).append(CONST_SLOT_HASH).append(CONST_INTENT_HASH)
                 .append(rules.slice(32, 96)) &&
             pool.R7[Coll[Byte]].isDefined == false
-        sigmaProp(schedule && rates && limits && auction && capital && issuance && initialized)
+        sigmaProp(schedule && rates && limits && auction && cycle && capital && issuance && initialized)
     }
 }

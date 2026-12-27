@@ -5,7 +5,7 @@
     // R8 Coll[Long] = 0 face, 1 principal, 2 pull fee, 3 sweep fee, 4 opening bps, 5 floor bps,
     //   6 fall length, 7 expiry, 8 fallback length, 9 start (0 until auction), 10 slope,
     //   11 counted reserve, 12 owed: face, the liquidation charge and the reserve a liquidation spends,
-    //   13 the loan's costs, then up to 8 parameters for the series' rules, copied from pool R5(27) on.
+    //   13 the loan's costs, then up to 8 parameters for the series' rules, copied from pool R5(30) on.
     // A holding slot contains (bond,1) then (slot token,1). After pull that token is
     // first, then the settlement's assets. Only currency may remain after a sale.
     // CONST_REPAYMENT_TOKEN empty for ERG. CONST_VAULT_HASH authenticates BondVault.
@@ -25,11 +25,12 @@
     // LAST RESORT
     // A rule that never passes would trap the lot and with it the series' final sweep. Once the auction's
     // expiry and fallback have both run out, anyone may buy the lot without the rule, for its held currency
-    // plus an extra that falls from the opening price to nothing over 21600 blocks. All of it is the series'.
+    // plus an extra that falls from the opening price to nothing over 2160 blocks. All of it is the series'.
     // A cash lot, already in the lending currency, settles with the rule at the pull: all ERG in an ERG series, or
     // in a token series only its token, beside at most 10000000 nanoERG (0.01 ERG) that is not worth selling.
-    // Once its vault is 21600 blocks old it may enter the auction state instead, so a failing rule cannot hold
-    // it either.
+    // Once its vault is 2160 blocks old it may enter the auction state instead, so a failing rule cannot hold
+    // it either. Whoever settles a bond chooses its vault's stamp, so an older loan's lot can enter at once. The default
+    // rule still only divides it, at any height.
     //
     // ASSUMPTIONS: the issuing purchase initialized and funded this slot. The bond's own fill paid
     // the borrower's script, so its bytes are on chain. Only the guard's sweep operation admits slot
@@ -131,7 +132,7 @@
                 val proceeds = source.tokens.slice(1, source.tokens.size)
                 val cash = if (erg) proceeds.size == 0 else source.value <= 10000000L &&
                     proceeds.forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN }
-                val auction = liquidated && (!cash || HEIGHT - source.creationInfo._1 > 21600)
+                val auction = liquidated && (!cash || HEIGHT - source.creationInfo._1 > 2160)
                 val start = nextTerms(9)
                 val clock = if (auction) {
                     start > 0L && start >= HEIGHT.toLong - 8L && start <= HEIGHT.toLong
@@ -150,8 +151,8 @@
                 val late = HEIGHT.toLong - terms(9) - terms(7) - terms(8)
                 sigmaProp(
                     cashed && late > 0L && kept >= held &&
-                    (kept - held).toBigInt * 10000L.toBigInt * 21600L.toBigInt >=
-                        terms(0).toBigInt * terms(4).toBigInt * (21600L - late).toBigInt
+                    (kept - held).toBigInt * 10000L.toBigInt * 2160L.toBigInt >=
+                        terms(0).toBigInt * terms(4).toBigInt * (2160L - late).toBigInt
                 )
             }
         }

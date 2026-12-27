@@ -18,7 +18,7 @@ class SeriesRulesSpec extends SeriesSuite {
   private val flatBps = 900L
   private val discountBps = 300L
   private val maxAge = 40L
-  private val lastBlocks = 21600L
+  private val lastBlocks = 2160L
 
   private object Compiled {
     private val cache = scala.collection.mutable.Map.empty[(String, Kind), Contract]
@@ -315,12 +315,12 @@ class SeriesRulesSpec extends SeriesSuite {
     }
   }
 
-  property("an all-ERG lot whose rule fails waits 21600 blocks for the auction state, where the default rule only divides it") {
+  property("an all-ERG lot whose rule fails waits 2160 blocks for the auction state, where the default rule only divides it") {
     withCtx { ctx =>
       for (w <- Seq(World(ctx, ErgBond, identity, None, Some(neverTrue(ctx))), World(ctx, ErgBond))) {
         val p = w.lend(w.poolIn(), w.basicPrice, collateral = Nil)
         val vault = w.liquidate(p)
-        val ready = maturity + 21601
+        val ready = maturity + lastBlocks.toInt + 1
         def lot(height: Int) = w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = true, height), height)
         rejectsAtSigning(w.runner, lot(ready - 1))
         val held = output(accepts(w.runner, lot(ready)), 0)

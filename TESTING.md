@@ -29,10 +29,10 @@ shared with c-bonds; anything in this file or the repository takes precedence ov
 
 ## Series pools
 
-The `ZC_Series_*` contracts and their client have eleven suites, signed offline in both markets:
+The `ZC_Series_*` contracts and their client have fifteen suites, signed offline in both markets:
 
 ```text
-sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
+sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesRenewAppSpec *SeriesLivePlanSpec"
 ```
 
 | Suite | Covers |
@@ -47,7 +47,9 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesLivePlanSpec"
 | `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also covers a pool that old beside an intent or a sweep, and searches the sources for an owner check with no age limit |
 | `SeriesLithosOrderSpec` | The protected order: chained checks, sweeps and fills, forged proofs and progress |
 | `SeriesAppSpec` | The CLI end to end, also with every transaction landing 3 blocks late |
-| `SeriesLivePlanSpec` | Signs every step of `sbt livetest-series`, SigUSD track included, in two different orders |
+| `SeriesRenewSpec` | The withdrawal window, the next cycle and its dates, cycle bounds at the mint, every other term unchanged, and closing early |
+| `SeriesRenewAppSpec` | A series through a slow default, its window and a second cycle, by hand and by a batcher alone; early closing; what holders are told |
+| `SeriesLivePlanSpec` | Signs every step of `sbt livetest-series`, SigUSD and renewing tracks included, in two different orders |
 
 `SeriesMintSpec` fails when the pinned trees or the generated reference stop matching the sources. After an
 intended contract change, run:
@@ -527,3 +529,10 @@ since a seller can name the mint's script. It must also count its mint terms whe
 
 To repeat this, keep the project's own classes off the main classpath: compiled contracts are cached for the life of a class loader, so
 a second removal in one JVM would test the first one's build.
+
+## Renewal and early closing, each check alone (2026-12-27)
+
+Every condition that renewal, early closing, the shorter auctions and their bounds added was removed or moved by one, 39 variants, beside an
+unchanged control. 38 make a spec fail. The other is redundant: the mint's lower limit of 30 terms, because the mint reads the last of them and
+fails when it is missing. `Renew`'s check that R4 stays is also implied by the guard, and `SeriesRenewSpec` runs the operation alone to hold it.
+All 1,114 tests pass.

@@ -142,8 +142,8 @@ object SigmaFiCli {
       |      holders take an unsold lot in kind. If the vault already holds the floor, a thin lot is sold in an
       |      excess auction instead, falling from --auction-opening to nothing over --auction-length blocks,
       |      after which holders take it in kind. Lend offers buy only Selective and Dutch shares.
-      |      zcs1 defaults: 100000000 shares with 6 decimals (1.000000 = 1% of the bond), and a name and
-      |      description built from the bond, such as ZCS-Bond-Shares-3fa2c1. Overriding any of them is nonstandard.
+      |      zcs1 defaults: 100000000 shares with 6 decimals (1.000000 = 1% of the bond), the name ZC Bond Shares
+      |      and a description built from the bond. Overriding any of them is nonstandard.
       |  mint-shares <request box id>       anyone: mint a request's shares; keeps the mint fee
       |  cancel-share-request <request box id>
       |  pull <share vault box id>          anyone: pull a settled bond into its share vault; keeps the pull fee
@@ -199,7 +199,7 @@ object SigmaFiCli {
       |      floor is at least --min-auction-floor and expiry at most --max-auction-expiry (default 0: none).
       |      Buys only bonds with the oracle liquidation rule: its policy measures their collateral. --fees is the
       |      ERG a SigUSD offer carries for fees and box minimums (default 0.5). --deliver-shares has a batcher
-      |      mint each bond unit into shares for you; their zcs1 name leaves the bond out (ZCS-Bond-Shares),
+      |      mint each bond unit into shares for you; their zcs1 description leaves the bond out,
       |      since the offer cannot know it yet.
       |      Token rewards are proportional to original capital: --batcher-budget defaults to 0.2 ERG at
       |      the default 1% --min-fill-percent. --fees also funds box/reserve costs and the expiry refund.
@@ -461,7 +461,7 @@ object Args {
     "collateral-floor", "min-price", "min-auction-floor", "max-auction-expiry", "order", "ask",
     "token", "erg", "opening", "floor", "starts-in", "falls-for", "holds-for",
     "rates", "cutoff", "lend-from", "kink", "cap", "min-loan", "min-deposit", "max-tokens", "loan-charge",
-    "liquidation-charge", "auction-fallback", "fill-fee", "sweep-fee", "erg-reserve", "erg-target", "refill-premium", "units", "min")
+    "liquidation-charge", "auction-fallback", "fill-fee", "sweep-fee", "erg-reserve", "erg-target", "refill-premium", "units", "min", "renews")
 
   /** Splits a shell line on whitespace, keeping "double" or 'single' quoted text together. */
   def tokenize(line: String): Seq[String] = {

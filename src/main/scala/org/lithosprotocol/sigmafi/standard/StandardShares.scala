@@ -190,10 +190,14 @@ trait StandardShares extends AppBase { self: StandardApp =>
       Seq(s"its share count is ${req.shares}, not zcs1's ${StandardMetadata.ShareCount}") else Seq.empty
     count ++ market.fold(Seq("its bond asset was not minted by a standard order")) { m =>
       val generic = StandardMetadata.shares(m, auction, None)
-      val named = bondFacts(req.bondAsset).map(f => StandardMetadata.shares(m, auction, Some(f)))
+      val facts = bondFacts(req.bondAsset)
+      val standard = facts.map(f => StandardMetadata.shares(m, auction, Some(f))).getOrElse(generic)
+      val allowed = Seq(standard, generic, StandardMetadata.oldShares(m, auction, None)) ++ facts.map(f => StandardMetadata.oldShares(m, auction, Some(f)))
       val found = req.metadata.map(StandardMetadata.text)
-      if (found == generic || named.contains(found)) Seq.empty
-      else Seq(s"its name is '${found.headOption.getOrElse("")}', not zcs1's '${named.getOrElse(generic).head}'" +
+      if (allowed.contains(found)) Seq.empty
+      else if (allowed.exists(_.headOption == found.headOption) && found.lift(2).contains(StandardMetadata.ShareDecimals))
+        Seq(s"its description is '${found.lift(1).getOrElse("").take(60)}', not zcs1's '${standard(1).take(60)}'")
+      else Seq(s"its name is '${found.headOption.getOrElse("")}', not zcs1's '${standard.head}'" +
         (if (found.lift(2).exists(_ != StandardMetadata.ShareDecimals))
           s" (and ${found(2)} decimals, not ${StandardMetadata.ShareDecimals})" else ""))
     }

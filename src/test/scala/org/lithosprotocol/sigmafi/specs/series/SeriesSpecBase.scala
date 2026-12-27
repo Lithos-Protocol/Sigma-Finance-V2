@@ -62,7 +62,7 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val charge: Long = if (erg) 100000L else 3L
     val terms: Vector[Long] = edit(Vector(400L, 30L, maturity.toLong, batchingFee, batchingFee, 13000L,
       cutoff.toLong, 1L, 30L, 8000L, 1000L, 5000L, 9800L, 1L, minFee, minFee,
-      12000L, 9000L, 100L, 200L, 100L, 30L, 0L, charge, 500L) ++ (if (erg) Vector(0L, 0L) else Vector(1000000000L, 200L)))
+      12000L, 9000L, 100L, 200L, 100L, 30L, 0L, charge, 500L) ++ (if (erg) Vector(0L, 0L) else Vector(1000000000L, 200L)) ++ Vector(0L, 0L, 0L))
     val seed: Long = if (erg) 20000000000L else 2000L
     val units: Long = if (erg) 1L else 1000000L
     val buffer = 500000000L
@@ -134,7 +134,7 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
 
     def slotTerms(face: Long, price: Long, start: Int, clock: Long = 0L, reserve: Long = terms(4)): ErgoValue[_] =
       longsValue((Seq(face, price) ++ terms.slice(14, 21) ++
-        Seq(clock, slope(face, price, start), reserve, owed(face, reserve), fixed) ++ terms.drop(27)): _*)
+        Seq(clock, slope(face, price, start), reserve, owed(face, reserve), fixed) ++ terms.drop(30)): _*)
     def slotIds(id: ErgoId = lpId, borrower: Contract = borrowerTree(ctx)): ErgoValue[_] =
       bytesValue(id.getBytes ++ hashOf(borrower) ++ settlement.hashedValueBytes)
 
@@ -321,9 +321,9 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val creator = lender(ctx)
     val value = if (w.erg) amount + minBox else w.buffer
     val wallet = funding(ctx, creator, 3, value + 10000000L, w.currency(amount))
-    val text = Seq("ZCS-Series", "Series LP", if (w.erg) "9" else "8")
+    val text = Seq("ZC Bond Series", "Series LP", if (w.erg) "9" else "8")
     val request = UTXO(w.c.mint, value + minBox + batchingFee, Token(wallet.id, markers) +: w.currency(amount),
-      eip4("ZCS-Series-Slot", "Series slot", "0") ++ Seq(bytesValue(hashOf(lenderTree(ctx)) ++ w.rules().bytes),
+      eip4("ZC Bond Series Slot", "Series slot", "0") ++ Seq(bytesValue(hashOf(lenderTree(ctx)) ++ w.rules().bytes),
         longsValue(Seq(batchingFee, if (w.erg) 0L else w.buffer) ++ w.terms: _*), textsValue(text: _*)))
     val in = output(accepts(creator, build(ctx, Seq(wallet), Seq(request), creator.getAddress)), 0)
     val initial = w.pool(amount, amount * w.units, id = in.id, marker = wallet.id)
