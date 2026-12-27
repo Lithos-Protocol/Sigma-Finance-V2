@@ -243,9 +243,11 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
 - The units go to the offer's owner with the offer's id in R7. The owner redeems them, and in a series that renews must do so in the
   withdrawal window or stay in for another cycle.
 - **A loan can still go bad just after the purchase,** as a bond can.
-- **Two loans with the same price, repayment and start** cannot be told apart by the totals. If one is repaid and swept in the same block as the
+- **Loans with equal totals,** most simply two with the same price, repayment and start, cannot be told apart. If one is repaid and swept in the same block as the
   purchase, it can be counted in place of the other, a bad one. It needs both loans, and the gain is at most what the bad one lost.
 - **After about four years** offers stop buying a renewing series' units, since its mint request is then too old to prove anything. People still can.
+- **A SigUSD pool can refill more than once.** Only the ERG it can buy now is taken off. Loans made after the purchase use ERG and reopen the gap. The ERG
+  stays with the holders, so what they lose by it is the premium.
 - An offer buys no units of a series on other rules than the defaults.
 
 ## Limits to know before using one

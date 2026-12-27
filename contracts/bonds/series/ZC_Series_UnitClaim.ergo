@@ -41,7 +41,8 @@
     // A data input may have been spent earlier in this same block. So a loan repaid and swept in this block still reads as
     // live, and its cash is in the pool already. Were a loan allowed to be missing without a word, that one could stand in
     // for a bad one and count twice. All slots together must therefore match the pool's count, face, principal and slope.
-    // LIMIT: two loans equal in all three (same price, face and start) can still stand in for each other this way.
+    // LIMIT: loans whose totals are equal, most simply two with the same price, face and start, can still stand in for
+    // each other this way.
     //
     // ASSUMPTIONS
     // A slot token exists only in the pool and its genuine slots, so its holder needs no script check. The bond script
