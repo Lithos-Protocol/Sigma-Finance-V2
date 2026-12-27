@@ -121,8 +121,8 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         val s = renewing(Scene(m))
         val posted = w.cli(l, s.create).head
         def text(box: org.lithosprotocol.sigmafi.mutations.InputUTXO) = (4 to 6).map(r => StandardMetadata.text(bytesReg(box, r).get))
-        text(posted) shouldBe Seq("ZC Bond Series Slot", s"""{"zcs":1,"type":"series slot","market":"$m","renews":9000,"note":"Verify on chain."}""", "0")
-        text(w.cli(executor(ctx), s"mint-series ${posted.id}").head) shouldBe Seq("ZC Bond Series",
+        text(posted) shouldBe Seq("ZC Pooled Bond Series Slot", s"""{"zcs":1,"type":"series slot","market":"$m","renews":9000,"note":"Verify on chain."}""", "0")
+        text(w.cli(executor(ctx), s"mint-series ${posted.id}").head) shouldBe Seq("ZC Pooled Bond Series",
           s"""{"zcs":1,"type":"series unit","market":"$m","renews":9000,"note":"Verify on chain."}""", if (s.erg) "9" else "8")
         val id = posted.id
         val t = w.pool(id).terms

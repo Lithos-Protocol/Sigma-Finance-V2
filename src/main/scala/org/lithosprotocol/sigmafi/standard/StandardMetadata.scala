@@ -33,8 +33,8 @@ object StandardMetadata {
    */
   val BondName = "ZC Bond Unit"
   val ShareName = "ZC Bond Shares"
-  val SeriesName = "ZC Bond Series"
-  val SeriesSlotName = "ZC Bond Series Slot"
+  val SeriesName = "ZC Pooled Bond Series"
+  val SeriesSlotName = "ZC Pooled Bond Series Slot"
   val WrapName = "SigmaFi Wrap Receipt"
 
   /** Names zcs1 wrote until December 2026, which tokens made then keep. Readers accept them; nothing writes them. */

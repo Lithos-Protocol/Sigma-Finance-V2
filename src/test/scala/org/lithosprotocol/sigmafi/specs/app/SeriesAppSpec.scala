@@ -464,13 +464,13 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       }
       val posted = w.cli(lender(ctx), s.create)
       val maturity = w.h + 4000L
-      named(posted, posted.head.tokens.head.id) shouldBe Seq("ZC Bond Series Slot",
+      named(posted, posted.head.tokens.head.id) shouldBe Seq("ZC Pooled Bond Series Slot",
         s"""{"zcs":1,"type":"series slot","market":"$m","maturity":$maturity,"note":"Verify on chain."}""", "0")
 
       val minted = w.cli(executor(ctx), s"mint-series ${posted.head.id}")
       val id = posted.head.id
       named(minted, id) shouldBe StandardMetadata.series(m, w.pool(id).terms)
-      named(minted, id).head shouldBe "ZC Bond Series"
+      named(minted, id).head shouldBe "ZC Pooled Bond Series"
 
       val back = Units.amount(s.raw(5) * 103 / 100, m).split(" ").head
       val order = w.cli(borrower(ctx), s.order(5, back, if (s.erg) 9 else 600, maturity)).head

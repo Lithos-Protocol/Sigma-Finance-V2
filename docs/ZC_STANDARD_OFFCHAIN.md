@@ -148,8 +148,8 @@ them apart.
 |---|---|
 | Bond unit | `ZC Bond Unit` |
 | Shares of a bond, plain, Selective or Dutch, however they were made | `ZC Bond Shares` |
-| Units of a series pool | `ZC Bond Series` |
-| A series' slot token, which marks its loans | `ZC Bond Series Slot` |
+| Units of a series pool | `ZC Pooled Bond Series` |
+| A series' slot token, which marks its loans | `ZC Pooled Bond Series Slot` |
 | Wrap receipt | `SigmaFi Wrap Receipt` |
 
 - **Show the terms beside the name.** Two tokens of one kind look the same in a wallet list. The description and the token
