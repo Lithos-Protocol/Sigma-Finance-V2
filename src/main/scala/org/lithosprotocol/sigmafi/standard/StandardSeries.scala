@@ -110,6 +110,87 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     case None => if (s.ready) CashPosition else AuctionPosition
   })
 
+  // ═══ UNITS AS A CLAIM ═════════════════════════════════════════════════════
+
+  /** The open series `token` is a unit of, or None. Refused when a pool box names the token and the series mint did not make it. */
+  private[standard] def seriesOf(token: ErgoId): Option[SeriesPool] =
+    poolNaming(token).map(p => if (seriesVerified(p)) p else fail(fakeUnits(token)))
+  private def poolNaming(token: ErgoId): Option[SeriesPool] =
+    decoded(nodeApi.unspentByTokenId(token.toString)).flatMap(series.asPool).find(_.lpId == token)
+  /** Why units of `token` prove nothing: a pool box holds them, though no series mint minted them. */
+  def fakeUnits(token: ErgoId): String =
+    s"$token sits in a series pool box, but the standard series mint did not mint it: anyone can make such a box, so it claims nothing"
+  def unverifiedUnits(token: ErgoId): Boolean = poolNaming(token).exists(p => !seriesVerified(p))
+
+  /** Why offer `o` would count this loan as nothing at the oracle price `p`: it asks of each what it asks of a bond it buys. */
+  private def uncounted(o: StdOffer, h: SeriesPosition, p: OracleState): Option[String] = (h.state match {
+    case LivePosition(b) =>
+      if (b.payload.size < 2 || b.payload(0) < o.floorBps || b.payload(1) < o.maxAge)
+        Some(s"its own ratio is under ${Units.percent(o.floorBps)} or it accepts no oracle ${o.maxAge} blocks old")
+      else if (b.feeReserve < o.feeReserve) Some(s"its liquidation reserve is under the offer's ${Fmt.erg(o.feeReserve)}")
+      else if (!protocol.cover(b, p.price).exists { case (c, d) => c * 10000 >= d * b.payload(0) })
+        Some(s"it is at ${protocol.ratioBps(b, p.price).fold("?")(Units.percent)}, under its own ${Units.percent(b.payload(0))} ratio")
+      else if (protocol.reserveOverCharge(b, p.price)) Some("its liquidation reserve is worth more than the 5% charge")
+      else None
+    case SettledPosition(v) => Some(if (v.liquidated) "liquidated" else "repaid, not swept yet")
+    case AuctionPosition => Some("its collateral is for sale")
+    case CashPosition => Some("settled, not swept yet")
+    case UnknownPosition => Some("its bond cannot be read")
+  }).map(why => s"loan ${h.slot.box.id}: $why")
+
+  /**
+   * Units of `p` as offer `o` would buy them, given the pool's slots, or why it would not whatever the price. A loan that is
+   * not live or not as well covered as the offer asks counts as nothing, which only lowers what the units are worth to it.
+   */
+  private[standard] def unitClaim(o: StdOffer, p: SeriesPool, held: Seq[SeriesPosition], price: Option[OracleState]): Either[String, UnitClaim] = {
+    val next = height.toLong + 1L
+    val rule = series.market(o.market).unitClaim
+    if (o.unitRule.isEmpty) Left("it does not buy units of series pools")
+    else if (!o.unitRule.exists(_.sameElements(rule.hashedValueBytes))) Left("it names a unit rule this client does not know")
+    else if (p.market != o.market) Left(s"it lends in ${o.market}, the series in ${p.market}")
+    else if (!p.rules.same(standardRules(p.market))) Left("the series does not run on the standard rules")
+    // A script sees the height it is built at when signed offline, and the next one when included.
+    else if (height.toLong < p.terms.cutoff) Left(s"offers buy units from the deposit cutoff, height ${p.terms.cutoff}: until then new deposits share the interest")
+    else if (next >= p.terms.maturity) Left(s"the series matured at height ${p.terms.maturity}: its units are redeemed, not sold to offers")
+    else if (held.size != p.count) Left(s"only ${held.size} of the series' ${p.count} loan(s) were found: the node's index may be behind")
+    else if (!underRentAge(p.box)) Left("the pool box is about four years old and must be refreshed first")
+    else price match {
+      case None => Left("the node's index has no single USD oracle pool box")
+      case Some(x) if next - x.created > o.maxAge => Left(s"the oracle price is older than the offer's ${o.maxAge} blocks")
+      case Some(x) =>
+        def order(id: ErgoId): BigInt = BigInt(id.getBytes) // Signed, as byteArrayToBigInt compares.
+        val (good, bad) = held.partition(uncounted(o, _, x).isEmpty)
+        val counted = good.collect { case SeriesPosition(s, LivePosition(b)) => s -> b }.sortBy { case (_, b) => order(b.asset) }
+        val total = p.repays(counted.map(_._1), height.toLong, x.price)
+        if (total <= 0 || !total.isValidLong) Left("nothing the series holds can be counted")
+        else Try(youngOrigin(p.lpId.toString, "the request that minted the units")).toEither.left.map(_.getMessage).right.map(request =>
+          UnitClaim(p, request, x, counted, bad.map(_.slot).sortBy(s => order(s.box.id)), bad.flatMap(uncounted(o, _, x)), total.toLong))
+    }
+  }
+
+  /**
+   * The least raw units worth selling at once: enough to claim one raw unit of the lending currency. A SigUSD series has a
+   * million units to the cent, so a smaller sale would round to nothing.
+   */
+  private[standard] def unitLot(p: SeriesPool): Long = {
+    val whole = BigInt(p.cash) + p.face
+    if (whole <= 0) 1L else ((BigInt(p.supply) + whole - 1) / whole).max(1).toLong
+  }
+
+  /** What units of `p` are, for someone about to sell (`selling`) or buy `units` of them. */
+  private[standard] def unitNotes(p: SeriesPool, units: Long, selling: Boolean): Seq[String] = {
+    val t = p.terms
+    val now = height.toLong
+    val whole = BigInt(p.cash) + p.face
+    Seq(s"${formatUnits(units, p.market)} units of series ${p.lpId}: worth ${Units.amount(p.worth(units, math.min(now, t.maturity)), p.market)} now, and " +
+      s"${Units.amount((whole * units / p.supply).toLong, p.market)} at height ${t.maturity} if every loan is repaid") ++
+      (if (now >= t.maturity) Seq(s"the series has matured: its units can be redeemed (`redeem-series ${p.lpId}`)")
+      else if (selling && now < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can buy them, or deposit instead")
+      else if (selling) Seq("lend offers that take pooled units can buy them")
+      else Seq(s"you redeem them yourself from height ${t.maturity} (`redeem-series ${p.lpId}`), once its loans are settled; a default can delay that by up to five days")) ++
+      (if (selling) Nil else stayNotes(t))
+  }
+
   private def slotOf(id: String): SeriesSlot = {
     val s = series.asSlot(unspent(id)).getOrElse(fail(s"$id is not a series position"))
     if (!seriesPools().exists(p => p.lpId == s.lpId && p.slotToken == s.marker.id && seriesVerified(p)))
@@ -411,17 +492,32 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   private def checkDepositExpiry(p: SeriesPool, expiry: Long): Unit =
     if (expiry > p.terms.cutoff) fail(s"a resting deposit must expire by the deposit cutoff, height ${p.terms.cutoff}, not at $expiry")
 
+  /** A loan the pool counts and the index does not show is as unknown as one whose bond cannot be read. */
+  private def doubtfulLoans(p: SeriesPool, held: Seq[SeriesPosition]): Long = held.count(_.doubtful) + math.max(0L, p.count - held.size)
+
+  /** The live loans whose collateral an oracle prices under their repayment. */
+  private def shortLoans(held: Seq[SeriesPosition]): Int = {
+    val price = Try(oracle()).toOption.flatten
+    held.map(_.state).collect { case LivePosition(b) => b }.count(b => price.exists(o => protocol.ratioBps(b, o.price).exists(_ < 10000L)))
+  }
+
+  /** What makes units of `p` worth less than its cash and every loan in full, which is how their worth is stated. */
+  private[standard] def unitRisks(p: SeriesPool): Seq[String] = {
+    val held = positions(p)
+    val (off, short) = (doubtfulLoans(p, held), shortLoans(held))
+    (if (off == 0L) Nil else Seq(s"WARNING: $off of the series' ${p.count} loan(s) ended in a liquidation or cannot be read, and still count in full above")) ++
+      (if (short == 0) Nil else Seq(s"WARNING: $short live loan(s) hold less oracle-priced collateral than they repay, and count in full above"))
+  }
+
   private def depositWarnings(p: SeriesPool, allowUnswept: Boolean): Seq[String] = {
     val held = positions(p)
-    // A loan the pool counts and the index does not show is as unknown as one whose bond cannot be read.
-    val off = held.count(_.doubtful) + math.max(0L, p.count - held.size)
+    val off = doubtfulLoans(p, held)
     if (off > 0L && !allowUnswept)
       fail(s"$off of the series' ${p.count} loans ended in a liquidation, or cannot be read, and are not swept yet: " +
         "the price still counts them in full, so a deposit now could pay for a loss. Wait for the sweep (`sweep-series`), or pass --allow-unswept")
-    val price = Try(oracle()).toOption.flatten
-    val short = held.map(_.state).collect { case LivePosition(b) => b }.filter(b => price.exists(o => protocol.ratioBps(b, o.price).exists(_ < 10000L)))
+    val short = shortLoans(held)
     (if (off == 0L) Nil else Seq(s"WARNING: $off loan(s) liquidated or not found still count in full in the price (--allow-unswept)")) ++
-      (if (short.isEmpty) Nil else Seq(s"WARNING: ${short.size} live loan(s) hold less oracle-priced collateral than they repay, but count in full in the price"))
+      (if (short == 0) Nil else Seq(s"WARNING: $short live loan(s) hold less oracle-priced collateral than they repay, but count in full in the price"))
   }
 
   /**

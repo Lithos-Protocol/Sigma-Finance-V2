@@ -42,6 +42,8 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesRenewAppSpec *SeriesLivePlan
 | `SeriesLiquiditySpec` | Direct and resting deposits and redemptions, quote heights, rounding, early redemption, close |
 | `SeriesSlotSpec` | Sweeps, pulls, auctions, lots already in the lending currency, the borrower's surplus, 30-token lots |
 | `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own loan through its real rule |
+| `SeriesUnitOfferSpec` | Lend offers buying units: the genuine pool, the claim, every slot shown, each loan's cover, the dates, cost with 200 loans, and that no pool operation lowers what a unit repays |
+| `SeriesUnitAppSpec` | Units from the CLI: sold to an offer by the batch and redeemed, bought by a person, left out by an offer, and fakes refused |
 | `SeriesRulesSpec` | A second pricing and settlement rule from loan to sweep, rules that allow or refuse everything, and the slot's last resort |
 | `SeriesRefreshSpec` | Pool and slot refresh |
 | `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also covers a pool that old beside an intent or a sweep, and searches the sources for an owner check with no age limit |
@@ -536,3 +538,11 @@ Every condition that renewal, early closing, the shorter auctions and their boun
 unchanged control. 38 make a spec fail. The other is redundant: the mint's lower limit of 30 terms, because the mint reads the last of them and
 fails when it is missing. `Renew`'s check that R4 stays is also implied by the guard, and `SeriesRenewSpec` runs the operation alone to hold it.
 All 1,114 tests pass.
+
+## Lend offers that buy units, each check alone (2026-12-27)
+
+Every condition of `ZC_Series_UnitClaim`, and those `LendOffer` gained or changed, was removed in turn: 45 variants. All make a spec fail
+in `SeriesUnitOfferSpec` or `ZcOfferShellSpec`, after three of them got a sharper case. A 46th condition was redundant and is gone.
+
+To run suites in parallel, export the classpath once (`sbt "export Test/fullClasspath"`) and give each JVM a part of the suites through
+`org.scalatest.tools.Runner -s`. The whole suite takes under two minutes that way with five JVMs.

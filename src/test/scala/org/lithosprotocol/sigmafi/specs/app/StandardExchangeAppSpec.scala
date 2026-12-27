@@ -352,7 +352,7 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
       val stale = w.seedFrom(o, UTXO(protocol.market(Market.Erg).offer, erg("2"), Seq.empty,
         Seq(bytesValue(hashOf(w.app(o).myTree)),
           longsValue(0L, 1L, 262800L, fee, reserve, 13000L, w.h.toLong, 1L, 30L, 0L, 0L),
-          bytesValue(protocol.market(Market.Erg).policy.hashedValueBytes), longsValue(), textsValue(), bytesValue(Array.empty[Byte]))))
+          bytesValue(StandardProtocol.offerRules(protocol.market(Market.Erg).policy, None)), longsValue(), textsValue(), bytesValue(Array.empty[Byte]))))
       val o0 = w.nano(o)
       w.run(e, w.app(e).refundOffer(stale.id.toString))
       w.nano(o) shouldBe o0 + erg("2") - fee

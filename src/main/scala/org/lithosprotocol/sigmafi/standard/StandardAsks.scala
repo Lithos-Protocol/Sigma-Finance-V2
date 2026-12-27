@@ -85,7 +85,8 @@ trait StandardAsks extends AppBase { self: StandardApp =>
 
   /**
    * Put `amount` raw units of a token this wallet holds up for sale, paid in `market`'s asset. A yield ask needs
-   * the token to be a standard bond unit or its shares, and is paid in that bond's own asset.
+   * the token to be a standard bond unit or its shares, and is paid in that bond's own asset. Units of a series sell at a
+   * fixed price: a yield ask reads one bond.
    */
   def sell(tokenId: String, amount: Long, market: Market, price: AskPrice, minFillAsked: Option[Long], expiry: Long,
            refundFee: Long, guard: Option[SaleGuard] = None): Prepared = {
@@ -93,11 +94,13 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val held = walletBoxes.flatMap(_.tokens).filter(_.id == token).map(_.amount).sum
     if (amount < 1L || amount > held) fail(s"this wallet holds $held of $tokenId; sell 1 to $held")
     // zcs1: shares sell in lots that pay at least one raw unit of the repayment, unless the seller says otherwise.
-    val lot = shareLot(token)
+    val pool = seriesOf(token)
+    val lot = shareLot(token).orElse(pool.map(unitLot))
     val minFill = minFillAsked.getOrElse(lot.getOrElse(1L))
     if (minFill < 1L) fail("the minimum fill must be at least 1")
     val lotNotes = lot.filter(l => amount < l || minFill < l).map(l =>
-      s"WARNING: fills under $l shares claim less than one raw unit of the bond's repayment, which rounds to nothing").toSeq
+      s"WARNING: fills under $l ${if (pool.isDefined) "raw units" else "shares"} claim less than one raw unit of the repayment, which rounds to nothing").toSeq ++
+      pool.toSeq.flatMap(unitNotes(_, amount, selling = true))
     if (expiry <= height.toLong + 1L) fail("the ask's expiry must be above the current height")
     if (refundFee < 0L) fail("the refund fee cannot be negative")
     if (guard.isDefined || price.isInstanceOf[YieldPrice])
@@ -114,7 +117,9 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     def pricedAsk(num: Long, den: Long, line: YieldLine): (Contract, Seq[ErgoValue[_]]) = {
       if (num <= 0L || den <= 0L) fail("the price floor must be positive")
       if (!line.valid) fail("the yield cannot be negative, and its end height must be above the current height")
-      val (asset, whole) = bondOf(token).getOrElse(fail(s"$tokenId is not a standard bond unit or its shares"))
+      val (asset, whole) = bondOf(token).getOrElse(fail(
+        if (pool.isDefined) "units of a series sell at a fixed --price only: a yield ask or a sale guard reads one bond"
+        else s"$tokenId is not a standard bond unit or its shares"))
       val bondMarket = assetMarket(asset).getOrElse(fail(s"bond $asset was not minted by a standard order"))
       if (bondMarket != market) fail(s"a yield ask or a guarded ask is paid in its bond's asset: use --market $bondMarket")
       val c = protocol.market(market)
@@ -246,6 +251,10 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     if (unverifiedShares(ask.token.id))
       fail(s"${ask.token.id} sits in a share vault that names a bond, but no standard share mint minted it: anyone can " +
         "make such a vault, so it claims nothing. This client does not buy it")
+    val pool = seriesOf(ask.token.id)
+    pool.map(p => unknownRules(p.market, p.rules)).filter(_.nonEmpty).foreach(r => fail(s"series ${ask.token.id} runs a ${r.mkString(" and a ")} this " +
+      "client does not know, so it cannot say what its units claim. This client does not buy them"))
+    val unitWarnings = pool.toSeq.flatMap(p => unitNotes(p, n, selling = false) ++ unitRisks(p))
     val live = liveBondOf(ask.token.id)
     if (verifiedShareVault(ask.token.id).exists(_.dutch) && live.exists(_.collateral.size > MaxCollateralTokens))
       fail(s"bond ${live.get.asset} carries ${live.get.collateral.size} distinct collateral tokens (over the " +
@@ -266,7 +275,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val outputs = askPayout(ask, n, paid) +: rest.toSeq
     prepare(s"Buy $n of ${ask.token.id}", plan(Seq(askInput(ask, 0, rest.map(_ => 1))), outputs,
       dataInputs = bond.map(_.box).toSeq ++ guardOracle.map(_.box)),
-      s"pay ${Units.amount(paid, ask.market)} to the seller for $n of ${ask.token.id}" +: coverNotes)
+      s"pay ${Units.amount(paid, ask.market)} to the seller for $n of ${ask.token.id}" +: (coverNotes ++ unitWarnings))
   }
 
   /** The live bond behind a bond unit or its shares, or None for any other token or a settled bond. */

@@ -47,7 +47,7 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
     withCtx { ctx =>
       val unknown = bytesValue(Array.fill(32)(5.toByte))
       Seq[(String, (SeriesWorld, InputUTXO) => InputUTXO)](
-        "policy" -> ((w, box) => forged(w, other(ctx), box, 6, unknown)),
+        "policy" -> ((w, box) => forged(w, other(ctx), box, 6, bytesValue(Array.fill(64)(5.toByte)))),
         "continuation too large" -> { (w, box) =>
           val short = box.toUTXO.withRegNum(7, longsValue(1000L, 2000000L, 2000000L))
             .withRegNum(9, bytesValue(protocol.contracts.fractionalMint.hashedPropBytes))

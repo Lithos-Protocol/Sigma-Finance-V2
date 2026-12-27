@@ -33,7 +33,7 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
     UTXO(protocol.market(Market.Erg).offer, value, Seq.empty,
       Seq(bytesValue(hashOf(tree(owner).ergoTree)),
         longsValue(0L, 1L, 262800L, fee, reserve, 13000L, expiry.getOrElse(w.h.toLong), 1L, 30L, 0L, 0L),
-        bytesValue(protocol.market(Market.Erg).policy.hashedValueBytes), longsValue(), textsValue(), bytesValue(Array.empty[Byte])))
+        bytesValue(StandardProtocol.offerRules(protocol.market(Market.Erg).policy, None)), longsValue(), textsValue(), bytesValue(Array.empty[Byte])))
 
   private def text(box: org.lithosprotocol.sigmafi.mutations.InputUTXO, r: Int): Option[String] = bytesReg(box, r).map(StandardMetadata.text)
 

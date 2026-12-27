@@ -19,7 +19,7 @@ class ZcStandardAuditSpec extends AnyPropSpec with ZcStandardSpecBase {
     UTXO(marketOf(ctx, ErgBond).offer, ergCapital, Seq.empty[Token], Seq(
       bytesValue(hashOf(lenderTree(ctx))),
       longsValue(0L, 1L, 100000L, batchingFee, batchingFee, 13000L, ctx.getHeight + 5000L,
-        1L, 30L, 0L, 1000000L), bytesValue(policy.hashedValueBytes),
+        1L, 30L, 0L, 1000000L), bytesValue(offerRules(policy)),
       longsValue(), textsValue(), bytesValue(Array.emptyByteArray)))
 
   private def issuing(ctx: BlockchainContext, kind: Kind, priced: Boolean): Flow = {

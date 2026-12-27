@@ -12,6 +12,7 @@ import org.lithosprotocol.sigmafi.standard.Market
  *    from an ask, repaid, pulled and swept. Deposits direct, resting, protected, refunded and refused.
  *    After maturity an early redemption, the sweep, a resting redemption and the close.
  *  - Q: a series that collects deposits before its first lending height, then lends once and closes
+ *  - O: units of a series with a loan out, sold through an ordinary ask to a lend offer once deposits have stopped
  *  - X: a series request cancelled before anyone mints it
  *  - C: a series its only holder closes before maturity
  *  - N (with `--renew`): a series that opens its withdrawal window, starts a second cycle and takes a deposit in it, about
@@ -42,7 +43,7 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
     "K" -> (setup + maturityBlocks - CutoffGap), "M" -> (setup + maturityBlocks)) ++
     (if (renew) Seq("NK" -> (setup + RenewLife - RenewGap), "NM" -> (setup + RenewLife), "NE" -> (setup + RenewLife + RenewWindow + RenewSlack)) else Nil)
   def briefing(transactions: Int, maturityBlocks: Int): String =
-    s"""Loans are 0.1 ERG${if (sigUsd) " and 1 SigUSD" else ""}. At most about ${if (sigUsd) "4 ERG and 18 SigUSD" else "3.5 ERG"} sits in contracts at once, and
+    s"""Loans are 0.1 ERG${if (sigUsd) " and 1 SigUSD" else ""}. At most about ${if (sigUsd) "4.5 ERG and 18 SigUSD" else "4.2 ERG"} sits in contracts at once, and
        |all of it comes back to this wallet; the cost is the miner fees, about ${transactions + 5} x 0.001 ERG.
        |
        |The series mature $maturityBlocks blocks after the setup and close about 15 blocks later: roughly
@@ -215,6 +216,31 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
       after = Seq("S1"), binds = Seq(out("seriesX", 0))),
     tx("X2", "X cancel", "Cancel it", "cancel-series {seriesX}", "The seed comes back and the slot token burns.", after = Seq("X1")))
 
+  // Units sold to a lend offer, between the cutoff and maturity.
+  private val O = "O units to an offer"
+  private val offered = Seq(
+    tx("O1", O, "Post series O: 0.3 ERG", s"create-series --capital 0.3 $Terms --auction-opening 300 --auction-floor 200", "Its units will be sold like a bond.",
+      after = Seq("S1"), binds = Seq(out("seriesO", 0))),
+    tx("O2", O, "Mint series O", "mint-series {seriesO}", "As P2.", after = Seq("O1"), binds = Seq(out("poolO", 1)), check = Check.PoolLoans("poolO", 0L)),
+    tx("O3", O, "Order 8 for series O", s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.2 $Rule", "An ordinary order.",
+      after = Seq("S1"), binds = Seq(out("order8", 0))),
+    tx("O4", O, "Lend to order 8", "lend-series {seriesO} --order {order8}", "So that the units claim a loan beside the cash.", after = Seq("O3"), settled = Seq("O2"),
+      binds = Seq(out("slot8", 0), out("bond8", 1), out("poolO", 3)), check = Check.PoolLoans("poolO", 1L)),
+    tx("O5", O, "Sell 0.2 units for 0.2 ERG", "sell {seriesO} --amount 200000000 --price 0.2", "The same ask a bond is sold with.",
+      settled = Seq("O2"), binds = Seq(out("askO", 0))),
+    tx("O6", O, "A lend offer of 0.3 ERG that takes pooled units", "create-offer --capital 0.3 --yield 1 --collateral-floor 130 --oracle-age 720 --fee-reserve 0.005 --batcher-fee 0.002",
+      "Offers take them unless their lender says no.", after = Seq("S1"), binds = Seq(out("offerO", 0))),
+    refusal("O7x", O, "It buys no units while deposits are open", "match-offer {offerO} --ask {askO}", "Until the cutoff a new deposit would share the interest of loans already made.",
+      "from the deposit cutoff", after = Seq("O5", "O6"), settled = Seq("O4"), gate = Before("K")),
+    tx("O7", O, "Match the offer with the ask, from K and before M", "match-offer {offerO} --ask {askO}",
+      "The offer's contract proves the pool, its cash and its loan, and pays by its own yield. The units go to the offer's owner, this wallet.",
+      after = Seq("O7x"), gate = Reached("K"), binds = Seq(out("offerO", 2))),
+    tx("O8", O, "Cancel what is left of the offer", "cancel-offer {offerO}", "Returns the capital it did not spend.", after = Seq("O7")),
+    tx("O9", O, "Repay loan 8", "repay {bond8}", "Before M.", after = Seq("O7", "O4")),
+    tx("O10", O, "Sweep it", "sweep-series {seriesO}", "The pool holds only cash.", after = Seq("O9"), binds = Seq(out("poolO", 0)), check = Check.PoolLoans("poolO", 0L)),
+    tx("O11", O, "Redeem and close series O at M", "redeem-series {seriesO}", "Units an offer bought redeem as any others.", after = Seq("O10"),
+      gate = Reached("M"), check = Check.TokenGone("seriesO")))
+
   // A series ended by its only holder.
   private val C = "C close early"
   private val early = Seq(
@@ -281,9 +307,10 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
     end("Z1", "no units of an open series", "series --mine", "0 open series"),
     end("Z2", "no open orders", "orders --mine", "No open orders."),
     end("Z3", "no bonds as a borrower", "bonds --mine", "No bonds."),
-    end("Z4", "no asks", "asks --mine", "No asks."))
+    end("Z4", "no asks", "asks --mine", "No asks."),
+    end("Z5", "no lend offers", "offers --mine", "No lend offers."))
 
-  val steps: Seq[Step] = basics ++ series ++ early ++ (if (renew) renewal else Nil) ++ (if (sigUsd) dollars else Nil) ++ last
+  val steps: Seq[Step] = basics ++ series ++ offered ++ early ++ (if (renew) renewal else Nil) ++ (if (sigUsd) dollars else Nil) ++ last
 }
 
 object SeriesLivePlan {

@@ -174,6 +174,8 @@ object SigmaFiCli {
       |      262800 blocks, fees excluded. With --end-yield it moves in a straight line from --yield now to
       |      --end-yield at the end (default: the ask's expiry). With --yield, --price is an optional floor for
       |      the total amount.
+      |      Units of a series pool sell at a fixed --price, --amount in raw units (`sell <series id>`). Lend offers
+      |      that take pooled units buy them from the pool's deposit cutoff to its maturity.
       |      A claim on a loan in a market without a price oracle sells at a fixed --price only, in any market.
       |      Shares' --min-fill defaults to the least lot that claims a raw unit of the repayment.
       |      --min-cover adds a sale guard to a bond unit or its shares, at either price: the ask sells only
@@ -191,7 +193,7 @@ object SigmaFiCli {
       |               [--batcher-budget <ERG>] [--min-fill-percent <percent>] [--refund-fee <ERG>] (token offers)
       |               [--batcher-fee <ERG>] [--fee-reserve <ERG>] [--oracle-age <blocks>] [--expires-in <blocks>]
       |               [--fees <ERG>] [--min-auction-floor <percent> --max-auction-expiry <blocks>]
-      |               [--deliver-shares [share and vault options as for fractionalize]]
+      |               [--no-pooled-units] [--deliver-shares [share and vault options as for fractionalize]]
       |      --curve lists up to 20 points of simple yield per 262800 blocks and blocks left to maturity, e.g.
       |      8:21600,10:131400,12:262800: a bond is bought at the yield on the straight line between the points
       |      around its maturity (flat beyond the ends). --yield is the minimum at every maturity, and with no
@@ -201,6 +203,8 @@ object SigmaFiCli {
       |      ERG a SigUSD offer carries for fees and box minimums (default 0.5). --deliver-shares has a batcher
       |      mint each bond unit into shares for you; their zcs1 description leaves the bond out,
       |      since the offer cannot know it yet.
+      |      It also buys units of series pools, by the same yield, term and collateral terms applied to every loan it
+      |      counts, unless --no-pooled-units. They come to this wallet, and you redeem them yourself.
       |      Token rewards are proportional to original capital: --batcher-budget defaults to 0.2 ERG at
       |      the default 1% --min-fill-percent. --fees also funds box/reserve costs and the expiry refund.
       |  cancel-offer <offer box id>
@@ -448,7 +452,7 @@ case class Args(command: Option[String], positional: Seq[String], options: Map[S
 object Args {
   val Flags: Set[String] = Set("send", "mine", "liquidatable", "help", "old", "from-collateral", "dutch", "run",
     "deliver-shares", "exact-maturity", "mempool", "allow-liquidatable", "no-fill-guard",
-    "queue", "protected", "lithos-only", "early", "allow-unswept", "gift", "refill")
+    "queue", "protected", "lithos-only", "early", "allow-unswept", "gift", "refill", "no-pooled-units")
   val SessionOptions: Set[String] = Set("node", "api-key", "wallet-pass", "address", "fee")
   val Options: Set[String] = SessionOptions ++ Set(
     "principal", "principal-token", "repayment", "collateral-erg", "collateral-token", "batching-fee",

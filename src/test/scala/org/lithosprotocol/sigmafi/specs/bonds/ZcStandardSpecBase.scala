@@ -111,7 +111,11 @@ trait ZcStandardSpecBase extends BondSpecBase {
   }
 
   protected def offerSuccessor(box: UTXO, id: ErgoId): UTXO =
-    box.withRegNum(6, bytesValue(box.parseCollReg[Byte](2).take(32) ++ id.getBytes))
+    box.withRegNum(6, bytesValue(box.parseCollReg[Byte](2).take(64) ++ id.getBytes))
+
+  /** A lend offer's R6: its collateral policy, and the rule it buys units of a series by, or zeros for none. */
+  protected def offerRules(policy: Contract, unitRule: Contract = null): Array[Byte] =
+    org.lithosprotocol.sigmafi.standard.StandardProtocol.offerRules(policy, Option(unitRule))
 
   /**
    * `fixedMaturity` overrides a fixed-height order's maturity. `extra` is the borrower payload from

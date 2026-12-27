@@ -17,16 +17,18 @@ case class OfferDelivery(terms: ShareTerms)
  * a token offer carries for batcher fees and box minimums (an ERG offer pays them from its capital). `yieldBps`
  * is the minimum yield at every maturity; `curve` adds up to 20 (yield bps, blocks left) points, interpolated
  * in straight lines. `auctionExpiry` bounds how long a Dutch-pair share's unsold auction can hold its holders.
+ * `pooledUnits` lets it buy units of series pools too.
  */
 case class OfferSpec(market: Market, capital: Long, fees: Long, yieldBps: Long, minBlocks: Long, maxBlocks: Long,
                      batcherFee: Long, feeReserve: Long, floorBps: Long, maxAge: Long, expiry: Long, minPrice: Long,
                      auctionFloorBps: Long, auctionExpiry: Long, delivery: Option[OfferDelivery],
-                     minFillBps: Long = 100L, batcherBudget: Option[Long] = None, curve: Seq[(Long, Long)] = Seq.empty)
+                     minFillBps: Long = 100L, batcherBudget: Option[Long] = None, curve: Seq[(Long, Long)] = Seq.empty,
+                     pooledUnits: Boolean = true)
 
 /**
  * Lend offers: ZC_Standard_LendOffer with ZC_Standard_ERG_SigUSD_CollateralPolicy. Creating, cancelling and
  * refunding one, and matching it, which any batcher does for the offer's fee: against a standard order (a new
- * bond) or against an ask selling a bond unit or shares of one.
+ * bond) or against an ask selling a bond unit, shares of one, or units of a series pool.
  */
 trait StandardOffers extends AppBase { self: StandardApp =>
 
@@ -79,14 +81,14 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     }
     val terms = Seq(s.yieldBps, s.minBlocks, s.maxBlocks, s.batcherFee, s.feeReserve, s.floorBps, s.expiry,
       s.minPrice, s.maxAge, s.auctionFloorBps, s.auctionExpiry) ++ budgetTerms ++ s.curve.flatMap { case (y, d) => Seq(y, d) }
-    val regs = Seq(bytesValue(hashOf(myTree)), longsValue(terms: _*),
-      bytesValue(protocol.market(m).policy.hashedValueBytes), longsValue(fractional: _*), metadata, bytesValue(mint))
+    val rules = offerRules(protocol.market(m).policy, if (s.pooledUnits) Some(series.market(m).unitClaim) else None)
+    val regs = Seq(bytesValue(hashOf(myTree)), longsValue(terms: _*), bytesValue(rules), longsValue(fractional: _*), metadata, bytesValue(mint))
     val offer = m.token match {
       case None => UTXO(protocol.market(m).offer, s.capital, Seq.empty, regs)
       case Some(id) => UTXO(protocol.market(m).offer, s.fees, Seq(Token(id, s.capital)), regs)
     }
     // Check the projected post-fill continuation (which appends 32-byte SELF.id to R6) against consensus limits.
-    val projected = offer.withRegNum(6, bytesValue(protocol.market(m).policy.hashedValueBytes ++ Array.fill(32)(0.toByte)))
+    val projected = offer.withRegNum(6, bytesValue(rules ++ Array.fill(32)(0.toByte)))
     val projectedSize = boxSize(projected)
     if (projectedSize > MaxBoxSize)
       fail(s"the offer's continuation would be $projectedSize bytes, above Ergo's $MaxBoxSize-byte box limit: " +
@@ -113,6 +115,9 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       if (s.auctionExpiry == 0L) "buys no shares"
       else s"buys Selective or Dutch shares with an auction floor of at least ${Units.percent(s.auctionFloorBps)} and an " +
         s"expiry of at most ${s.auctionExpiry} blocks",
+      if (s.pooledUnits) "buys units of series pools on the standard rules, from their deposit cutoff to maturity, by the same yield, term and collateral " +
+        "terms; they come to this wallet, and you redeem them yourself from the pool's maturity (--no-pooled-units to refuse them)"
+      else "buys no units of series pools",
       s.delivery.fold("bond units come to this wallet")(d => s"bond units are delivered into ${d.terms.shares} shares" +
         d.terms.auction.fold(" (plain fractional)")(a => s" (${a.kind})") + s", named '${d.terms.metadata(standard.get).head}'"),
       s"expires at height ${s.expiry}; cancel it any time with `cancel-offer <its box id>`") ++
@@ -153,7 +158,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       case Some(id) => if (o.capital - price > 0L) Seq(Token(id, o.capital - price)) else Seq.empty
     }
     minBoxValue(UTXO(Contract(o.box.input.getErgoTree), MinBox, tokens, o.box.registers)
-      .withRegNum(6, bytesValue(o.policyHash ++ o.box.id.getBytes)))
+      .withRegNum(6, bytesValue(o.rules ++ o.box.id.getBytes)))
   }
 
   /**
@@ -165,45 +170,19 @@ trait StandardOffers extends AppBase { self: StandardApp =>
   def offerRefusal(o: StdOffer, bond: StdBond, price: Long, units: Long, whole: Long,
                    oracle: Option[OracleState], primary: Boolean = false, shares: Boolean = false): Option[String] = {
     val at = height.toLong + 1L
-    val slackAt = math.max(at, math.min(height.toLong + QuoteBlocks, o.expiry - 1L))
-    val remaining = bond.maturity - at
-    val remainingLate = bond.maturity - slackAt
-    val fee = o.fillFee(price)
-    val cost = if (o.market.token.isEmpty) BigInt(price) + fee else BigInt(price)
     val c = protocol.market(o.market)
     // What this client can build. An offer outside it is still refunded, but must not claim a source another could take.
     if (!o.policyHash.sameElements(c.policy.hashedValueBytes)) return Some("the offer names a collateral policy this client does not know")
     if (o.delivers && (o.fractional.size < 3 || o.fractional.size > 16)) return Some("the offer's share terms are malformed")
     if (o.delivers && !shares && deliveryMint(o).isEmpty) return Some("the offer delivers into a mint script this client does not know")
     val delivery = if (!o.delivers || shares) BigInt(MinBox) else BigInt(2L * MinBox) + o.fractional(1) + o.fractional(2)
-    val ergBesidePrice = if (o.market.token.isEmpty) BigInt(price) else if (primary) BigInt(bond.terms(1)) else BigInt(MinBox)
-    val ergOut = BigInt(fee) + delivery + (if (primary) o.feeReserve else 0L) + ergBesidePrice
+    // A token price travels in a box with its own ERG.
+    val carried = if (o.market.token.isEmpty) 0L else if (primary) bond.terms(1) else MinBox
     val rule = protocol.contracts.oracleRule.hashedValueBytes
     lazy val cover = oracle.flatMap(p => protocol.cover(bond, p.price))
-    if (at >= o.expiry) Some(s"the offer expired at height ${o.expiry}")
-    else if (o.market != bond.market) Some(s"the offer lends in ${o.market}, the bond repays in ${bond.market}")
-    else if (remaining <= 0L || remainingLate < o.terms(1) || remaining > o.terms(2))
-      Some(s"the bond matures in $remaining blocks, outside the offer's ${o.terms(1)} to ${o.terms(2)}")
-    else if (price <= 0L || price < o.minPrice) Some(s"the price ${Units.amount(price, o.market)} is under the offer's minimum")
-    else if (!o.curve.ordered || o.yieldBps < 0L) Some("the offer's yield curve is malformed")
-    else if (!cost.isValidLong || cost <= 0) Some("the fill cost is outside the supported amount range")
-    else if (!(at to slackAt).forall(h => o.curve.accepts(bond.repayment, units, cost.toLong, whole, bond.maturity - h)))
-      Some(s"${Units.amount(price, o.market)} for $units of $whole is under the offer's " +
-        s"${Units.percent(o.curve.bpsAt(remaining))} yield at $remaining blocks")
-    else if (o.capital < price) Some(s"the offer holds only ${Units.amount(o.capital, o.market)}")
-    else if (o.market.token.isEmpty && BigInt(o.box.value) - ergOut < BigInt(minContinuationErg(o, price)))
-      Some(s"the offer's ${Fmt.erg(o.box.value)} cannot cover ${Fmt.erg(ergOut.min(BigInt(Long.MaxValue)).toLong)} plus its continuation box minimum")
-    else if (o.market.token.isDefined && (o.originalCapital <= 0L || o.capital > o.originalCapital ||
-      o.spendBudget <= 0L || o.batcherBudget <= 0L || o.batcherBudget >= o.spendBudget ||
-      o.minFillBps < 100L || o.minFillBps > 10000L || o.batcherFee < MinBatchingFee))
-      Some("the token offer has invalid original capital or fee-budget terms")
-    else if (o.market.token.isDefined && BigInt(price) * 10000L < BigInt(o.originalCapital) * o.minFillBps)
-      Some(s"the fill is under ${Units.percent(o.minFillBps)} of the offer's original capital")
-    else if (fee < MinBatchingFee) Some("the calculated batcher reward is below 0.002 ERG")
-    else if (o.market.token.isDefined && ergOut * o.originalCapital > BigInt(o.spendBudget) * price)
-      Some("the fill's fees, box funding and reserve exceed its proportional ERG budget")
-    else if (o.market.token.isDefined && BigInt(o.box.value) - ergOut < BigInt(math.max(minContinuationErg(o, price), MinBox + o.batcherFee)))
-      Some("the fill would spend the token offer's expiry refund reserve")
+    val refused = termsRefusal(o, "bond", bond.market, bond.repayment, bond.maturity, price, units, whole,
+      delivery + (if (primary) o.feeReserve else 0L) + carried)
+    if (refused.isDefined) refused
     // The offer's policy refuses it, whatever the offer delivers.
     else if (bond.collateral.size > MaxCollateralTokens)
       Some(s"the bond carries ${bond.collateral.size} distinct collateral tokens (over the $MaxCollateralTokens-token " +
@@ -227,6 +206,54 @@ trait StandardOffers extends AppBase { self: StandardApp =>
         s"${Units.amount(bond.repayment, bond.market)} repayment")
     else None
   }
+
+  /**
+   * Why the offer's own terms would refuse paying `price` for `units` of `whole` units of a claim (`what`) on
+   * `repayment` at `maturity`. `beside` is the ERG a fill takes besides an ERG price and the batcher's fee.
+   */
+  private def termsRefusal(o: StdOffer, what: String, market: Market, repayment: Long, maturity: Long, price: Long,
+                           units: Long, whole: Long, beside: BigInt): Option[String] = {
+    val at = height.toLong + 1L
+    val slackAt = math.max(at, math.min(height.toLong + QuoteBlocks, o.expiry - 1L))
+    val remaining = maturity - at
+    val remainingLate = maturity - slackAt
+    val fee = o.fillFee(price)
+    val cost = if (o.market.token.isEmpty) BigInt(price) + fee else BigInt(price)
+    val ergOut = beside + fee + (if (o.market.token.isEmpty) price else 0L)
+    if (at >= o.expiry) Some(s"the offer expired at height ${o.expiry}")
+    else if (o.market != market) Some(s"the offer lends in ${o.market}, the $what repays in $market")
+    else if (remaining <= 0L || remainingLate < o.terms(1) || remaining > o.terms(2))
+      Some(s"the $what matures in $remaining blocks, outside the offer's ${o.terms(1)} to ${o.terms(2)}")
+    else if (price <= 0L || price < o.minPrice) Some(s"the price ${Units.amount(price, o.market)} is under the offer's minimum")
+    else if (!o.curve.ordered || o.yieldBps < 0L) Some("the offer's yield curve is malformed")
+    else if (!cost.isValidLong || cost <= 0) Some("the fill cost is outside the supported amount range")
+    else if (!(at to slackAt).forall(h => o.curve.accepts(repayment, units, cost.toLong, whole, maturity - h)))
+      Some(s"${Units.amount(price, o.market)} for $units of $whole is under the offer's " +
+        s"${Units.percent(o.curve.bpsAt(remaining))} yield at $remaining blocks")
+    else if (o.capital < price) Some(s"the offer holds only ${Units.amount(o.capital, o.market)}")
+    else if (o.market.token.isEmpty && BigInt(o.box.value) - ergOut < BigInt(minContinuationErg(o, price)))
+      Some(s"the offer's ${Fmt.erg(o.box.value)} cannot cover ${Fmt.erg(ergOut.min(BigInt(Long.MaxValue)).toLong)} plus its continuation box minimum")
+    else if (o.market.token.isDefined && (o.originalCapital <= 0L || o.capital > o.originalCapital ||
+      o.spendBudget <= 0L || o.batcherBudget <= 0L || o.batcherBudget >= o.spendBudget ||
+      o.minFillBps < 100L || o.minFillBps > 10000L || o.batcherFee < MinBatchingFee))
+      Some("the token offer has invalid original capital or fee-budget terms")
+    else if (o.market.token.isDefined && BigInt(price) * 10000L < BigInt(o.originalCapital) * o.minFillBps)
+      Some(s"the fill is under ${Units.percent(o.minFillBps)} of the offer's original capital")
+    else if (fee < MinBatchingFee) Some("the calculated batcher reward is below 0.002 ERG")
+    else if (o.market.token.isDefined && ergOut * o.originalCapital > BigInt(o.spendBudget) * price)
+      Some("the fill's fees, box funding and reserve exceed its proportional ERG budget")
+    else if (o.market.token.isDefined && BigInt(o.box.value) - ergOut < BigInt(math.max(minContinuationErg(o, price), MinBox + o.batcherFee)))
+      Some("the fill would spend the token offer's expiry refund reserve")
+    else None
+  }
+
+  /**
+   * Why `offer` would refuse paying `price` for `units` units of a series, whose `claim` was proven for this offer, or
+   * None if it would not. A unit goes straight to the owner, whatever the offer does with a bond unit.
+   */
+  def unitRefusal(o: StdOffer, claim: UnitClaim, price: Long, units: Long): Option[String] =
+    termsRefusal(o, "series", claim.pool.market, claim.repayment, claim.pool.terms.maturity, price, units, claim.pool.supply,
+      BigInt(MinBox) + (if (o.market.token.isEmpty) 0L else MinBox))
 
   /**
    * The spent mint request whose id is `shareId`, which carries the shares' auction terms; None when the node's
@@ -322,7 +349,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     }
     val value = o.box.value - ergOut
     val base = UTXO(Contract(o.box.input.getErgoTree), MinBox, tokens, o.box.registers)
-      .withRegNum(6, bytesValue(o.policyHash ++ o.box.id.getBytes))
+      .withRegNum(6, bytesValue(o.rules ++ o.box.id.getBytes))
     val size = boxSize(base)
     if (size > MaxBoxSize)
       fail(s"the offer's continuation would be $size bytes, above Ergo's $MaxBoxSize-byte box limit")
@@ -405,11 +432,17 @@ trait StandardOffers extends AppBase { self: StandardApp =>
    * Buy from an ask with an offer: a bond unit, or shares of one, priced by the ask. The offer verifies the
    * asset's origin (var 4), the live bond (data input 0) and for shares their mint request (var 6). Inputs:
    * 0 the ask, 1 the offer. Outputs: 0 the payout, 1 the delivery, 2 the offer, 3 the ask's continuation.
+   * Units of a series pool are bought the same way, with the pool in the bond's place (`matchUnits`).
    */
   def matchAsk(offerId: String, askId: String, units: Option[Long]): Prepared = {
     val o = protocol.asOffer(unspent(offerId)).getOrElse(fail(s"$offerId is not a ZC Standard lend offer"))
     val ask = protocol.asAsk(unspent(askId)).getOrElse(fail(s"$askId is not a ZC Standard ask"))
     if (ask.market != o.market) fail(s"the ask is paid in ${ask.market}, the offer lends ${o.market}")
+    seriesOf(ask.token.id).fold(matchClaim(o, ask, units))(p => matchUnits(o, ask, p, units.getOrElse(ask.token.amount)))
+  }
+
+  /** `matchAsk` for a bond unit or shares of one. */
+  private def matchClaim(o: StdOffer, ask: StdAsk, units: Option[Long]): Prepared = {
     val token = ask.token.id
     val shares = shareVault(token)
     if (shares.exists(v => !shareVerified(v)))
@@ -445,12 +478,43 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     val offerIn = requestBytes.foldLeft(offerInput(o, 2).withCtxVar(2.toByte, intValue(0)).withCtxVar(3.toByte, intValue(0))
       .withCtxVar(4.toByte, bytesValue(originBytes)).withCtxVar(5.toByte, intValue(1)))((b, bytes) => b.withCtxVar(6.toByte, bytesValue(bytes)))
       .withCtxVar(7.toByte, intValue(0))
-    prepare(s"Match offer $offerId with ask $askId",
+    prepare(s"Match offer ${o.box.id} with ask ${ask.box.id}",
       plan(Seq(askInput(ask, 0, rest.map(_ => 3)), offerIn),
         Seq(askPayout(ask, n, price), delivery, offerRest(o, price, ergOut)) ++ rest,
         dataInputs = bond.box +: oracle.map(_.box).toSeq),
       Seq(s"the offer pays ${Units.amount(price, o.market)} for $n of $token" + shares.fold("")(v => s" (shares of bond ${v.bondAsset})"),
         s"you keep the offer's ${Fmt.erg(fee)} batcher fee, less the miner fee"))
+  }
+
+  /**
+   * Buy `n` units of series `p` from an ask with an offer. The offer runs its unit rule, which reads the request that minted
+   * the units (var 4), the claim (var 8), and as data inputs the pool, the oracle, every slot and the bonds of the counted loans.
+   */
+  private def matchUnits(o: StdOffer, ask: StdAsk, p: SeriesPool, n: Long): Prepared = {
+    checkFill(ask, n)
+    val oracle = Try(self.oracle()).toOption.flatten
+    val claim = unitClaim(o, p, positions(p), oracle).fold(r => fail(s"the offer refuses these units: $r"), identity)
+    val price = if (o.market.token.isEmpty) math.max(askPrice(ask, n)._1, MinBox) else askPrice(ask, n)._1
+    unitRefusal(o, claim, price, n).foreach(r => fail(s"the offer refuses this ask: $r" +
+      (if (claim.left.isEmpty) "" else s" (${claim.left.size} loan(s) count as nothing: ${claim.left.mkString("; ")})")))
+    readableOracle(claim.oracle)
+    val rest = askRest(ask, n)
+    val delivery = UTXO(Contract(ownerTree(o.ownerHash, o.box, "offer owner")), MinBox, Seq(Token(p.lpId, n)),
+      Seq.fill(3)(bytesValue(Array.emptyByteArray)) :+ bytesValue(o.box.id.getBytes))
+    val fee = o.fillFee(price)
+    val ergOut = fee + MinBox + (if (o.market.token.isEmpty) price else MinBox)
+    val ints = Seq(0 -> 2, 2 -> 0, 3 -> 0, 5 -> 1, 7 -> 0, 9 -> claim.counted.size)
+    val offerIn = ints.foldLeft(o.box) { case (b, (id, v)) => b.withCtxVar(id.toByte, intValue(v)) }
+      .withCtxVar(1.toByte, bytesValue(series.market(o.market).unitClaim.valueBytes))
+      .withCtxVar(4.toByte, bytesValue(claim.request.bytes)).withCtxVar(8.toByte, longsValue(claim.longs: _*))
+    prepare(s"Match offer ${o.box.id} with ask ${ask.box.id}",
+      plan(Seq(askInput(ask, 0, rest.map(_ => 3)), offerIn),
+        Seq(askPayout(ask, n, price), delivery, offerRest(o, price, ergOut)) ++ rest, dataInputs = claim.dataInputs),
+      Seq(s"the offer pays ${Units.amount(price, o.market)} for ${SeriesProtocol.formatUnits(n, p.market)} units of series ${p.lpId}, which repay " +
+        s"${Units.amount((BigInt(claim.repayment) * n / p.supply).toLong, p.market)} at height ${p.terms.maturity} if its ${claim.counted.size} counted loan(s) do",
+        s"the units go to the offer's owner, who redeems them from that height (`redeem-series ${p.lpId}`)") ++
+        claim.left.map(l => s"counted as nothing: $l") :+
+        s"you keep the offer's ${Fmt.erg(fee)} batcher fee, less the miner fee")
   }
 
 }

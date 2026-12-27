@@ -153,7 +153,8 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
   `--deliver-shares` into Selective or Dutch shares), `cancel-offer`, `refund-offer`, and
   `match-offer --order | --ask`, which anyone runs for the offer's batcher fee. An offer's policy buys
   only bonds with the oracle liquidation rule, since it measures their collateral at the oracle price,
-  and buys shares only from Selective or Dutch vaults.
+  and buys shares only from Selective or Dutch vaults. It also buys units of series pools, counting only loans it would
+  buy as bonds, unless created with `--no-pooled-units`.
 - `batch` lists every mint, pull, expiry refund, liquidation, refresh and offer match that pays its runner, and
   any box it passes over because it does not disclose a script it names; `batch --run` does the work
   in rounds, packing refunds and liquidations, matching each offer to its best-yield source, and
@@ -247,7 +248,7 @@ covered; a SigUSD order and ask are only created and cancelled.
 ### Series pool live test
 
 `sbt livetest-series` does the same for series pools alone, in the same shell. Your wallet is creator,
-depositor, borrower, buyer and batcher. It needs about 5 ERG, locks at most about 3.5 ERG at once, and
+depositor, borrower, buyer and batcher. It needs about 5 ERG, locks at most about 4.2 ERG at once, and
 costs about 0.05 ERG in miner fees. A run takes about 90 blocks, roughly 3 hours.
 
 ```bash

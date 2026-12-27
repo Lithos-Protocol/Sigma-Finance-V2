@@ -3,7 +3,8 @@
     // Holds a lender's capital and buys standard bonds that clear a simple-interest yield the lender
     // sets per maturity: new ones, by filling a ZC_Standard_Order or ZC_Standard_PricedOrder, and
     // existing ones, from any ask that follows the ask convention below (ZC_Standard_SaleOrder,
-    // ZC_Standard_PricedAsk, or a later one). The lender is never assumed to be online after posting:
+    // ZC_Standard_PricedAsk, or a later one). It also buys units of a series pool when its lender agrees,
+    // as another claim on a known amount at a known height. The lender is never assumed to be online after posting:
     // any batcher matches the offer, for the fee the offer itself sets, and the bond unit is
     // delivered to the lender or into a fractional request.
     //
@@ -54,10 +55,12 @@
     //   either allowance. The continuation retains 1000000 plus the expiry refund fee.
     //   Then the yield curve, from index 11 (ERG) or 15 (token): 0 to 20 points, each two values
     //   (yield bps, blocks left to maturity). Blocks left strictly increase from point to point.
-    // R6: Coll[Byte] - policy hash (32 bytes), optionally followed by the predecessor offer id
-    //   (32 bytes). Every fill's continuation must set that suffix to SELF.id. The policy is the
-    //   whole risk decision: it names the liquidation rule a bond must carry, requires that rule to
-    //   fire at or above the lender's floor, and checks the collateral is worth the floor now.
+    // R6: Coll[Byte] - policy hash (32 bytes) ++ unit rule hash (32 bytes), optionally followed by the
+    //   predecessor offer id (32 bytes). Every fill's continuation must set that suffix to SELF.id. The
+    //   policy is the whole risk decision for a bond: it names the liquidation rule a bond must carry,
+    //   requires that rule to fire at or above the lender's floor, and checks the collateral is worth the
+    //   floor now. The unit rule is the same decision for units of a series pool, such as
+    //   ZC_Series_UnitClaim. 32 zero bytes buy no units: nothing hashes to them.
     // R7: Coll[Long] - fractional delivery: (N, pull fee, mint fee), then whatever else the chosen
     //   mint reads, 3..16 values in all; EMPTY delivers the bond unit itself
     // R8: Coll[Coll[Byte]] - share token EIP-4 (name, description, decimals); EMPTY when R7 is empty
@@ -89,13 +92,15 @@
     //
     // CONTEXT VARS
     // 0 Int continuation index, or the refund index after expiry (always). A fill also needs
-    // 1 Coll[Byte] the collateral policy expression.
+    // 1 Coll[Byte] the collateral policy expression, or the unit rule when buying units.
     // Buying from an ask also needs: 2 Int ask input index; 3 Int data-input index of the bond's
     // state box; 4 Coll[Byte] the serialized order box that minted the bond asset; 5 Int delivery
     // output index; 7 Int the seller's payout output index. The absence of var 2 selects a
     // new-bond fill, which also requires var 3 absent so a policy cannot select an unrelated state.
     // Buying shares adds: 6 Coll[Byte] the serialized mint request box that minted the shares,
     // under ZC_Standard_DutchAuctionMint.
+    // Buying units adds: 8 Coll[Long] the claim (repayment of all units, units in circulation, maturity).
+    // Its presence beside var 2 selects units. Vars 3 and 4 are then the unit rule's, which may read more.
     //
     // THE ASK CONVENTION (what this offer expects of the box at var 2, whatever its script)
     // tokens(0) is the token for sale. R4: Coll[Byte] is blake2b256 of the seller script. A fill
@@ -141,10 +146,16 @@
     // the bond is live no share can have been redeemed, so all N are still outstanding.
     // Shares go straight to the owner script; R7 and R8 are not used.
     //
+    // UNITS OF A SERIES POOL (vars 2 and 8 present)
+    // The unit rule replaces the bond, its origin and the collateral policy: it must prove that all units
+    // together repay at least var 8(0) at height 8(2), that 8(1) of them circulate, and that the token
+    // delivered is one of them. Everything else is as for shares of a bond: the ask convention, the yield
+    // test with u of 8(1) units, the term, the price floor, and delivery straight to the owner.
+    //
     // DELIVERY
-    // Unit itself: a box at the owner script holding (X, 1), at least 1000000 nanoERG, R7 = SELF.id.
+    // Bond unit: a box at the owner script holding (X, 1), at least 1000000 nanoERG, R7 = SELF.id.
     // On a new-bond (primary) fill, R4-R6 remain available for EIP-4 metadata. On a secondary fill
-    // (existing bond unit or existing shares), R4 is empty and R7 carries the delivery tag.
+    // (existing bond unit, shares or units of a series), R4 is empty and R7 carries the delivery tag.
     // Fractional: a box at the script named by R9 holding (X, 1) with R7 = owner ++ SELF.id, R8 = this R7,
     //   R9 = this R8, funded with 2000000 nanoERG plus both fees. Any batcher then mints the shares.
     //
@@ -167,6 +178,8 @@
     // LIMITS OF THIS DRAFT
     // - Best execution is not enforced. The offer never does worse than its terms, but a batcher
     //   chooses which ask it meets.
+    // - A unit rule is trusted for the whole claim. A lender naming a bad one can lose the capital, as with a
+    //   bad policy. Clients name only rules they know.
     // - Settled bonds cannot be bought, whole or as shares: only claims on a live bond.
     // - Shares are bought only from the pinned Dutch mint; another share mint needs a new offer.
     // - Of a Dutch auction share's terms only the floor and the expiry are bounded. The opening
@@ -191,7 +204,7 @@
         val terms = SELF.R5[Coll[Long]].get
         val fractional = SELF.R7[Coll[Long]].get
         val policyRecord = SELF.R6[Coll[Byte]].get
-        val policyHash = policyRecord.slice(0, 32)
+        val rules = policyRecord.slice(0, 64)
         val nextIndex = getVar[Int](0).get
         // Taken from the box so the compiler cannot fold the constant into the template.
         val lendsERG = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
@@ -214,7 +227,7 @@
                 (if (terms(3) <= SELF.value - 1000000L) refund.value >= SELF.value - terms(3)
                  else refund.value >= SELF.value)
             )
-        } else if ((policyRecord.size != 32 && policyRecord.size != 64) ||
+        } else if ((policyRecord.size != 64 && policyRecord.size != 96) ||
             (fractional.size != 0 && (fractional.size < 3 || fractional.size > 16))) {
             sigmaProp(false)
         } else {
@@ -222,12 +235,12 @@
             val saleIndex = getVar[Int](2)
             val primary = !saleIndex.isDefined
 
+            // The bond bought, or for units a box only the unit rule reads: nothing here opens its registers.
             val bond = if (primary) OUTPUTS(1) else CONTEXT.dataInputs(getVar[Int](3).get)
             val unit = if (primary) OUTPUTS(0) else OUTPUTS(getVar[Int](5).get)
             val asset = bond.tokens(0)._1
-            val borrower = bond.R6[Coll[Long]].get
-            val lender = bond.R9[Coll[Long]].get
-            val principalTokens = bond.R7[Coll[(Coll[Byte], Long)]].get
+            val pooled = getVar[Coll[Long]](8)
+            val buysUnits = !primary && pooled.isDefined
 
             // Shares are bought only from an ask, and only when their mint request is supplied.
             val requestBytes = getVar[Coll[Byte]](6)
@@ -239,10 +252,13 @@
             val units = unit.tokens(0)._2
             // How many of those units make up the whole bond: 1, or the share count N.
             val wholeUnits = if (buysShares) request.R8[Coll[Long]].get(0) else 1L
+            // The claim bought: (repayment of the whole, how many traded units make the whole, maturity).
+            val claim = if (buysUnits) pooled.get
+                else Coll(bond.R6[Coll[Long]].get(0), wholeUnits, bond.R9[Coll[Long]].get(2))
 
             // What the offer pays, in raw units of the repayment asset.
             val price = if (primary) {
-                if (lendsERG) borrower(1) else principalTokens(0)._2
+                if (lendsERG) bond.R6[Coll[Long]].get(1) else bond.R7[Coll[(Coll[Byte], Long)]].get(0)._2
             } else {
                 // Whatever the seller's payout holds. The ask's own price is never read.
                 val payout = OUTPUTS(getVar[Int](7).get)
@@ -268,13 +284,11 @@
                 (blake2b256(order.propositionBytes) == CONST_ORDER_HASH ||
                  blake2b256(order.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
                 asset == order.id && traded == asset && units == 1L &&
-                lender(0) == terms(4)
+                bond.R9[Coll[Long]].get(0) == terms(4)
             } else {
                 val sale = INPUTS(saleIndex.get)
                 val payoutIndex = getVar[Int](7).get
                 val payout = OUTPUTS(payoutIndex)
-                val originBytes = getVar[Coll[Byte]](4).get
-                val origin = Global.deserializeTo[Box](originBytes)
                 val tokenValid = if (buysShares) {
                     // The request box hashes to the share id, so the shares were minted by its
                     // script: 2N+1 of them, for the one bond unit the request held. Only the Dutch
@@ -298,20 +312,24 @@
                 payout.R4[Coll[Byte]].get == sale.id &&
                 payout.R5[Long].get == units &&
                 payoutIndex != nextIndex && payoutIndex != getVar[Int](5).get &&
-                tokenValid &&
-                blake2b256(originBytes) == asset &&
-                // As for a new bond: an origin still this young was spent by its own script. So was a share
-                // request, which cannot be older: no output is stamped below its inputs' creation heights.
-                origin.creationInfo._1 > HEIGHT - 1051200 &&
-                (blake2b256(origin.propositionBytes) == CONST_ORDER_HASH ||
-                 blake2b256(origin.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
-                blake2b256(bond.propositionBytes) == CONST_BOND_HASH &&
-                bond.tokens(0)._2 == 2L &&
-                lender(0) >= terms(4)
+                // Units have no bond of their own: their rule, run below, proves the claim and the token.
+                (buysUnits || {
+                    val originBytes = getVar[Coll[Byte]](4).get
+                    val origin = Global.deserializeTo[Box](originBytes)
+                    tokenValid && blake2b256(originBytes) == asset &&
+                    // As for a new bond: an origin still this young was spent by its own script. So was a share
+                    // request, which cannot be older: no output is stamped below its inputs' creation heights.
+                    origin.creationInfo._1 > HEIGHT - 1051200 &&
+                    (blake2b256(origin.propositionBytes) == CONST_ORDER_HASH ||
+                     blake2b256(origin.propositionBytes) == CONST_PRICED_ORDER_HASH) &&
+                    blake2b256(bond.propositionBytes) == CONST_BOND_HASH &&
+                    bond.tokens(0)._2 == 2L &&
+                    bond.R9[Coll[Long]].get(0) >= terms(4)
+                })
             }
 
             // Fills run only before the expiry, R5(6): from then on this box can only be refunded.
-            val remaining = lender(2) - HEIGHT.toLong
+            val remaining = claim(2) - HEIGHT.toLong
             val year = 2628000000L.toBigInt // 10000 basis points * 262800 blocks
             val cost = if (lendsERG) price + batcherFee else price
 
@@ -344,11 +362,11 @@
                 remaining > 0L && remaining >= terms(1) && remaining <= terms(2) &&
                 price > 0L && price >= terms(7) &&
                 // u of N units claim u/N of the repayment; both sides are multiplied through by N.
-                borrower(0).toBigInt * units.toBigInt * year * span >=
-                    cost.toBigInt * wholeUnits.toBigInt * (year * span + required * remaining.toBigInt)
+                claim(0).toBigInt * units.toBigInt * year * span >=
+                    cost.toBigInt * claim(1).toBigInt * (year * span + required * remaining.toBigInt)
 
-            // Shares are already fractional, so they always go straight to the owner.
-            val plain = fractional.size == 0 || buysShares
+            // Shares and units are already fractional, so they always go straight to the owner.
+            val plain = fractional.size == 0 || buysShares || buysUnits
             val deliveryFunding = if (plain) 1000000L else 2000000L + fractional(1) + fractional(2)
             val delivered =
                 unit.tokens.size == 1 &&
@@ -366,8 +384,8 @@
 
             // nanoERG that may leave: fee, delivery, a new bond's reserve, and either the ERG price
             // or the box minimum that rides with a token payment.
-            val reserve = if (primary) lender(0) else 0L
-            val ergBesidePrice = if (lendsERG) price else if (primary) borrower(1) else 1000000L
+            val reserve = if (primary) bond.R9[Coll[Long]].get(0) else 0L
+            val ergBesidePrice = if (lendsERG) price else if (primary) bond.R6[Coll[Long]].get(1) else 1000000L
             val ergOut = batcherFee + deliveryFunding + reserve + ergBesidePrice
             val capitalKept = if (lendsERG) {
                 next.tokens.size == 0 && SELF.tokens.size == 0 &&
@@ -397,12 +415,13 @@
                 next.propositionBytes == SELF.propositionBytes &&
                 next.R4[Coll[Byte]].get == ownerHash &&
                 next.R5[Coll[Long]].get == terms &&
-                next.R6[Coll[Byte]].get == policyHash ++ SELF.id &&
+                next.R6[Coll[Byte]].get == rules ++ SELF.id &&
                 next.R7[Coll[Long]].get == fractional &&
                 next.R8[Coll[Coll[Byte]]].get == SELF.R8[Coll[Coll[Byte]]].get &&
                 next.R9[Coll[Byte]].get == SELF.R9[Coll[Byte]].get
 
-            val policyAgreed = blake2b256(getVar[Coll[Byte]](1).get) == policyHash
+            val policyAgreed = blake2b256(getVar[Coll[Byte]](1).get) ==
+                (if (buysUnits) rules.slice(32, 64) else rules.slice(0, 32))
 
             sigmaProp(
                 sourceValid && termsValid && delivered && capitalKept &&

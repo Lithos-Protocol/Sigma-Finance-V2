@@ -234,7 +234,8 @@ object ExchangeCommands {
       auctionExpiry = a.opt("max-auction-expiry").map(parseLong(_, "--max-auction-expiry")).getOrElse(0L),
       delivery = delivery,
       minFillBps = percent(a, "min-fill-percent").getOrElse(100L),
-      batcherBudget = a.opt("batcher-budget").map(parseErg))
+      batcherBudget = a.opt("batcher-budget").map(parseErg),
+      pooledUnits = !a.flag("no-pooled-units"))
   }
 
   // ═══ LISTINGS ═════════════════════════════════════════════════════════════
@@ -332,6 +333,12 @@ object ExchangeCommands {
           s"${Fmt.contents(b.collateralErg, b.collateral)}" + (if (b.market.hasOracle) "" else s"; no oracle prices ${b.market}") + "\n    liquidation: " +
           app.protocol.ruleOf(b.liqHash).fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload, b.market))))
       }
+      Try(app.seriesOf(a.token.id)).toOption.flatten.foreach { p =>
+        println(s"  units of a series pool, a claim on many loans: series ${p.lpId}" + (if (p.terms.renews) ", which renews" else ""))
+        app.unitNotes(p, a.token.amount, selling = false).foreach(l => println(s"    $l"))
+        app.unknownRules(p.market, p.rules).foreach(r => println(s"    WARNING: it runs a $r this client does not know"))
+      }
+      if (app.unverifiedUnits(a.token.id)) println(s"  WARNING: ${app.fakeUnits(a.token.id)}")
       if (app.unverifiedShares(a.token.id))
         println("  WARNING: a share vault names a bond for this token, but no standard share mint minted it: it claims nothing")
       if (app.isOwnHash(a.sellerHash)) println("  (your ask)")
@@ -353,6 +360,12 @@ object ExchangeCommands {
           s"expiry refund fee ${Fmt.erg(o.batcherFee)}") + s"; liquidation fee reserve ${Fmt.erg(o.feeReserve)}" +
         (if (o.terms(10) > 0L) s"; Selective/Dutch shares with an auction floor of at least ${Units.percent(o.terms(9))} " +
           s"and an expiry of at most ${o.terms(10)} blocks" else ""))
+      println("  " + (o.unitRule match {
+        case None => "buys no units of series pools"
+        case Some(r) if r.sameElements(app.series.market(m).unitClaim.hashedValueBytes) =>
+          "also buys units of series pools on the standard rules, by the same terms"
+        case _ => "buys units of series pools by a rule this client does not know, so it does not match them"
+      }))
       if (o.delivers) {
         println(s"  delivers bond units into ${o.fractional.headOption.getOrElse(0L)} shares" +
           AuctionTerms.fromLongs(o.fractional.drop(3)).fold(" (plain fractional)")(t => s" (${t.kind})") +

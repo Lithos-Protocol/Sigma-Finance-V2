@@ -3,7 +3,7 @@ package specs.series
 
 import org.lithosprotocol.sigmafi.mutations.{Contract, Token, UTXO}
 import org.lithosprotocol.sigmafi.specs.bonds.{BondSpecBase, ZcStandardSpecBase}
-import org.lithosprotocol.sigmafi.standard.{Market, SeriesContracts}
+import org.lithosprotocol.sigmafi.standard.{Market, SeriesContracts, SeriesRules}
 import sigma.Coll
 import sigma.ast.SCollection.SByteArray
 
@@ -14,9 +14,9 @@ class SeriesMintSpec extends SeriesSuite {
     withCtx { ctx =>
       val set = SeriesContracts.compile(ctx)
       val zc = ZcStandardSpecBase.compiled(ctx)
-      def pins(holder: Contract, hash: Array[Byte]): Unit =
+      def pins(holder: Contract, hash: Array[Byte], expected: Boolean = true): Unit =
         holder.ergoTree.constants.exists(c => c.tpe == SByteArray &&
-          c.value.asInstanceOf[Coll[Byte]].toArray.sameElements(hash)) shouldBe true
+          c.value.asInstanceOf[Coll[Byte]].toArray.sameElements(hash)) shouldBe expected
       set.entries.foreach { e =>
         withClue(e.label) {
           e.contract.ergoTree.version shouldBe 3
@@ -26,10 +26,15 @@ class SeriesMintSpec extends SeriesSuite {
       }
       Market.withOracle.foreach { m =>
         val c = set.market(m)
-        c.entries.zip(set.market(Market.Erg).entries).foreach { case ((_, a), (_, b)) =>
+        // The unit rule names SigUSD in both markets, which is also the SigUSD one's currency: one constant there, two in ERG's.
+        // It is an expression, so nothing looks for its template.
+        c.entries.zip(set.market(Market.Erg).entries).filterNot(_._1._1 == "UnitClaim").foreach { case ((_, a), (_, b)) =>
           a.ergoTree.template.toSeq shouldBe b.ergoTree.template.toSeq
         }
         Seq(c.guard, c.slot, c.intent).foreach(x => pins(c.mint, x.hashedPropBytes))
+        Seq(c.mint, c.guard, zc.market(m).bond).foreach(x => pins(c.unitClaim, x.hashedPropBytes))
+        pins(c.unitClaim, c.pins(SeriesRules.of(zc.market(m).policy, c.curvePricing, c.auctionSettlement)))
+        pins(zc.market(m).offer, c.unitClaim.hashedValueBytes, expected = false)
         Seq(c.slot, c.intent, c.lithosOrder).foreach(pins(_, c.guard.hashedPropBytes))
         Seq(c.slot, c.sweepSlots, c.lithosOrder).foreach(pins(_, zc.vault.hashedPropBytes))
         Seq(c.fillPrimary, c.buySecondary).foreach { p =>

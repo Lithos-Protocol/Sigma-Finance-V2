@@ -30,10 +30,11 @@ schema for its box.
 | `ZC_Series_PoolIntent` | A resting deposit or redemption a batcher fills |
 | `ZC_Series_LithosOrder` | A protected deposit, filled only beside a proof that every loan was live a block before |
 | `ZC_Series_CurvePricing` | The default pricing rule: the least a loan repays |
+| `ZC_Series_UnitClaim` | Run by a lend offer, not by the pool: proves what units repay, so that the offer can buy them |
 | `ZC_Series_AuctionSettlement` | The default settlement rule: how a liquidated lot sells, and the borrower's part |
 
 Each market (ERG, SigUSD) has its own trees and shares one template per contract. Nothing in the bond, order, ask
-or vault contracts changed.
+or vault contracts changed for pools, except that a lend offer now names a rule for buying units.
 
 ## Boxes
 
@@ -200,6 +201,52 @@ The client also refuses some things the contracts allow:
 - Redeeming before every loan is swept, unless `--early` is given. That gives up a share of what is still out.
 - Any series whose units did not come from the pinned mint, or that runs a collateral policy, pricing rule or settlement rule it does not know. It still
   buys such a series' liquidated lots by the last resort below.
+
+## Selling units to lend offers
+
+Before maturity the only way out of a series is to sell its units. Any fixed-price ask does it: `sell <series id> --amount <raw units> --price <total>`.
+A person can `buy` it at any time. A lend offer that takes pooled units, which is the default, can buy it **from the deposit
+cutoff until maturity**.
+
+**Why only then.** Until the cutoff a new deposit shares the interest of loans already made. After it no unit is issued, and
+every loan must earn more than it costs the pool. So without a default, what a unit repays can only stay the same or rise. One exception: a pool box unmoved
+for two years may pay up to 0.01 ERG for its refresh.
+
+**What an offer counts**
+
+| Part | ERG series | SigUSD series |
+|---|---|---|
+| Cash | The box's ERG less 0.001 | Its SigUSD |
+| Each counted loan | Repayment + counted reserve + 0.002 ERG, which a sweep returns | Repayment |
+| Taken off | Nothing | What the pool can still pay for ERG up to its target, until it stops lending |
+| Not counted | | Its ERG |
+
+A loan counts when its bond is live and passes what the offer asks of a bond: a ratio at least the offer's floor, an oracle age at least the
+offer's, a reserve at least the offer's and at most 5% of the repayment, and collateral worth its own ratio now. Any other loan counts as nothing.
+Money of a repaid loan counts only once it is swept.
+
+**The transaction.** As a purchase of shares, with these changes to the offer's input:
+
+| Variable | Content |
+|---|---|
+| 1 | The unit rule's bytes, in place of the collateral policy |
+| 3 `Int` | The pool's data-input index `P` |
+| 4 `Coll[Byte]` | The serialized mint request, whose id is the series id |
+| 6 | Absent |
+| 8 `Coll[Long]` | The claim: repayment of all units (at most the sum above), units in circulation, maturity |
+| 9 `Int` | `M`, the number of loans counted |
+
+Data inputs from `P`: the pool, the USD oracle pool, the `M` counted slots, their `M` bonds in the same order, then **every other
+slot of the pool**. Counted slots go by increasing bond asset id and the others by box id, both read as signed numbers, as
+`byteArrayToBigInt` does. The slots together must match the pool's count, repayments, prices and slopes, so none can be left out silently.
+
+- The units go to the offer's owner with the offer's id in R7. The owner redeems them, and in a series that renews must do so in the
+  withdrawal window or stay in for another cycle.
+- **A loan can still go bad just after the purchase,** as a bond can.
+- **Two loans with the same price, repayment and start** cannot be told apart by the totals. If one is repaid and swept in the same block as the
+  purchase, it can be counted in place of the other, a bad one. It needs both loans, and the gain is at most what the bad one lost.
+- **After about four years** offers stop buying a renewing series' units, since its mint request is then too old to prove anything. People still can.
+- An offer buys no units of a series on other rules than the defaults.
 
 ## Limits to know before using one
 

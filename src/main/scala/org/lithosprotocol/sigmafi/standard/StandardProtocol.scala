@@ -326,10 +326,14 @@ case class StdLot(box: InputUTXO, market: Market, sellerHash: Array[Byte], terms
  * fee reserve (exact for new bonds, minimum for existing bonds/shares), 5 collateral floor bps, 6 expiry, 7 minimum price, 8 oracle age, 9 min auction floor, 10 max
  * auction expiry. Token offers append 11 original capital, 12 total ERG spend budget, 13 minimum fill
  * bps of original capital, 14 batcher reward budget. Then the yield curve: up to 20 (yield bps, blocks left)
- * points. R7, R8, R9: fractional terms, metadata, mint hash.
+ * points. R6: the collateral policy's hash, then the unit rule's or zeros. R7, R8, R9: fractional terms, metadata, mint hash.
  */
 case class StdOffer(box: InputUTXO, market: Market, ownerHash: Array[Byte], terms: Seq[Long],
-                    policyHash: Array[Byte], fractional: Seq[Long], metadata: Seq[Array[Byte]], mintHash: Array[Byte]) {
+                    rules: Array[Byte], fractional: Seq[Long], metadata: Seq[Array[Byte]], mintHash: Array[Byte]) {
+  /** The collateral policy it runs on a bond, then the rule it runs on units of a series: the 64 bytes every fill keeps. */
+  def policyHash: Array[Byte] = rules.take(32)
+  /** The rule by which it buys units of a series pool, or None when its lender does not allow them. */
+  def unitRule: Option[Array[Byte]] = Some(rules.drop(32)).filter(_.exists(_ != 0))
   /** The offer's minimum yield: the floor of its curve, and with no points its one yield. */
   def yieldBps: Long = terms(0)
   def curve: YieldCurve = YieldCurve(terms(0), StandardProtocol.curvePoints(terms.drop(StandardProtocol.offerBase(market))))
@@ -525,12 +529,11 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
     m <- marketWhere(box.input.getErgoTree, _.offer)
     owner <- bytesReg(box, 4) if owner.length == 32
     terms <- longsReg(box, 5) if offerTermsShape(m, terms.length)
-    policyRecord <- bytesReg(box, 6) if policyRecord.length == 32 || policyRecord.length == 64
-    policy = policyRecord.take(32)
+    policyRecord <- bytesReg(box, 6) if policyRecord.length == 64 || policyRecord.length == 96
     fractional <- longsReg(box, 7)
     metadata <- bytesListReg(box, 8)
     mint <- bytesReg(box, 9)
-  } yield StdOffer(box, m, owner, terms.toSeq, policy, fractional.toSeq, metadata, mint)
+  } yield StdOffer(box, m, owner, terms.toSeq, policyRecord.take(64), fractional.toSeq, metadata, mint)
 
   def asLot(box: InputUTXO): Option[StdLot] = for {
     m <- marketWhere(box.input.getErgoTree, _.lotAuction)
@@ -767,6 +770,10 @@ object StandardProtocol {
 
   /** ERG beside a settlement in SigUSD alone, up to which neither a Dutch vault nor a series opens an auction for it. */
   val SpareLotErg: Long = 10000000L
+
+  /** A lend offer's R6 when posted: the policy it runs on a bond, and the rule it runs on units of a series, or 32 zero bytes for none. */
+  def offerRules(policy: Contract, unitRule: Option[Contract]): Array[Byte] =
+    policy.hashedValueBytes ++ unitRule.fold(new Array[Byte](32))(_.hashedValueBytes)
 
   /** Where a lend offer's yield curve starts in R5: after the fixed terms of its market. */
   def offerBase(m: Market): Int = if (m.token.isEmpty) 11 else 15

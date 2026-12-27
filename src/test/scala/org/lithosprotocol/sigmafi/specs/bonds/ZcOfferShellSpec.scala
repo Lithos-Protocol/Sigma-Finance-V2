@@ -29,7 +29,7 @@ class ZcOfferShellSpec extends AnyPropSpec with ZcStandardSpecBase {
   /** An offer whose R7 is `fractional`, delivered to `alwaysTrue` as its mint when there is one. */
   private def offer(ctx: BlockchainContext, kind: Kind, terms: Seq[Long] = null, fractional: Seq[Long] = Nil): UTXO = {
     val regs = Seq(bytesValue(ownerHash(ctx)), longsValue(Option(terms).getOrElse(baseTerms(ctx, kind)): _*),
-      bytesValue(alwaysTrue(ctx).hashedValueBytes), longsValue(fractional: _*),
+      bytesValue(offerRules(alwaysTrue(ctx))), longsValue(fractional: _*),
       if (fractional.isEmpty) textsValue() else textsValue("name", "about", "0"),
       bytesValue(if (fractional.isEmpty) Array.emptyByteArray else hashOf(alwaysTrue(ctx))))
     if (kind == ErgBond) UTXO(marketOf(ctx, kind).offer, slack, Nil, regs)
@@ -103,6 +103,8 @@ class ZcOfferShellSpec extends AnyPropSpec with ZcStandardSpecBase {
       val request = inputAt(UTXO(marketOf(ctx, kind).dutchMint, slack, Seq(Token(f.asset, 1L)), eip4() ++
         Seq(bytesValue(ownerHash(ctx)), longsValue(0L, 2000000L, 2000000L, 15000L, 10000L, 300L, 500L, 100L), textsValue("a", "b", "0"))), ctx, 10)
       no(fill(f, greedy, vars = Seq(6 -> bytesValue(request.bytes))), "a request for no shares named beside a new bond")
+      val anyRules = offerRules(alwaysTrue(ctx), alwaysTrue(ctx))
+      no(fill(f, greedy.withRegNum(6, bytesValue(anyRules)), vars = Seq(8 -> longsValue(f.data.head * 1000L, 1L, f.maturity))), "a claim named beside a new bond")
       // The lender's own bounds let a bond past its maturity through.
       val open = offer(ctx, kind, baseTerms(ctx, kind).updated(1, -100L))
       def due(at: Long) = fill(f, open, bond = _.withRegNum(9, longsValue(f.fee, f.start, at)))
@@ -122,9 +124,10 @@ class ZcOfferShellSpec extends AnyPropSpec with ZcStandardSpecBase {
       val f = flow(ctx, kind)
       val box = offer(ctx, kind)
       if (kind == ErgBond) no(fill(f, offer(ctx, kind, baseTerms(ctx, kind).take(9))), "9 terms")
-      val record = alwaysTrue(ctx).hashedValueBytes
-      yes(fill(f, box.withRegNum(6, bytesValue(record ++ originOrderId))), "a policy and a predecessor")
-      no(fill(f, box.withRegNum(6, bytesValue(record :+ 1.toByte))), "a policy and one byte")
+      val record = offerRules(alwaysTrue(ctx))
+      yes(fill(f, box.withRegNum(6, bytesValue(record ++ originOrderId))), "both rules and a predecessor")
+      no(fill(f, box.withRegNum(6, bytesValue(record :+ 1.toByte))), "both rules and one byte")
+      no(fill(f, box.withRegNum(6, bytesValue(record.take(32)))), "a policy alone")
       def into(n: Int) = fill(f, offer(ctx, kind, fractional = Seq(1000L, 2000000L, 2000000L) ++ Seq.fill(n - 3)(1L)))
       yes(into(3), "3 mint terms")
       yes(into(16), "16 mint terms")

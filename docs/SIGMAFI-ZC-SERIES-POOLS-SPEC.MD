@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 11 · 24 December 2026 · Re-audit: cash lots, and the age of every trusted input**
+**Revision 12 · 27 December 2026 · Lend offers buy units (§8.10)**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -2841,3 +2841,21 @@ exactly `W` would refuse any transaction mined later than the height it was sign
 stamp, and it may be as old as the bond. So this wait does not bind for a loan older than that, as was already true
 of 21,600 blocks for a loan of 30 days. The default rule divides such a lot at any height, so only time is lost. The client's
 batcher takes the extra step.
+
+### 8.10 Lend offers that buy units
+
+**Implemented on 27 December 2026, tested offline only.** Units sell to lend offers through ordinary asks, from the deposit cutoff to
+maturity. [The guide](ZC_SERIES_POOLS.md#selling-units-to-lend-offers) has the transaction and its limits.
+
+| Item | Now |
+|---|---|
+| `ZC_Series_UnitClaim` | New expression in ERG and SigUSD, which a lend offer names in R6. It proves what all units repay |
+| `ZC_Standard_LendOffer` | R6 is the policy's hash and the unit rule's, 64 bytes. The rest of the purchase is as for shares |
+| Series and other ZC trees | Unchanged. No pool, slot or bond knows of the rule |
+
+**Every slot is shown.** The first design let a loan be left out without a word, since that only lowers the price. That is unsafe: a data
+input may have been spent earlier in the same block. A loan repaid and swept in that block still reads as live while its cash is already in the
+pool, and could stand in for a bad loan nobody mentions. So all slots must be shown, and their count, repayments, prices and slopes must match the
+pool's. Only two loans equal in all of these can still be exchanged.
+
+**Cost.** 124,128 units and 20,034 bytes with 200 loans, about 12% of the per-transaction limit. A proof spread over several transactions is not needed.

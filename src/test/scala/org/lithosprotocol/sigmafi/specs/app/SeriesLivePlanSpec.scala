@@ -39,7 +39,7 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       }
     }
     // One pool transaction at a time: any two that move the same pool are ordered.
-    for (name <- Seq("poolP", "poolQ", "poolU", "poolN")) {
+    for (name <- Seq("poolP", "poolQ", "poolU", "poolN", "poolO")) {
       val moves = plan.filter(_.binds.exists(_.name == name))
       for (a <- moves; b <- moves if a.id < b.id) withClue(s"$name by ${a.id} and ${b.id}: ")(
         (closures(a.id)(b.id) || closures(b.id)(a.id)) shouldBe true)
@@ -115,7 +115,7 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         w.tokens(p) shouldBe Map(collateralToken -> LivePlan.TokenAmount, SigUsd -> 2500L)
         info(s"$fees transactions, ${w.now - w.h} blocks, cost ${Fmt.erg(before - w.nano(p))}; at most ${Fmt.erg(locked)} and $lockedUsd raw SigUSD out at once")
         // What the briefing tells the person before the first transaction.
-        locked should be <= erg(if (dollars) "4" else "3.5")
+        locked should be <= erg(if (dollars) "4.5" else "4.2")
         lockedUsd should be <= (if (dollars) 1800L else 0L)
         (before - w.nano(p)) should be <= fees * 1000000L + 1000000L
       }

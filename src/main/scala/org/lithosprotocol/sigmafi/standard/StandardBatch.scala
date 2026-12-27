@@ -379,6 +379,10 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     // Shares carry their auction terms in their mint request: one lookup per share token, whatever the offers.
     val mintRequests = mutable.Map.empty[String, Option[StdShareRequest]]
     def mintRequest(shareId: org.ergoplatform.sdk.ErgoId) = mintRequests.getOrElseUpdate(shareId.toString, shareMintRequest(shareId))
+    // Units of a series: its pool and slots are read once, whatever the offers.
+    val unitPools = mutable.Map.empty[String, Option[(SeriesPool, Seq[SeriesPosition])]]
+    def unitPool(token: org.ergoplatform.sdk.ErgoId) =
+      unitPools.getOrElseUpdate(token.toString, Try(seriesOf(token)).toOption.flatten.map(p => p -> positions(p)))
     val taken = mutable.Set.empty[String]
     allOffers.filter(o => next < o.expiry && alone(o.fillFee(o.capital)) && served(o.ownerHash, o.box, "lend offer", "owner"))
       .sortBy(o => (-o.fillFee(o.capital), o.box.id.toString)).foreach { o =>
@@ -401,9 +405,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
         }.toOption.flatten.toSeq }
         val fromAsks: Seq[Match] = askSources.filter(a => a.market == o.market && !taken(a.box.id.toString)).flatMap { a =>
           Try[Option[Match]] {
-            val (asset, whole) = bondOf(a.token.id).get
-            val bond = liveBonds.find(_.asset == asset).get
-            val shares = a.token.id != asset
+            val claimed = unitPool(a.token.id).filter(_ => o.unitRule.isDefined)
+              .map { case (p, held) => unitClaim(o, p, held, usableOracle).fold(fail, identity) }
+            val (asset, whole) = claimed.fold(bondOf(a.token.id).get)(c => a.token.id -> c.pool.supply)
             def affordableUnits(u: Long): Boolean = Try(askPrice(a, u)._1).toOption.exists { p =>
               if (o.market.token.isEmpty) {
                 val eff = math.max(p, MinBox)
@@ -429,15 +433,24 @@ trait StandardBatch extends AppBase { self: StandardApp =>
             if (units < 1L || (units < a.minFill && units != a.token.amount)) None
             else {
               val price = if (o.market.token.isEmpty) math.max(askPrice(a, units)._1, MinBox) else askPrice(a, units)._1
-              // As match-offer: shares only when the offer buys them and their auction is inside its bounds.
-              if (shares && mintRequest(a.token.id).forall(req => shareRefusal(o, req).nonEmpty)) None
-              else if (!alone(o.fillFee(price)) || offerRefusal(o, bond, price, units, whole, usableOracle, shares = shares).nonEmpty ||
-                saleGuardRefusal(a, bond, usableOracle).nonEmpty) None
-              else Some((impliedYield(o, bond.repayment, price, units, whole, bond.maturity), a.box.id.toString,
-                Work(s"buy $units of ${a.token.id} from ask ${a.box.id} with offer ${o.box.id}",
-                  s"match-offer ${o.box.id} --ask ${a.box.id}" + (if (units != a.token.amount) s" --amount $units" else ""),
-                  o.fillFee(price), Set(o.box.id.toString, a.box.id.toString)),
-                () => matchAsk(o.box.id.toString, a.box.id.toString, Some(units))))
+              def found(repayment: Long, maturity: Long): Match =
+                (impliedYield(o, repayment, price, units, whole, maturity), a.box.id.toString,
+                  Work(s"buy $units of ${a.token.id} from ask ${a.box.id} with offer ${o.box.id}",
+                    s"match-offer ${o.box.id} --ask ${a.box.id}" + (if (units != a.token.amount) s" --amount $units" else ""),
+                    o.fillFee(price), Set(o.box.id.toString, a.box.id.toString)),
+                  () => matchAsk(o.box.id.toString, a.box.id.toString, Some(units)))
+              if (!alone(o.fillFee(price))) None
+              else claimed match {
+                case Some(c) => if (unitRefusal(o, c, price, units).nonEmpty) None else Some(found(c.repayment, c.pool.terms.maturity))
+                case None =>
+                  val bond = liveBonds.find(_.asset == asset).get
+                  val shares = a.token.id != asset
+                  // As match-offer: shares only when the offer buys them and their auction is inside its bounds.
+                  if (shares && mintRequest(a.token.id).forall(req => shareRefusal(o, req).nonEmpty)) None
+                  else if (offerRefusal(o, bond, price, units, whole, usableOracle, shares = shares).nonEmpty ||
+                    saleGuardRefusal(a, bond, usableOracle).nonEmpty) None
+                  else Some(found(bond.repayment, bond.maturity))
+              }
             }
           }.toOption.flatten.toSeq
         }

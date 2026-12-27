@@ -28,7 +28,7 @@ Four principles:
 
 | Area | Fixed on-chain | Left off-chain |
 |---|---|---|
-| Deployment | Each tree pins the hashes of the trees it reads | Whether each market's constants agree (an order's repayment token and its bond's, an offer's five constants). Pinned in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md). |
+| Deployment | Each tree pins the hashes of the trees it reads | Whether each market's constants agree (an order's repayment token and its bond's, an offer's five constants, and the unit rule's pool, bond and rules). Pinned in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md). |
 | Expressions | Their hashes only (bond R8, fixed order R8, priced order R8, offer R6, priced ask R6) | The expression bytes a spender supplies; whether a bond's liquidation rule is one the reader knows |
 | Verification | Origin and state checks inside the lend offer | Every other reader (wallet, UI, a direct purchase) runs the recipe in SigmaBonds.MD itself, and trusts an order or mint request only if it was spent under 1,051,200 blocks after its creation height |
 | Consent | A cancel, extinguish, recollateralization or repayment from collateral spends another box at the owner's script, under 1,051,200 blocks old | Picking a box young enough to still be so when the transaction lands, and telling an owner who has none to send themselves one |
@@ -451,10 +451,16 @@ A batcher following this profile:
   priced order's fill pays the most its price asks from now to 3 blocks ahead, since a two-point yield can move it either way. A Dutch lot or a lot auction is bought at the
   current height's price, because that price only falls.
 - **Skips** boxes that break script disclosure and boxes that name an expression missing from the
-  reference (it cannot supply the bytes). That includes an offer's collateral policy and the mint it delivers into.
+  reference (it cannot supply the bytes). That includes an offer's collateral policy and the mint it delivers into. An offer whose unit
+  rule it does not know is still matched with orders, bonds and shares, only not with units.
+- **Matches units of a series like any other source.** Units rank by the same yield, with what the unit rule proves as the repayment. The
+  batcher counts every loan the offer would accept and shows all the others, and plans on one state of the pool, slots and bonds. If one of
+  them is spent first, it plans again. Units have no metadata check: the series id is the mint request's id, and that request proves them.
 - **Expects malformed boxes.** Anyone can post an offer or an order with any register values. One that cannot be read is
   passed over and never ends the scan. An offer takes a source only once the match has been built, so an offer nobody
   can serve does not keep the source from one somebody can.
+- **Tells an offer's owner to redeem.** Units an offer bought do not turn into money by themselves. A client reminds their holder when the pool
+  pays out, and that a series that renews keeps the units of whoever does nothing.
 - **Picks a window order's maturity by one rule.** When an offer fills a window order, the candidates are
   the ends of the heights both accept, both curves' breakpoints and the grid heights between: between
   them both raw curves are piecewise linear (on ERG offers the fixed batcher fee makes net implied yield
@@ -543,6 +549,7 @@ when the order's oracle age is at least the offer's. The values are the CLI's cu
 | Share count, decimals | 100,000,000 (100 shares), 6 | 1 to 1,000,000,000 |
 | Share vault | Selective (in-kind threshold 100); `--vault dutch` always auctions | threshold at least 100 |
 | Auction length, expiry | 720 and 2,160 blocks | length 1 to 1,000,000; expiry from the length to 1,000,000 |
+| Offer: units of series pools | on: names `ZC_Series_UnitClaim`; `--no-pooled-units` writes zeros | — |
 | Offer: most auction expiry it buys | 0: buys no shares | — |
 | Yield end point | the order's or ask's expiry | after the start |
 | Lot auction fall, hold | 720 and 2,160 blocks | the fall at least 1 block |

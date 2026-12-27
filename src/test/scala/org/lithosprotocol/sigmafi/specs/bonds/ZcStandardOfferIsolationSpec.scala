@@ -43,7 +43,7 @@ class ZcStandardOfferIsolationSpec extends AnyPropSpec with ZcStandardSpecBase {
       val capital = 20L * Parameters.OneErg
       val regs = Seq(bytesValue(hashOf(lenderTree(ctx))),
         longsValue(0L, 1L, 100000L, batchingFee, f.fee, 13000L, ctx.getHeight + 5000L,
-          1L, 30L, 0L, 1000000L), bytesValue(alwaysTrue(ctx).hashedValueBytes),
+          1L, 30L, 0L, 1000000L), bytesValue(offerRules(alwaysTrue(ctx))),
         longsValue(), textsValue(), bytesValue(Array.emptyByteArray))
       val offers = Seq(aTree, bTree).map(t => UTXO(t, capital, Seq.empty[Token], regs))
       val spent = batchingFee + minBox + f.fee + f.data(1)
@@ -82,7 +82,7 @@ class ZcStandardOfferIsolationSpec extends AnyPropSpec with ZcStandardSpecBase {
         val offer = UTXO(market.offer, 20L * Parameters.OneErg, Seq.empty[Token],
           Seq(bytesValue(hashOf(lenderTree(ctx))),
             longsValue(0L, 1L, 100000L, batchingFee, f.fee, 13000L, ctx.getHeight + 5000L, 1L, 30L, 0L, 1000000L),
-            bytesValue(alwaysTrue(ctx).hashedValueBytes), longsValue(), textsValue(), bytesValue(Array.emptyByteArray)))
+            bytesValue(offerRules(alwaysTrue(ctx))), longsValue(), textsValue(), bytesValue(Array.emptyByteArray)))
         val offers = Seq(offer, if (mixed) offer.setContract(ZcStandardOfferIsolationSpec.otherDeployment(ctx)) else offer)
         val rawAsks = (0 to 1).map(i => inputAt(ask, ctx, i))
         val rawOffers = offers.zipWithIndex.map { case (o, i) => inputAt(o, ctx, i + 2) }
@@ -119,7 +119,7 @@ class ZcStandardOfferIsolationSpec extends AnyPropSpec with ZcStandardSpecBase {
         rejectsAtSigning(executor(ctx), tx(outs = outputs.updated(1,
           deliveries(1).withRegNum(7, bytesValue(rawOffers.head.id.getBytes)))))
         rejectsAtSigning(executor(ctx), tx(outs = outputs.updated(5,
-          continuations(1).withRegNum(6, bytesValue(alwaysTrue(ctx).hashedValueBytes)))))
+          continuations(1).withRegNum(6, bytesValue(offerRules(alwaysTrue(ctx)))))))
       }
     }
   }
@@ -142,7 +142,7 @@ class ZcStandardOfferIsolationSpec extends AnyPropSpec with ZcStandardSpecBase {
       val offer = UTXO(market.offer, 20L * Parameters.OneErg, Seq.empty[Token],
         Seq(bytesValue(ownerHash),
           longsValue(0L, 1L, 100000L, batchingFee, f.fee, 13000L, f.height + 5000L, 1L, 30L, 0L, 1000000L),
-          bytesValue(alwaysTrue(ctx).hashedValueBytes), longsValue(), textsValue(), bytesValue(Array.emptyByteArray)))
+          bytesValue(offerRules(alwaysTrue(ctx))), longsValue(), textsValue(), bytesValue(Array.emptyByteArray)))
       val otherSale = UTXO(execTree, minBox, Seq(Token(request.id, 1L)), Seq(bytesValue(execHash)))
 
       val expiredAskIn = inputAt(expiredAsk, ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0))

@@ -213,6 +213,15 @@ case class SeriesPool(box: InputUTXO, market: Market, state: Seq[Long], terms: S
     (BigInt(nano) * 100 * (10000L + terms.refillPremiumBps) / (BigInt(rate) * 10000)).toLong
 
   /**
+   * What all units together repay at maturity if each loan in `counted` is repaid: the pool's cash, their faces, and in
+   * ERG what a sweep returns beside them. A SigUSD pool's SigUSD may still buy ERG, so what that can cost now is left out.
+   * The most ZC_Series_UnitClaim accepts from `height` on, with `rate` the oracle's nanoERG per USD.
+   */
+  def repays(counted: Seq[SeriesSlot], height: Long, rate: Long): BigInt =
+    BigInt(cash) + counted.map(s => BigInt(s.face) + (if (erg) BigInt(s.reserve) + 2L * MinBox else BigInt(0))).sum -
+      (if (rate <= 0L) 0L else refillPays(refillGap(height), rate))
+
+  /**
    * The smallest repayment a purchase at `price` accepts from `start`: the average of the rate curve over the
    * utilization it uses, for the blocks to maturity, plus the fixed charge at the oracle price `rate`. The curve's exact area, rounded up.
    */
@@ -303,6 +312,19 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   /** How `total` recovered splits: (kept by the series, returned to the borrower). Dust is not worth a box. */
   def split(total: Long): (Long, Long) =
     if (total - owed < (if (erg) MinBox else 1L)) (total, 0L) else (owed, total - owed)
+}
+
+/**
+ * Units of a series as a claim a lend offer buys (ZC_Series_UnitClaim). `counted` are the loans shown to be live and as well
+ * covered as the offer asks, by bond asset id; `others` are the pool's other slots, by box id, which count as nothing for
+ * the reasons in `left`. All units together repay at least `repayment` at maturity if the counted loans do.
+ */
+case class UnitClaim(pool: SeriesPool, request: InputUTXO, oracle: OracleState, counted: Seq[(SeriesSlot, StdBond)],
+                     others: Seq[SeriesSlot], left: Seq[String], repayment: Long) {
+  def longs: Seq[Long] = Seq(repayment, pool.supply, pool.terms.maturity)
+  /** In the order the rule reads them, from the pool on. */
+  def dataInputs: Seq[InputUTXO] =
+    Seq(pool.box, oracle.box) ++ counted.map(_._1.box) ++ counted.map(_._2.box) ++ others.map(_.box)
 }
 
 /** A resting order for a series pool. Action 0 deposits, 1 redeems once every position is swept, 2 redeems early. */

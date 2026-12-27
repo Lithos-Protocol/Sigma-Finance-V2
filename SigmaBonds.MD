@@ -39,6 +39,7 @@ All paths are under `contracts/bonds/`. Names drop the `ZC_Standard_` prefix.
 | `liquidations/` | `AuctionLiquidation` | Liquidation rule: from maturity, sell the collateral, pay the lender the debt and the borrower the rest |
 | `liquidations/` | `ERG_SigUSD_Liquidation` | Liquidation rule: below an oracle collateral ratio, split the collateral at the oracle price; from maturity, the same auction |
 | `policies/` | `ERG_SigUSD_CollateralPolicy` | The lend offer's risk rule |
+| `series/` | `ZC_Series_UnitClaim` | The lend offer's rule for units of a series pool ([the pools' guide](docs/ZC_SERIES_POOLS.md)) |
 | `policies/` | `YieldAsk_Pricing` | A priced ask's two-point simple block-yield rule |
 | `policies/` | `YieldOrder_Pricing` | A priced order's two-point principal rule |
 | `policies/` | `CurveOrder_Pricing` | A window order's principal rule: the borrower's yield curve at the maturity the lender picks |
@@ -566,7 +567,7 @@ fill of at least 1% of that capital, and a total batcher reward. Each fill may s
 leaves. A fill whose reward would be under 0.002 ERG is refused rather than rounded up. Every fill leaves a
 continuation with the same terms, which on a token offer keeps enough ERG for the expiry refund.
 
-The offer buys from three sources, chosen by context variables:
+The offer buys from four sources, chosen by context variables:
 
 1. **A new bond**: it fills an accepted `Order` or `PricedOrder`, funding the bond's liquidation
    fee reserve at exactly `R5(4)`. The issuing script validates the bond.
@@ -577,10 +578,16 @@ The offer buys from three sources, chosen by context variables:
    `R5(4)`, verifies the mint request's serialized box (which must be the Dutch-pair mint: Selective
    or Dutch; plain fractional shares are not bought), and requires its auction to clear the lender's
    bounds: a floor at least R5(9) and an expiry at most R5(10). An R5(10) of 0 buys no shares.
+4. **Units of a series pool** from any ask, when its lender allows them. A pool holds many loans, so no single bond stands
+   behind a unit. A **unit rule** proves what all units together repay, how many there are and when the pool matures.
+   The offer then buys at its own curve, term and price floor, as for shares.
 
-It delivers the unit to the owner, or into a mint request at the script the lender names (the CLI
-writes Selective or Dutch), so a batcher mints shares for an offline lender. Bought shares go straight
-to the owner.
+R6 holds two hashes, 32 bytes each: the collateral policy, then the unit rule, or zeros to buy no units. The offer's own
+id follows them in a continuation. A lender turns units off with `create-offer --no-pooled-units`.
+
+It delivers a bond unit to the owner, or into a mint request at the script the lender names (the CLI
+writes Selective or Dutch), so a batcher mints shares for an offline lender. Bought shares and
+units go straight to the owner, who redeems units from the pool's maturity.
 
 The **collateral policy** is an expression the offer pins and runs. `ERG_SigUSD_CollateralPolicy`
 requires the bond to carry the oracle liquidation rule, that rule to fire at or above the lender's
@@ -590,6 +597,12 @@ checks exist because a
 liquidation pays the lender 105% and no more. Without them a borrower could take a loan already
 below its own ratio and liquidate it in the same block, at a price that lags the market, or for the
 reserve. They also set the smallest loan an offer can fund: 20 times its reserve.
+
+The **unit rule** does that work for units. `ZC_Series_UnitClaim` checks that the pool is genuine and runs the standard rules, and buys only
+from its deposit cutoff to its maturity. It counts the pool's cash and each loan shown to be live and as well covered as a bond this offer
+would buy. Any other loan counts as nothing. Every slot of the pool must still be shown: a loan repaid and swept in the same block reads as
+live, and could otherwise stand in for a bad one while its cash counts too. [The guide](docs/ZC_SERIES_POOLS.md#selling-units-to-lend-offers)
+has the transaction.
 
 Each offer tags its delivery (R7) and continuation (R6) with its own input id, so independent
 secondary-market offers can fill in one transaction without sharing outputs (new-bond originations
@@ -659,6 +672,9 @@ Highest cost and size per shape, measured 2026-11-22 over the whole suite (533 t
 
 | Transaction | Cost | Bytes |
 |---|---|---|
+| Offer buys units of a series with 200 loans (measured 2026-12-27) | 124,128 | 20,034 |
+| The same with 50 loans | 52,189 | 10,432 |
+| The same with 10 loans | 33,013 | 7,871 |
 | Two offers buying from two priced asks in one transaction | 37,345 | 12,376 |
 | Two offers buying from two sale orders in one transaction | 34,549 | 12,174 |
 | Offer fills a new SigUSD bond, with policy and oracle | 27,685 | 5,519 |
@@ -681,7 +697,8 @@ Highest cost and size per shape, measured 2026-11-22 over the whole suite (533 t
 | Wrap mint (the request alone) | 13,297 | 657 |
 | Wallet-to-wallet payment, for scale | 12,205 | 166 |
 
-The heaviest transaction, two matched pairs at once, uses 3.7% of the per-transaction limit and 0.53%
+Units of a series cost about 485 and 64 bytes for each loan, so a pool of 200 uses 12.4% of the per-transaction limit.
+Of the rest, the heaviest transaction, two matched pairs at once, uses 3.7% of the per-transaction limit and 0.53%
 of a block's cost; a block holds about 100 of them by size and 188 by cost, so size binds first. A
 single match stays under 2.8%. These are appkit's estimates; a node adds signature checks, which are
 small next to them.
@@ -912,3 +929,9 @@ Changed trees and expressions: `Bond`, `Order`, `PricedOrder`, `FractionalVault`
 `ERG_SigUSD_GuardedYield_Pricing`. `BondVault`, `SaleOrder`, `PricedAsk` (shell), `LotAuction`, `Wrap*`,
 liquidation rules, collateral policies, fill guards, and order pricing expressions are unchanged.
 Validation is offline (533 tests across 30 suites); nothing has run on a live node.
+
+## Lend offers that buy pooled units (2026-12-27)
+
+`LendOffer` changed in ERG and SigUSD, and `ZC_Series_UnitClaim` is new in both. No other tree moved. An offer's R6 grew from
+32 bytes to 64: the collateral policy's hash, then the unit rule's. A continuation adds its predecessor's id after them, as
+before. Clients that wrote or read 32 bytes must change. No offer was open on the old contract.

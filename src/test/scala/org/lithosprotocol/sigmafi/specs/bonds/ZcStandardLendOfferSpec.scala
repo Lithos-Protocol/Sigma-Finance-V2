@@ -39,7 +39,7 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
     val terms = Seq(t.yieldBps, t.minBlocks, t.maxBlocks, t.batcherFee, t.reserve, t.floorBps, expiry, t.minFill,
       t.maxAge, t.auctionFloor, t.auctionExpiry) ++ budget ++ t.curve.flatMap { case (y, d) => Seq(y, d) }
     val regs = Seq(bytesValue(hashOf(lenderTree(ctx))), longsValue(terms: _*),
-      bytesValue((if (policy == null) alwaysTrue(ctx) else policy).hashedValueBytes),
+      bytesValue(offerRules(policyOf(ctx, policy))),
       longsValue(fractional: _*), if (fractional.isEmpty) textsValue() else textsValue(metadata: _*), bytesValue(mint))
     if (kind == ErgBond) UTXO(marketOf(ctx, kind).offer, ergCapital, Seq.empty[Token], regs)
     else UTXO(marketOf(ctx, kind).offer, Parameters.OneErg, Seq(Token(SigUSD, tokenCapital)), regs)
@@ -182,7 +182,7 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
         val keptTokens = if (kind == TokenBond) Seq(next.setTokens(Token(SigUSD, tokenCapital - priceOf(f) - 1L))) else Nil
         (Seq(next.subValue(1L), next.setContract(otherTree(ctx)), next.withRegNum(4, bytesValue(hashOf(otherTree(ctx)))),
           next.withRegNum(5, longsValue(1L, 1L, 100000L, batchingFee, batchingFee, 13000L, ctx.getHeight + 5000L, 1L, 30L, 0L, 1000000L)),
-          next.withRegNum(6, bytesValue(neverTrue(ctx).hashedValueBytes)), next.withRegNum(7, longsValue(1000L, pullFee, mintFee)),
+          next.withRegNum(6, bytesValue(offerRules(neverTrue(ctx)))), next.withRegNum(7, longsValue(1000L, pullFee, mintFee)),
           next.withRegNum(9, bytesValue(hashOf(otherTree(ctx))))) ++ keptTokens).foreach { bad =>
           rejectsAtSigning(executor(ctx), newBondTx(f, offer, next = bad))
         }
@@ -392,7 +392,7 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
       ok(buyTx(l, offer, ask, 1L, price, offerNext = next)) shouldBe true
       no("share metadata changed", buyTx(l, offer, ask, 1L, price, offerNext = next.withRegNum(8, textsValue("x"))))
       no("an old continuation's tag", buyTx(l, offer, ask, 1L, price, offerNext = next.withRegNum(6, bytesValue(
-        next.parseCollReg[Byte](2).take(32) ++ originOrderId))))
+        next.parseCollReg[Byte](2).take(64) ++ originOrderId))))
     }
   }
 
