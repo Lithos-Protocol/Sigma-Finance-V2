@@ -257,7 +257,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         w.no(e, s"cancel-series-order ${kept.id}") should include("only the owner")
         w.no(e, s"refund-series-order ${kept.id}") should include("expires at height")
         w.cli(o, s"cancel-series-order ${greedy.id}")
-        val cancelled = w.cli(o, s"deposit-series $id --amount ${s.money(1)} --protected --lithos-only").head
+        val cancelled = w.cli(o, s"deposit-series $id --amount ${s.money(1)} --protected").head
         w.cli(o, s"cancel-series-order ${cancelled.id}")
         w.at(w.now + 50)
         w.no(e, s"fill-series-orders $id ${kept.id}") should include("expired")

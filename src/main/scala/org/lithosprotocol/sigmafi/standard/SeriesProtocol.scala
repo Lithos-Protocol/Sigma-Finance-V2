@@ -351,7 +351,7 @@ case class SeriesRequest(box: InputUTXO, market: Market, creatorHash: Array[Byte
   def units: Long = seed * SeriesProtocol.unitsPerRaw(market)
 }
 
-/** A deposit that a block builder fills only after proving every position was live at the previous block. */
+/** A deposit that only a Lithos miner's block fills, after proving every position was live at the previous block. */
 case class SeriesProtectedOrder(box: InputUTXO, market: Market, ownerHash: Array[Byte], ids: Array[Byte],
                                 terms: Seq[Long], progress: Seq[Long]) {
   def lpId: ErgoId = new ErgoId(ids.take(32))
@@ -359,7 +359,6 @@ case class SeriesProtectedOrder(box: InputUTXO, market: Market, ownerHash: Array
   def fillFee: Long = terms(1)
   def refundFee: Long = terms(2)
   def expiry: Long = terms(3)
-  def lithosOnly: Boolean = terms(4) == 1L
   def amount: Long = if (market.token.isEmpty) box.value - fillFee - MinBox else box.tokens.head.amount
 }
 
@@ -425,7 +424,7 @@ class SeriesProtocol(val contracts: SeriesContracts) {
     m <- marketWhere(box.input.getErgoTree, _.lithosOrder)
     owner <- bytesReg(box, 4) if owner.length == 32
     ids <- bytesReg(box, 5) if ids.length == 64
-    terms <- longsReg(box, 6) if terms.length == 5
+    terms <- longsReg(box, 6) if terms.length == 4
     progress <- longsReg(box, 8) if progress.length == 3
     if m.token.fold(box.tokens.isEmpty)(id => box.tokens.size == 1 && box.tokens.head.id == id)
   } yield SeriesProtectedOrder(box, m, owner, ids, terms.toSeq, progress.toSeq)

@@ -44,7 +44,7 @@ class StorageRentAgeSpec extends SeriesSuite {
           ("DutchAuctionMint", box(w.zc.dutchMint, names :+ owner: _*), lender(ctx)),
           ("Series PoolMint", box(w.c.mint, names :+ bytesValue(hashOf(lenderTree(ctx)) ++ w.rules().bytes): _*), lender(ctx)),
           ("Series PoolIntent", w.intent(0L, minBox, 1).toUTXO, lender(ctx)),
-          ("Series LithosOrder", box(w.c.lithosOrder, owner, bytesValue(Array.fill[Byte](64)(1)), longsValue(1, 1, 1, 1, 0)), lender(ctx)))
+          ("Series LithosOrder", box(w.c.lithosOrder, owner, bytesValue(Array.fill[Byte](64)(1)), longsValue(1, 1, 1, 1)), lender(ctx)))
         def cancel(b: UTXO, by: ErgoProver, age: Int): UnsignedTransaction = buildAt(ctx, at0,
           Seq(inputAt(b, ctx, 0), inputAt(UTXO(contractOf(by), slack).setCreationHeight(at0 - age), ctx, 9)),
           Seq(UTXO(contractOf(by), b.value, b.tokens)), by.getAddress)

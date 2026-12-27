@@ -268,7 +268,7 @@ sbt "livetest-series --node http://127.0.0.1:9053 --api-key <key> --wallet-pass 
 
 Keep it running for the first hour: loans and deposits must confirm before the cutoff, 40 blocks after the
 setup. The steps after that can wait. Progress is in `sigmafi-livetest-series.json`. The test cannot fill a
-protected deposit (a block builder must), force an oracle liquidation before maturity, or reach a refresh
+protected deposit (only a Lithos miner can), force an oracle liquidation before maturity, or reach a refresh
 (two years); those are covered offline.
 
 ### LIT market live test

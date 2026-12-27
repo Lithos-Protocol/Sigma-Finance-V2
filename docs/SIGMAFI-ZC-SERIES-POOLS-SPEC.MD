@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 12 · 27 December 2026 · Lend offers buy units (§8.10)**
+**Revision 13 · 27 December 2026 · Lend offers buy units (§8.10). The protected order is Lithos only (§8.11)**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -30,7 +30,7 @@ Repository links resolve from the `docs` directory of that branch.
 | Continuous deposits | Implemented in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
 | Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD, ERG run live | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
-| Protected Lithos order | Contract implemented and signed. Filling it needs a block builder | §6.7–6.10, §8.7 |
+| Protected Lithos order | Contract implemented and signed. Only a Lithos miner's block can fill it | §6.7–6.10, §8.7, §8.11 |
 | Client batching and auction routing | Proposed integration with `Lithos-Client` at `dc3961771` | §6.1–6.6 |
 | Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
 | 30-block cycle on ordinary Ergo blocks | Deferred research, isolated live-position check signed | §6.11–6.13, §8.4 |
@@ -1381,7 +1381,7 @@ or defer the deposit. Never treat a planned auction as realized cash.
 | Oracle updates | Include the exact required ancestor before dependent purchases. | Defer if the referenced oracle is being refreshed and stale execution is possible. |
 | Failure | Keep only a valid prefix with every required ancestor. | Never submit a child after a parent is refused. Rebuild on the next eligible state. |
 | Quotes | Compute the exact batch allocation at the target height. | For the existing three-block quote policy, check every possible inclusion height. Accrual prices are independent of the curve and rise each block by at most `G / 10^6`. The input, cutoff or expiry can also change. |
-| Protected execution | Sign checks, joined sweeps and fill for this height, with the parent proof and the producer input in mode 1. | A mode 0 chain is valid only in the next block. Rebuild it after every new block. |
+| Protected execution | Sign checks, joined sweeps and fill for this height, with the parent proof and the producer input. | Not possible: only this block's Lithos producer can fill it. |
 
 A minimum share check alone does not make one fixed transaction valid
 throughout a height window. Native continuous allocations must equal the
@@ -1447,8 +1447,8 @@ same box as two available spends.
    Rebuild from the winning authenticated successor or the restored parent.
    Bound the queue, conflicts retried per parent, proof work and wall time
    per pool. Rotate across series. Track order age, skipped windows, stale
-   proofs, competing spends, rebuilt descendants and confirmed fills by
-   mode. Local reservations coordinate this client only.
+   proofs, competing spends, rebuilt descendants and confirmed
+   fills. Local reservations coordinate this client only.
 
 **Example.** A parent pool `P0` has three loans, one of them repaid earlier
 and unswept. In block `h` the producer checks the two live loans, joins the
@@ -1549,7 +1549,7 @@ sweep and pull fees behind it.
 |---|---|
 | R4 | Owner script hash, for delivery, cancellation and refund |
 | R5 | Series ID `L` and slot marker ID `A`, 64 bytes. The wallet verifies both before posting |
-| R6 | Minimum shares, fill fee, refund fee, expiry height, mode. Mode 1 requires the Lithos producer |
+| R6 | Minimum shares, fill fee, refund fee, expiry height |
 | R7 | Last bond asset ID checked |
 | R8 | Height of the check, live loans counted, 1 if linked to a sweep |
 
@@ -1557,11 +1557,11 @@ sweep and pull fees behind it.
 |---|---|---|
 | Check | Anyone | Verifies more loans and records progress. Value, tokens and terms stay fixed |
 | Join a sweep | Anyone | Rides along with a sweep that clears loans settled before this block |
-| Fill | Anyone, or the producer in mode 1 | Requires a complete check. Pays exact shares, tagged with the order ID |
+| Fill | The block's Lithos producer | Requires a complete check. Pays exact shares, tagged with the order ID |
 | Refund | Anyone after expiry | Returns the deposit less the refund fee |
 | Cancel | Owner, at any time | Co-spend at the owner script |
 
-Several orders for the same pool, with the same progress and mode, share
+Several orders for the same pool, with the same progress, share
 each transaction. The first does the shared work once and the rest check
 that it did. Each owner gets the individual floor, and the pool's total
 release must equal the sum. Nobody can add an unprotected deposit to the
@@ -1642,7 +1642,7 @@ gains no better price.
 
 ### 6.9 Reusing Lithos block authentication
 
-Mode 1 uses the genesis evidence that `LD2_RollupFeeBox.ergo` already
+The fill uses the genesis evidence that `LD2_RollupFeeBox.ergo` already
 trusts, plus the producer co-spend from `LD2_Settlement.ergo`. Paths are
 relative to `Lithos-Client/lithos-lib/src/main/resources/lithosdex/`.
 
@@ -1657,12 +1657,10 @@ This works in every Lithos block, including those without a DEX settlement.
 The test uses stand-in scripts and tokens for the beacon, config and Holding.
 
 **What Lithos adds.** The portfolio proof itself does not depend on Lithos.
-In mode 0 any batcher can build the same chain. Every transaction in it is
-valid only in the next block, though, so a public batcher must rebuild the
-chain whenever a block arrives first. A producer chooses the block's
-contents, can place sweeps, checks and fill in the right order, and knows
-the previous root. Mode 1 suits a lender who wants to pay only a Lithos
-miner. Offer both and let the fee decide. The fill needs that block's own
+Another builder could make the same chain under a contract of its own. The
+order asks for a Lithos producer all the same (Kirat, 27 December 2026, §8.11).
+A producer chooses the block's contents, can place sweeps, checks and fill in
+the right order, and knows the previous root. The fill needs that block's own
 previous root, so it cannot be prepared earlier.
 
 **What orders transactions.** A read-only witness establishes a fact about
@@ -1841,7 +1839,7 @@ that access for a common cutoff. A timing rule alone still leaves
 unrealized interest and future recoveries subject to model error.
 
 Lithos can coordinate the preceding sweeps, share evidence across orders
-and authenticate a producer under §6.9. On a strict cycle a Lithos-only
+and authenticate a producer under §6.9. On a strict cycle the
 order also needs a qualifying block at the admission height. It may wait
 several rounds or expire. An express route outside that height must be a
 separate policy explicitly allowed at mint. Require the full parent check,
@@ -2555,7 +2553,7 @@ action 2. Dedicated slot tokens and the `2N + 1` supply (§3.1).
 | Topic | Design | Contracts | Reason |
 |---|---|---|---|
 | Pricing height | Exact inclusion height | A deposit names a quote height, 0 to 8 blocks ahead. A loan runs from its slot's stamp, 0 to 8 blocks old | A node wallet signs at `h` and is mined at `h + 1` or later, so an exact price could not be mined. Eight blocks ahead cost an entrant 27,706 of 1,984,810,435 raw units in the ERG example |
-| Protected order | Same price | Same price at the exact height | Its proof already ties it to one block, so a block builder must assemble it |
+| Protected order | Same price | Same price at the exact height | Its proof already ties it to one block, so a block's builder must assemble it, and only a Lithos one may (§8.11) |
 | Counted reserve `r_i` | `bond.R9(0)` | The series' own reserve term, which is also the least a bought bond may carry | A seller picks the reserve in a bond it made. Counting all of it would let the seller raise every later entry price, then take the reserve back by liquidating |
 | Pool terms | 23, plus the fixed charge | 27, adding the liquidation charge, the ERG target and the refill premium | §1.2 needs a disclosed charge, and a SigUSD pool must be able to replace its ERG |
 | SigUSD loan costs | A fixed SigUSD charge | The ERG a loan uses up, at the oracle price plus the refill premium. The fixed charge is extra and zero by default | A charge fixed at mint falls short when ERG rises. With refills, that shortfall could be farmed |
@@ -2856,6 +2854,21 @@ maturity. [The guide](ZC_SERIES_POOLS.md#selling-units-to-lend-offers) has the t
 **Every slot is shown.** The first design let a loan be left out without a word, since that only lowers the price. That is unsafe: a data
 input may have been spent earlier in the same block. A loan repaid and swept in that block still reads as live while its cash is already in the
 pool, and could stand in for a bad loan nobody mentions. So all slots must be shown, and their count, repayments, prices and slopes must match the
-pool's. Only two loans equal in all of these can still be exchanged.
+pool's. Loans whose totals are equal can still be exchanged. That gap is accepted for now.
 
 **Cost.** 124,128 units and 20,034 bytes with 200 loans, about 12% of the per-transaction limit. A proof spread over several transactions is not needed.
+
+### 8.11 The protected order is Lithos only
+
+**Decided by Kirat on 27 December 2026.** The order used to carry a mode: any block, or a Lithos producer's block only. It now always asks for the
+producer. Centralized pools and other block builders can write orders of their own: a pool takes any direct deposit, so theirs need nothing from ours.
+
+| Item | Now |
+|---|---|
+| R6 | Minimum shares, fill fee, refund fee, expiry height. The mode is gone |
+| Fill | Always reads the block's beacon, emission config and Holding (vars 4 to 6), and needs an input at the producer's script |
+| Check a loan, join a sweep | As before, by anyone. Neither pays anything or moves the deposit |
+| Cancel, refund | As before |
+| CLI | `deposit-series --protected`. `--lithos-only` is gone |
+
+Only the two `ZC_Series_LithosOrder` trees changed. Nothing pins them.

@@ -120,12 +120,12 @@ class SeriesLithosOrderSpec extends SeriesSuite {
       .setTokens(Seq(Token(lpId, issued - w.seed * w.units * (n / 4 + 1)), Token(markerId, Long.MaxValue - n)) ++
         w.currency(w.seed): _*).setCreationHeight(w.h), ctx, 3, "a3" * 32)
 
-    def order(amount: Long = w.seed / 10, floor: Long = 1L, mode: Long = 0L, expiry: Long = h + 100L,
+    def order(amount: Long = w.seed / 10, floor: Long = 1L, expiry: Long = h + 100L,
               progress: Seq[Long] = Seq(0, 0, 0), last: Array[Byte] = Array.emptyByteArray, index: Int = 1,
               txId: String = "a4" * 32, by: ErgoProver = owner): InputUTXO =
       inputAt(UTXO(script, fillFee + minBox + (if (w.erg) amount else 400000000L), w.currency(amount), Seq(
         bytesValue(hashOf(contractOf(by))), bytesValue(lpId.getBytes ++ markerId.getBytes),
-        longsValue(floor, fillFee, refundFee, expiry, mode), bytesValue(last), longsValue(progress: _*)))
+        longsValue(floor, fillFee, refundFee, expiry), bytesValue(last), longsValue(progress: _*)))
         .setCreationHeight(w.h), ctx, index, txId)
 
     def advanced(o: InputUTXO, last: Array[Byte], progress: Seq[Long], at: Int = h): UTXO =
@@ -147,8 +147,10 @@ class SeriesLithosOrderSpec extends SeriesSuite {
 
     def fill(orders: Seq[InputUTXO], in: InputUTXO = pool, proof: Array[Byte] = null, ps: Seq[Loan] = Nil,
              height: Int = h, extra: Long = 0L, bump: Long = 0L, tag: Boolean = true, short: Long = 0L,
-             data: Seq[InputUTXO] = Nil, vars: Seq[(Byte, Int)] = Nil,
+             lithos: Option[(Seq[InputUTXO], Seq[(Byte, Int)])] = None,
              runner: ErgoProver = w.runner, wallet: InputUTXO => InputUTXO = identity): UnsignedTransaction = {
+      // By default the runner is this block's Lithos producer. `lithos` gives other data inputs, and vars 4 to 6.
+      val (data, vars) = lithos.getOrElse(block(runner, height) -> (0 to 2).map(i => (4 + i).toByte -> (2 * ps.size + i)))
       val units = orders.map(o => share(in, o, height) + bump)
       val amount = orders.map(value).sum + extra
       val sum = units.sum + (if (extra > 0) w.sharesFor(in, extra, height) else 0L)
@@ -311,7 +313,7 @@ class SeriesLithosOrderSpec extends SeriesSuite {
         reject(s.check(Seq(o), ps, edit = _.withRegNum(8, longsValue(s.h, 4L, 0L))))
         reject(s.check(Seq(o), ps, edit = _.withRegNum(8, longsValue(s.h, 3L, 1L))))
         reject(s.check(Seq(o), ps, edit = _.withRegNum(8, longsValue(s.h + 1L, 3L, 0L))))
-        reject(s.check(Seq(o), ps, edit = _.withRegNum(6, longsValue(1L, fillFee + 1, refundFee, s.h + 100L, 0L))))
+        reject(s.check(Seq(o), ps, edit = _.withRegNum(6, longsValue(1L, fillFee + 1, refundFee, s.h + 100L))))
         reject(s.check(Seq(o), ps, edit = _.withRegNum(4, bytesValue(hashOf(contractOf(s.w.runner))))))
         reject(s.check(Seq(o), ps, edit = u => u.addValue(-1L)))
       }
@@ -337,7 +339,6 @@ class SeriesLithosOrderSpec extends SeriesSuite {
         followed(inputAt(good.toUTXO.setContract(otherTree(s.ctx)), s.ctx, 1)) shouldBe false
         followed(inputAt(good.toUTXO.withRegNum(5, bytesValue(lpId.getBytes ++ otherBondAsset.getBytes)), s.ctx, 1)) shouldBe false
         followed(s.order(progress = Seq(s.h, 1, 0), last = Array.fill[Byte](32)(1))) shouldBe false
-        followed(s.order(mode = 1L)) shouldBe false
         def left(edit: UTXO => UTXO): Boolean = scriptAllows(s.check(Seq(good), s.positions, edit = edit), 0)
         left(identity) shouldBe true
         left(_.setContract(otherTree(s.ctx))) shouldBe false
@@ -388,18 +389,18 @@ class SeriesLithosOrderSpec extends SeriesSuite {
       }
     }
 
-    property(s"$kind Lithos mode needs this block's own Holding and its producer") {
+    property(s"$kind a fill needs this block's own Holding and its producer") {
       run(kind, 2) { (s, u) =>
         val proof = u.prove(Seq(s.pool.id))
         val producer = other(s.ctx)
         val vars = Seq(4.toByte -> 4, 5.toByte -> 5, 6.toByte -> 6)
-        def tx(data: Seq[InputUTXO], runner: ErgoProver = producer) = s.fill(Seq(s.order(mode = 1L)), proof = proof,
-          ps = s.positions, data = data, vars = vars, runner = runner)
+        def tx(data: Seq[InputUTXO], runner: ErgoProver = producer) = s.fill(Seq(s.order()), proof = proof,
+          ps = s.positions, lithos = Some(data -> vars), runner = runner)
         accepts(producer, tx(s.block(producer)))
         rejectsAtSigning(s.w.runner, tx(s.block(producer), s.w.runner))
         rejectsAtSigning(producer, tx(s.block(producer, height = s.h - 1)))
         rejectsAtSigning(producer, tx(s.block(producer, holdingTx = "b3" * 32)))
-        rejectsAtSigning(producer, s.fill(Seq(s.order(mode = 1L)), proof = proof, ps = s.positions, runner = producer))
+        rejectsAtSigning(producer, s.fill(Seq(s.order()), proof = proof, ps = s.positions, lithos = Some(Nil -> Nil), runner = producer))
       }
     }
 
@@ -492,14 +493,14 @@ class SeriesLithosOrderSpec extends SeriesSuite {
       }
     }
 
-    property(s"$kind Lithos mode: the beacon, the config and the producer's consent are each the order's own check") {
+    property(s"$kind Lithos only: the beacon, the config and the producer's consent are each the order's own check") {
       withCtx { ctx =>
         val producer = other(ctx)
         val vars = Seq(4.toByte -> 0, 5.toByte -> 1, 6.toByte -> 2)
         val s = Scene(ctx, kind, 0)
         val Seq(beacon, config, holding) = s.block(producer)
         def tx(b: InputUTXO = beacon, c: InputUTXO = config) =
-          s.fill(Seq(s.order(mode = 1L)), data = Seq(b, c, holding), vars = vars, runner = producer)
+          s.fill(Seq(s.order()), lithos = Some(Seq(b, c, holding) -> vars), runner = producer)
         def other1(box: InputUTXO, edit: UTXO => UTXO, index: Int, txId: String) = inputAt(edit(box.toUTXO), ctx, index, txId)
         yes("this block", tx())
         no("a beacon under another script", tx(b = other1(beacon, _.setContract(otherTree(ctx)).setCreationHeight(s.h), 5, "b1" * 32)))
@@ -510,8 +511,8 @@ class SeriesLithosOrderSpec extends SeriesSuite {
         val age = 1051200
         val old = Scene(ctx, kind, 0, later = age + 1000)
         def recent(b: InputUTXO, blocks: Int, i: Int): InputUTXO = inputAt(b.toUTXO.setCreationHeight(old.h - blocks), ctx, i, "a6" * 32)
-        def consent(blocks: Int) = old.fill(Seq(recent(old.order(mode = 1L), 10, 1)), in = recent(old.pool, 10, 3),
-          data = old.block(producer), vars = vars, runner = producer, wallet = recent(_, blocks, 41))
+        def consent(blocks: Int) = old.fill(Seq(recent(old.order(), 10, 1)), in = recent(old.pool, 10, 3),
+          lithos = Some(old.block(producer) -> vars), runner = producer, wallet = recent(_, blocks, 41))
         yes("a producer's box under the age", consent(age - 1))
         no("a producer's box at the age", consent(age))
       }

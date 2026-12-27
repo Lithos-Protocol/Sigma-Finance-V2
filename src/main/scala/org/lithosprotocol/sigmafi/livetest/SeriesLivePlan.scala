@@ -20,7 +20,7 @@ import org.lithosprotocol.sigmafi.standard.Market
  *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated, both on SigUSD collateral;
  *    and the ERG its loans use up bought back
  *
- * What it cannot show live: filling a protected order (a block builder's chain, not a wallet's), a liquidation the
+ * What it cannot show live: filling a protected order (a Lithos miner's chain, not a wallet's), a liquidation the
  * oracle forces before maturity (the price would have to move), a slot's auction (a bond offers its collateral for two days first), and the two-year refresh, which is only refused.
  *
  * The setup binds `token`, `T0`, `L` (the first lending height of Q), `K` (the deposit cutoff) and `M` (every
@@ -161,12 +161,12 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
     tx("P24", P, "Refund the expired deposit", "refund-series-order {rest2}", "Anyone returns it to its owner for the fee.",
       after = Seq("P23", "P23x"), gate = Expired(BoxKind.SeriesOrder, "rest2")),
     tx("P25", P, "A protected deposit", "deposit-series {seriesP} --amount 0.05 --protected",
-      "Fills only in a block whose builder proves every loan was live a block before. No wallet can fill one, so it is listed and cancelled.",
+      "Fills only in a Lithos block whose miner proves every loan was live a block before. No wallet can fill one, so it is listed and cancelled.",
       settled = Seq("P2"), binds = Seq(out("guard1", 0))),
     read("P26", P, "The protected deposit lists", "series {seriesP}", "Shows it among the series' resting orders.",
       Seq("{guard1}", "protected deposit"), after = Seq("P25")),
     tx("P27", P, "Cancel the protected deposit", "cancel-series-order {guard1}", "The owner takes it back at any time.", after = Seq("P25", "P26")),
-    tx("P28", P, "A protected deposit, Lithos blocks only, expiring in 10 blocks", "deposit-series {seriesP} --amount 0.05 --protected --lithos-only --expires-in 10",
+    tx("P28", P, "A protected deposit that expires in 10 blocks", "deposit-series {seriesP} --amount 0.05 --protected --expires-in 10",
       "Set up to be refunded.", settled = Seq("P2"), binds = Seq(out("guard2", 0))),
     tx("P29", P, "Refund it in a pack", "pack {guard2}", "Series refunds share transactions with every other refund and liquidation.",
       after = Seq("P28"), gate = Expired(BoxKind.SeriesOrder, "guard2")),

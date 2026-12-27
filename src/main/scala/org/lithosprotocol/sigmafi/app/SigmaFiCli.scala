@@ -452,7 +452,7 @@ case class Args(command: Option[String], positional: Seq[String], options: Map[S
 object Args {
   val Flags: Set[String] = Set("send", "mine", "liquidatable", "help", "old", "from-collateral", "dutch", "run",
     "deliver-shares", "exact-maturity", "mempool", "allow-liquidatable", "no-fill-guard",
-    "queue", "protected", "lithos-only", "early", "allow-unswept", "gift", "refill", "no-pooled-units")
+    "queue", "protected", "early", "allow-unswept", "gift", "refill", "no-pooled-units")
   val SessionOptions: Set[String] = Set("node", "api-key", "wallet-pass", "address", "fee")
   val Options: Set[String] = SessionOptions ++ Set(
     "principal", "principal-token", "repayment", "collateral-erg", "collateral-token", "batching-fee",

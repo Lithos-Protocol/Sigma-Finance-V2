@@ -1,11 +1,12 @@
 {
     // The protected order: a deposit that fills only when every unswept position of the series
-    // was a live loan at the end of the previous block. The proof can span a chain of transactions
+    // was a live loan at the end of the previous block. Only a Lithos miner's block fills it. Another block builder
+    // can write an order of its own: the pool takes any deposit. The proof can span a chain of transactions
     // in one block. The pool needs no Lithos code: the order enters through its direct deposit path.
     //
     // R4 Coll[Byte] owner tree hash. R5 Coll[Byte] = series share id ++ slot token id, both
     // verified by the owner before posting. R6 Coll[Long] = minimum shares, fill fee, refund fee,
-    // expiry height, mode (0 any block, 1 Lithos producer only).
+    // expiry height.
     // R7 Coll[Byte] = last bond asset id checked, empty at posting.
     // R8 Coll[Long] = height of the check, live positions counted, 1 once this box was created
     // beside the pool by a sweep. (0, 0, 0) at posting.
@@ -19,7 +20,7 @@
     // var 2 Int = positions M in this transaction, data inputs 0..M-1 slots, M..2M-1 their bonds.
     // var 3 Coll[Byte] = getMany proof under the parent UTXO root (sweep, fill) of the swept
     // vaults and cash slots in input order, then the pool box unless it is linked.
-    // vars 4, 5, 6 Int = beacon, emission config and Holding data inputs (mode 1).
+    // vars 4, 5, 6 Int = beacon, emission config and Holding data inputs, on a fill.
     // Outputs: an order at input I continues or is delivered at output I. On a fill the pool
     // or sweep the pool is input 0. On a fill its successor is output 0.
     //
@@ -75,7 +76,7 @@
             lead.propositionBytes == SELF.propositionBytes && lead.R5[Coll[Byte]].get == ids &&
             CONTEXT.getVarFromInput[Byte](first.toShort, 0.toByte).getOrElse(-1.toByte) == op &&
             CONTEXT.getVarFromInput[Int](first.toShort, 1.toByte).getOrElse(-1) == first &&
-            lead.creationInfo._1 > HEIGHT - 1051200 && lead.R6[Coll[Long]].get(4) == terms(4) && leadProgress == progress && leadLast == last &&
+            lead.creationInfo._1 > HEIGHT - 1051200 && leadProgress == progress && leadLast == last &&
             (!linked || lead.creationInfo._2.slice(0, 32) == birth)
 
         // Live positions named by this transaction.
@@ -166,8 +167,9 @@
                 val issued = INPUTS.indices.fold(0L, { (a: Long, i: Int) =>
                     if (INPUTS(i).propositionBytes == SELF.propositionBytes) a + OUTPUTS(i).tokens(0)._2 else a
                 })
+                // LITHOS ONLY: this block's own beacon and Holding, and its producer's co-spend.
                 // The checks LithosDex V2's fee box uses, plus the producer co-spend of its settlement.
-                val producer = terms(4) == 0L || {
+                val producer = {
                     val beacon = CONTEXT.dataInputs(getVar[Int](4).get)
                     val config = CONTEXT.dataInputs(getVar[Int](5).get)
                     val holding = CONTEXT.dataInputs(getVar[Int](6).get)

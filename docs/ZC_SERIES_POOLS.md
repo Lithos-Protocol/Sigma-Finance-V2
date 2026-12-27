@@ -28,7 +28,7 @@ schema for its box.
 | `ZC_Series_Renew` | Operation 6: open a renewing series' withdrawal window, or start its next cycle |
 | `ZC_Series_BondSlot` | One loan in custody. Settles it, auctions collateral, returns the borrower's surplus |
 | `ZC_Series_PoolIntent` | A resting deposit or redemption a batcher fills |
-| `ZC_Series_LithosOrder` | A protected deposit, filled only beside a proof that every loan was live a block before |
+| `ZC_Series_LithosOrder` | A protected deposit, filled only in a Lithos miner's block, beside a proof that every loan was live a block before |
 | `ZC_Series_CurvePricing` | The default pricing rule: the least a loan repays |
 | `ZC_Series_UnitClaim` | Run by a lend offer, not by the pool: proves what units repay, so that the offer can buy them |
 | `ZC_Series_AuctionSettlement` | The default settlement rule: how a liquidated lot sells, and the borrower's part |
@@ -259,8 +259,8 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
   above helps, but a loan can default just after it. Only the protected order enforces this on chain.
 - **An early repayment raises the unit price at the sweep.** Someone who deposits just before that sweep takes a small
   part of the gain.
-- **The protected order needs a block builder.** Its price must match the block's exact height, and its proof covers
-  the previous block's state. A wallet can post, cancel and refund one, but filling it is work for the Lithos Client.
+- **Only a Lithos miner's block fills the protected order.** Its price must match the block's exact height, and its proof covers
+  the previous block's state. A wallet can post, cancel and refund one, but filling it is work for the Lithos Client. Other block builders can write an order of their own.
   Until that exists, a protected deposit only waits and expires.
 - **A low auction opening hurts borrowers.** If the opening price is below what the collateral is worth, the first
   buyer keeps the difference that should go to the borrower.

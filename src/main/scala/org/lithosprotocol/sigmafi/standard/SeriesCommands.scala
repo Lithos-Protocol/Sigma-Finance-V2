@@ -50,13 +50,13 @@ object SeriesCommands {
        |  mint-series <request box id>       anyone: mint a posted series; keeps the mint fee
        |  cancel-series <request box id>
        |  deposit-series <series id> --amount <amount> [--allow-unswept]
-       |               [--queue | --protected [--lithos-only]] [--min <units>] [--batcher-fee <ERG>] [--refund-fee <ERG>]
+       |               [--queue | --protected] [--min <units>] [--batcher-fee <ERG>] [--refund-fee <ERG>]
        |               [--expires-in <blocks>]
        |      buys units now; with --queue, posts the deposit for a batcher to fill, for at least --min units.
        |      Every deposit pays the same price: the series' cash and every loan on a straight line to its repayment.
        |      A loan liquidated and not swept still counts in full, so a deposit is refused then unless
-       |      --allow-unswept. --protected posts one that fills only beside a proof that no loan has ended; it needs a
-       |      block builder that supports it (--lithos-only: a Lithos miner's block).
+       |      --allow-unswept. --protected posts one that fills only beside a proof that no loan has ended, and only
+       |      in a Lithos miner's block.
        |  redeem-series <series id> [--units <n>] [--early] [--queue [--min <amount>] [--batcher-fee <ERG>] [--expires-in <blocks>]]
        |      from maturity: burns units (default: all you hold) for their part of the cash. Before every loan is swept
        |      that needs --early, and gives up the loans still out to the holders who stay.
@@ -170,7 +170,6 @@ object SeriesCommands {
     val amount = Units.parse(a.need("amount"), p.market, "--amount")
     val resting = a.flag("queue") || a.flag("protected")
     if (a.flag("queue") && a.flag("protected")) throw CliError("choose --queue or --protected")
-    if (a.flag("lithos-only") && !a.flag("protected")) throw CliError("--lithos-only needs --protected")
     if (!resting) {
       if (Seq("min", "batcher-fee", "refund-fee", "expires-in").exists(a.opt(_).isDefined))
         throw CliError("--min and the fees are for a resting deposit: add --queue or --protected")
@@ -179,7 +178,7 @@ object SeriesCommands {
       val expiry = a.opt("expires-in").map(s => app.height + parseLong(s, "--expires-in"))
         .getOrElse(math.min(app.height + StandardCommands.DefaultExpiry, p.terms.cutoff))
       if (a.flag("protected")) app.submit(app.queueProtected(id, amount, units(a, "min", p.market), erg(a, "batcher-fee", "0.01"),
-        erg(a, "refund-fee", "0.002"), expiry, a.flag("lithos-only")))
+        erg(a, "refund-fee", "0.002"), expiry))
       else app.submit(app.queueDeposit(id, amount, units(a, "min", p.market), erg(a, "batcher-fee", "0.005"), expiry, a.flag("allow-unswept")))
     }
   }
@@ -273,6 +272,6 @@ object SeriesCommands {
       (if (i.deposit) Units.amount(i.amount, m) else s"${SeriesProtocol.formatUnits(i.amount, m)} units") +
       s", fee ${Fmt.erg(i.fee)}, until ${i.expiry}${yours(i.ownerHash)}"))
     guarded.foreach(o => println(s"  ${o.box.id}  protected deposit of ${Units.amount(o.amount, m)}" +
-      (if (o.lithosOnly) ", Lithos blocks only" else "") + s", fee ${Fmt.erg(o.fillFee)}, until ${o.expiry}${yours(o.ownerHash)}"))
+      s", Lithos blocks only, fee ${Fmt.erg(o.fillFee)}, until ${o.expiry}${yours(o.ownerHash)}"))
   }
 }

@@ -749,12 +749,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   // ─── protected deposits ───────────────────────────────────────────────────
 
   /**
-   * Leave a deposit that fills only in a block whose builder proves every unswept loan was live one block before, so
-   * no hidden loss is in the price. It fills through a chain of transactions inside one block, which only software that
-   * builds blocks can make; this client posts, cancels and refunds the order.
+   * Leave a deposit that fills only in a Lithos miner's block, whose builder proves every unswept loan was live one block before, so
+   * no hidden loss is in the price. It fills through a chain of transactions inside one block, which only a Lithos
+   * miner's software can make; this client posts, cancels and refunds the order.
    */
-  def queueProtected(seriesId: String, amount: Long, minimum: Option[Long], fee: Long, refundFee: Long, expiry: Long,
-                     lithosOnly: Boolean): Prepared = {
+  def queueProtected(seriesId: String, amount: Long, minimum: Option[Long], fee: Long, refundFee: Long, expiry: Long): Prepared = {
     val p = seriesPool(seriesId)
     checkDeposit(p, amount)
     checkDepositExpiry(p, expiry)
@@ -766,12 +765,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val nano = addAmount(addAmount(if (p.erg) amount else ergAllowance(p, units), fee), MinBox)
     val order = UTXO(series.market(p.market).lithosOrder, nano, if (p.erg) Nil else p.market.token.map(Token(_, amount)).toSeq,
       Seq(bytesValue(hashOf(myTree)), bytesValue(p.lpId.getBytes ++ p.slotToken.getBytes),
-        longsValue(least, fee, refundFee, expiry, if (lithosOnly) 1L else 0L), bytesValue(Array.emptyByteArray), longsValue(0L, 0L, 0L)))
+        longsValue(least, fee, refundFee, expiry), bytesValue(Array.emptyByteArray), longsValue(0L, 0L, 0L)))
     prepare(s"Queue protected deposit into series $seriesId", plan(Seq.empty, Seq(order)), Seq(
       s"deposits ${Units.amount(amount, p.market)} for at least ${formatUnits(least, p.market)} units",
-      s"fills only beside a proof that all of the series' unswept loans were live at the block before, for ${Fmt.erg(fee)}" +
-        (if (lithosOnly) ", and only in a block a Lithos miner builds" else ""),
-      "it needs a block builder that supports these orders; with none, it waits until it expires",
+      s"fills only beside a proof that all of the series' unswept loans were live at the block before, for ${Fmt.erg(fee)}, and only in a block a Lithos miner builds",
+      "until Lithos miners' software fills these orders, it waits until it expires",
       s"from height $expiry anyone may return it to you for ${Fmt.erg(refundFee)}; `cancel-series-order` takes it back at any time") ++ stayNotes(p.terms))
   }
 

@@ -16,7 +16,7 @@ markets share.
 | ZC_Series_PoolGuard | ERG | 827 | `ca1314ae470098fcbc39a949e6c2f1f4f43e42c1325e1af451938ca6531d71c6` | `6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa` |
 | ZC_Series_BondSlot | ERG | 1487 | `85d4b2a5c3dbb46ffaf3d27cfff58b4f4d4d9bd8814ae579e5426977fda18d4a` | `1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a` |
 | ZC_Series_PoolIntent | ERG | 444 | `39a0f9abaf3055a3b40d01da135767f50ab6a329bbac7be6ca60a0c7e0244ca6` | `34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94` |
-| ZC_Series_LithosOrder | ERG | 2268 | `5164f68880176cc38431031134b5b50b47a44c03972a83871ba5da606549ca18` | `b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9` |
+| ZC_Series_LithosOrder | ERG | 2228 | `087b38c03f9bdec431d8cf8268f6274ab6237f035aebd10ac6018db4f8fcbf36` | `e23b591d462ad3e6d8320c2d494df66ce34f2b8632c37b89b4129e0a5b05d4a5` |
 | ZC_Series_FillPrimary | ERG | 1147 | `f6aca73ef545773116c74658f6b0c924295dbf6c1fc5b5fa5d1065c88c376491` | - |
 | ZC_Series_BuySecondary | ERG | 1256 | `90c9f5f8dd7baacaae89b46609fc43d2e1b5c6e96f3ad3c59bdb7fab1a643c9f` | - |
 | ZC_Series_DepositRedeem | ERG | 1654 | `7d4aa025d78af0006e3b82ee98e890995481eb3925774533f4d66c60c1037192` | - |
@@ -31,7 +31,7 @@ markets share.
 | ZC_Series_PoolGuard | SigUSD | 859 | `4ca87a7188e17b850cdb69bc9843cfc466734d0de80e191567fb3dd0a2ee423d` | `6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa` |
 | ZC_Series_BondSlot | SigUSD | 1519 | `84aa5603f323bb5ee865cc6fb95eb3af5b578ae73f6276c63a6e2b6c693d9a1c` | `1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a` |
 | ZC_Series_PoolIntent | SigUSD | 476 | `ddd9fa541469eeca631d77f2042439d784a8d4de68651140ed86df3ae2a199a9` | `34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94` |
-| ZC_Series_LithosOrder | SigUSD | 2300 | `0342dd7abcce22dd68e692781d718e1f1e8f0bd6d5ab78a90b6aef12d8ece03f` | `b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9` |
+| ZC_Series_LithosOrder | SigUSD | 2260 | `635d2d4df27aef4499062a5cebc24b7f861b46bff2b7ae68d54ee2e127c4ea90` | `e23b591d462ad3e6d8320c2d494df66ce34f2b8632c37b89b4129e0a5b05d4a5` |
 | ZC_Series_FillPrimary | SigUSD | 1179 | `377fee619cfbf631b43168069b69090339440abfea77344eeaa5646ed45c8bee` | - |
 | ZC_Series_BuySecondary | SigUSD | 1288 | `9e0ecbbf0c4a3869a3c81077774b3275009f37a7bfc6b2b076e319b0d6a3e394` | - |
 | ZC_Series_DepositRedeem | SigUSD | 1686 | `0ae074cc2ae725762ea92b3c8748c5589cd68a2d9a108a5cb4c2b16d1253168d` | - |

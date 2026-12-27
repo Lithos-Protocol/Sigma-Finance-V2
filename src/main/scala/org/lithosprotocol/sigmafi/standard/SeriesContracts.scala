@@ -62,7 +62,7 @@ object SeriesContracts {
     "CurvePricing", "AuctionSettlement", "UnitClaim")
 
   /**
-   * What a Lithos block is recognized by on mainnet, used only by a protected order in producer mode: the
+   * What a Lithos block is recognized by on mainnet, which a protected order asks for at its fill: the
    * collateral token, the emission config NFT and the emission gate's tree (Lithos Client, LFSMHelpers and
    * CollateralContract.mkEmissionGateContract).
    */
