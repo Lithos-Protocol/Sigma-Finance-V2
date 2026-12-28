@@ -251,6 +251,11 @@ abstract class AppBase(ctx: BlockchainContext, node: NodeApi, settings: AppSetti
                             dataInputs: Seq[InputUTXO] = Seq.empty)
 
   protected def prepare(title: String, p: Plan, notes: Seq[String] = Seq.empty): Prepared = {
+    // The wallet signs these and only a node refuses them, which would let a box nobody can serve pass for work.
+    p.outputs.zipWithIndex.foreach { case (o, i) =>
+      if (boxSize(o) > MaxBoxSize) fail(s"output $i would be ${boxSize(o)} bytes, above Ergo's $MaxBoxSize-byte box limit")
+      if (o.value < minBoxValue(o)) fail(s"output $i would hold ${Fmt.erg(o.value)}, under the ${Fmt.erg(minBoxValue(o))} a box of its size needs")
+    }
     val (inputs, disclosed) = disclose(p)
     val base = TxBuilder(ctx).setInputs(inputs: _*).setDataInputs(p.dataInputs: _*).setOutputs(p.outputs: _*)
     // Only a subclass that moves `height` off the context's (a spec placing the app years later) needs a preheader

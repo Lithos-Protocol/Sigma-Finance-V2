@@ -12,7 +12,7 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
 
   private val cycle = 9000L
   private def renewing(s: Scene, extra: String = ""): Scene = new Scene(s.m) {
-    override val create: String = s.create.replace("--term 4000", "--term 9000") + s" --renews $cycle --window 720 $extra"
+    override val create: String = s.create.replace("--term 4000", "--term 9000") + s" --renews $cycle --window 720 --auction-expiry 360 $extra"
   }
   private def back(s: Scene, n: Int): String = Units.amount(s.raw(n) * 105 / 100, s.m).split(" ").head
 

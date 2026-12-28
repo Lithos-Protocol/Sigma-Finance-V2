@@ -220,8 +220,15 @@ since the mint itself allows an auction that gives a loan's collateral away:
 | Liquidation reserve (4), collateral floor (5), oracle age (8) | The offer's own |
 | Auction opening (16) and floor (17) | 105% and 80% of the repayment |
 | Auction fall (18) and fallback (20) | 360 blocks each |
+| Hold at the floor (19 less 18) | 720 blocks |
 
-`create-series` and `sell` say so when a series misses the last two rows. Units of any series can still be sold to a person.
+Two terms have a most instead. The pool's oracle age (8) may be 720 blocks, since it is also the oldest price the pool lends on. And in a pool that
+renews, the maturity after the next one must fit the offer's longest term, since a holder who misses the window stays for a cycle.
+**A renewal started so late that it skips a cycle can still pass that limit.**
+
+After the fallback a lot is free to anyone. The limits give other buyers two days, and do not promise that there is one.
+
+`create-series` and `sell` say so when a series misses a limit that is the same for every offer. Units of any series can still be sold to a person.
 
 **What an offer counts**
 
@@ -258,7 +265,8 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
   purchase, it can be counted in place of the other, a bad one. It needs both loans, and the gain is at most what the bad one lost.
 - **After about four years** offers stop buying a renewing series' units, since its mint request is then too old to prove anything. People still can.
 - **A SigUSD pool can refill more than once.** Only the ERG it can buy now is taken off. Loans made after the purchase use ERG and reopen the gap. The ERG
-  stays with the holders, so what they lose by it is the premium.
+  stays with the holders, so what they lose by it is the premium. At the worst terms a pool can have, a 5% reserve and a 10% premium, up to about 5.5% of the SigUSD
+  an offer counted comes back as ERG instead, with every loan repaid. Holders carry that ERG's price until they redeem.
 - An offer buys no units of a series on other rules than the defaults.
 
 ## Limits to know before using one
@@ -288,8 +296,8 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
 - **A bond settles by its own rule first.** The rule pays the series 105% and returns the rest to the borrower, so most
   lots reach the slot as currency. Collateral that needs a buyer is offered for 1,440 blocks from maturity before it can
   reach the slot, which then auctions it again.
-- **A slow default holds the pool for days.** At the defaults the series' own auction falls to its floor in 360 blocks and to
-  nothing in 360 more. With the bond's 1,440 that is about three days, and at most five. A lot may sell for less than it
+- **A slow default holds the pool for days.** At the defaults the series' own auction falls to its floor in 360 blocks, holds
+  there for 720, and falls to nothing in 360 more. With the bond's 1,440 that is about four days, and at most five. A lot may sell for less than it
   would in a longer auction when few buyers are watching.
 - **A cash lot can be sent through the auction.** Whoever settles a bond chooses its vault's stamp, so they can make it look
   over 2,160 blocks old. The lot then enters the auction state, where the default rule still only divides it, at once.

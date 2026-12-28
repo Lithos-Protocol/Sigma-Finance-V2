@@ -15,11 +15,18 @@ import scala.util.Try
  * or a liquidation also names its `packBox`: such work shares a transaction with others through `pack`.
  * `agedInputs` marks a bond refresh, whose transaction may spend only boxes at least 60 blocks old (EIP-39), so
  * it packs only with other bond refreshes.
+ * `group` names the boxes of others it serves together, so that one that fails does not hold back the rest.
  * `ownFunds` marks a trade of the batcher's own ERG rather than a job for a fee, which a batch run leaves out unless asked.
  */
 case class Work(summary: String, command: String, reward: Long, spends: Set[String], packBox: Option[String] = None,
-                agedInputs: Boolean = false, ownFunds: Boolean = false) {
+                agedInputs: Boolean = false, ownFunds: Boolean = false, group: Option[WorkGroup] = None) {
   def packable: Boolean = packBox.isDefined
+}
+
+/** Work on several boxes with one command: `command` followed by their ids. `parts` are those ids and the fee each pays. */
+case class WorkGroup(command: String, parts: Seq[(String, Long)]) {
+  def one(id: String): String = s"$command $id"
+  def all: String = s"$command ${parts.map(_._1).mkString(" ")}"
 }
 
 /** A scan's work, and what it passed over because no batcher can serve it, with why. */
@@ -518,7 +525,15 @@ trait StandardBatch extends AppBase { self: StandardApp =>
       packs.foreach { case (command, spends, chunk) =>
         if (!attempt(command, spends) && chunk.size > 1) chunk.filter(w => w.reward > minerFee).foreach(w => attempt(w.command, w.spends))
       }
-      single.foreach(w => attempt(w.command, w.spends))
+      // So is a group, which goes on without those that failed alone.
+      single.foreach { w => w.group match {
+        case None => attempt(w.command, w.spends)
+        case Some(g) =>
+          val left = g.copy(parts = g.parts.filterNot { case (id, _) => failed.contains(g.one(id)) })
+          val ids = g.parts.map(_._1).toSet
+          if (left.parts.map(_._2).sum > minerFee && !attempt(left.all, w.spends -- ids ++ left.parts.map(_._1)) && left.parts.size > 1)
+            left.parts.filter(_._2 > minerFee).foreach { case (id, _) => attempt(g.one(id), w.spends -- ids + id) }
+      }}
     }
     log.result()
   }

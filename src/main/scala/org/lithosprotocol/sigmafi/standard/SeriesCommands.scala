@@ -42,8 +42,8 @@ object SeriesCommands {
        |      collateral floor, or the first buyer takes that surplus instead of the borrower. Keep --auction-floor under
        |      105%: a bond pays the series 105% and returns the rest, so a lot is rarely worth more. A default already
        |      in the lending currency (with at most 0.01 ERG beside SigUSD) is not auctioned.
-       |      The auction falls to its floor over --auction-length (default 360), holds until --auction-expiry (default the
-       |      same), then falls to nothing over --auction-fallback (default 360). It lasts at most 2160 blocks in all.
+       |      The auction falls to its floor over --auction-length (default 360), holds until --auction-expiry (default 720
+       |      later), then falls to nothing over --auction-fallback (default 360). It lasts at most 2160 blocks in all.
        |      --erg-reserve (default 1 ERG) is what a SigUSD series pays its loans' boxes, reserves and fees from.
        |      It buys more from anyone while it holds under --erg-target (default the same), at the oracle price plus
        |      --refill-premium (default 2%); --erg-target 0 turns that off.
@@ -133,6 +133,9 @@ object SeriesCommands {
     val fees = Seq("fill-fee", "pull-fee", "sweep-fee").map(erg(a, _, "0.005"))
     def amount(key: String, default: Long): Long = a.opt(key).map(Units.parse(_, m, s"--$key")).getOrElse(default)
     val fall = blocks(a, "auction-length", 360L)
+    val fallback = blocks(a, "auction-fallback", 360L)
+    // The hold offers ask for, as far as the longest auction allows.
+    val hold = math.max(fall, math.min(fall + SeriesProtocol.ClaimHold, SeriesProtocol.MaxAuction - fallback))
     val cycle = a.opt("renews").map(parseLong(_, "--renews")).getOrElse(0L)
     if (cycle == 0L && a.opt("window").isDefined) throw CliError("--window is for a series that renews: add --renews <blocks>")
     val life = if (cycle > 0L) math.min(cycle, maturity - now) else maturity - now
@@ -144,7 +147,7 @@ object SeriesCommands {
       bps(a, "kink").getOrElse(8000L), rates(1), rates(2), bps(a, "cap").getOrElse(9500L), amount("min-deposit", unit),
       fees(1), fees(2), price(a, "auction-opening", "where a liquidated loan's collateral starts selling"),
       price(a, "auction-floor", "the least it holds at before the fallback"), fall,
-      math.max(fall, blocks(a, "auction-expiry", 360L)), blocks(a, "auction-fallback", 360L), blocks(a, "max-tokens", 10L),
+      math.max(fall, blocks(a, "auction-expiry", hold)), fallback, blocks(a, "max-tokens", 10L),
       a.opt("lend-from").map(parseLong(_, "--lend-from")).getOrElse(0L),
       a.opt("loan-charge").map(s => if (Try(BigDecimal(s)).toOption.exists(_.signum == 0)) 0L else Units.parse(s, m, "--loan-charge"))
         .getOrElse(0L),

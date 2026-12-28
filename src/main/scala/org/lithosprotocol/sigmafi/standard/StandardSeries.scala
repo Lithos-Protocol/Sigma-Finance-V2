@@ -157,6 +157,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       Left(s"the series' oracle age of ${p.terms.oracleAge} blocks is under the offer's ${o.maxAge}")
     else if (p.terms.reserve < o.feeReserve)
       Left(s"the series' liquidation reserve of ${Fmt.erg(p.terms.reserve)} is under the offer's ${Fmt.erg(o.feeReserve)}")
+    // Whoever misses the window stays for a cycle.
+    else if (p.terms.renews && p.terms.maturity + p.terms.cycle - height > o.terms(2))
+      Left(s"the series renews, and its maturity after the next one is ${p.terms.maturity + p.terms.cycle - height} blocks away, over the offer's longest term of ${o.terms(2)}")
     // A script sees the height it is built at when signed offline, and the next one when included.
     else if (height.toLong < p.terms.cutoff) Left(s"offers buy units from the deposit cutoff, height ${p.terms.cutoff}: until then new deposits share the interest")
     else if (next >= p.terms.maturity) Left(s"the series matured at height ${p.terms.maturity}: its units are redeemed, not sold to offers")
@@ -195,7 +198,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       (if (now >= t.maturity) Seq(s"the series has matured: its units can be redeemed (`redeem-series ${p.lpId}`)")
       else if (selling && t.unsoldToOffers.isDefined) Seq(s"no lend offer buys units of this series, only a person can: ${t.unsoldToOffers.get}")
       else if (selling && now < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can buy them, or deposit instead")
-      else if (selling) Seq("lend offers that take pooled units can buy them, if the series' collateral floor, oracle age and reserve are at least their own")
+      else if (selling) Seq("lend offers that take pooled units can buy them, if the series' collateral floor, oracle age and reserve are at least their own" +
+        (if (t.renews) s", and their longest term reaches height ${t.maturity + t.cycle}" else ""))
       else Seq(s"you redeem them yourself from height ${t.maturity} (`redeem-series ${p.lpId}`), once its loans are settled; a default can delay that by up to five days")) ++
       (if (selling) Nil else stayNotes(t))
   }
@@ -684,6 +688,11 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     else if (!discloses(i.ownerHash, i.box)) Left(s"$name does not disclose its owner's script (zcs1)")
     else {
       val owner = Contract(ownerTree(i.ownerHash, i.box, "owner"))
+      // A long owner script needs more ERG than its order may carry. One such order must not stop those it would fill beside.
+      def filled(f: Fill): Either[String, Fill] =
+        if (boxSize(f.output) > MaxBoxSize) Left(s"$name: what it would get does not fit in a box with its owner's script")
+        else if (f.output.value < minBoxValue(f.output)) Left(s"$name does not carry enough ERG for a box with its owner's script")
+        else Right(f)
       if (i.deposit) {
         val units = p.unitsFor(i.amount, quote).getOrElse(0L)
         val erg = p.ergFor(units)
@@ -692,14 +701,14 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         else if (i.amount < p.terms.minDeposit) Left(s"$name is under the series' smallest deposit")
         else if (units < 1L || units < i.minimum) Left(s"$name would get ${formatUnits(units, p.market)} units, under its minimum ${formatUnits(i.minimum, p.market)}")
         else if (back < MinBox) Left(s"$name does not carry enough ERG for its part of the series' reserves")
-        else Right(Fill(i, units, if (p.erg) i.amount else erg, if (p.erg) 0L else i.amount, UTXO(owner, back, Seq(Token(p.lpId, units)), tag)))
+        else filled(Fill(i, units, if (p.erg) i.amount else erg, if (p.erg) 0L else i.amount, UTXO(owner, back, Seq(Token(p.lpId, units)), tag)))
       } else {
         val (nano, tokens) = p.payout(i.amount)
         val paid = if (p.erg) nano else tokens
         if (now < p.terms.maturity) Left(s"$name: redemptions open at height ${p.terms.maturity}")
         else if (i.action == 1L && !p.empty) Left(s"$name waits until every loan is swept")
         else if (paid < i.minimum) Left(s"$name would get ${Units.amount(paid, p.market)}, under its minimum ${Units.amount(i.minimum, p.market)}")
-        else Right(Fill(i, i.amount, nano, tokens, UTXO(owner, i.box.value - i.fee + nano,
+        else filled(Fill(i, i.amount, nano, tokens, UTXO(owner, i.box.value - i.fee + nano,
           p.market.token.filter(_ => tokens > 0L).map(Token(_, tokens)).toSeq, tag)))
       }
     }
@@ -1030,7 +1039,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       val fillFee = fills.map(_.fee).sum
       val fillWork = if (fills.nonEmpty && alone(fillFee)) Seq(Work(
         s"fill ${fills.size} ${if (fills.head.deposit) "deposit" else "redemption"}(s) of series ${p.lpId}",
-        s"fill-series-orders ${p.lpId} ${fills.map(_.box.id).mkString(" ")}", fillFee, Set(pool) ++ fills.map(_.box.id.toString))) else Nil
+        s"fill-series-orders ${p.lpId} ${fills.map(_.box.id).mkString(" ")}", fillFee, Set(pool) ++ fills.map(_.box.id.toString),
+        group = Some(WorkGroup(s"fill-series-orders ${p.lpId}", fills.map(i => i.box.id.toString -> i.fee))))) else Nil
       // Redemptions first: a cycle must not start past one that a batcher could have filled.
       val step = renewalFee(p)
       val renew = if (fillWork.isEmpty && renewalRefusal(p).isEmpty && alone(step) && (!walletAvailable || Try(renewSeries(p.lpId.toString)).isSuccess))
@@ -1061,7 +1071,10 @@ trait StandardSeries extends AppBase { self: StandardApp =>
           if (!originVerified(bond)) None
           else lending(a.box.id.toString, bond, paid, MinBox, primary = false, saleGuardRefusal(a, bond, price), "--ask")
         }.toOption.flatten.toSeq)
-      val loan = loans.sortBy { case (gain, id, _) => (-gain, id) }.headOption
+      // As for offers: a loan that cannot be built must not keep the series from the next best.
+      val loan = loans.sortBy { case (gain, id, _) => (-gain, id) }.find { case (_, id, w) =>
+        !walletAvailable || Try(if (w.command.contains(" --order ")) lendToOrder(p.lpId.toString, id) else lendToAsk(p.lpId.toString, id)).isSuccess
+      }
       loan.foreach { case (_, id, _) => used += id }
       val renewal = if (old(p.box) && alone(p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox)))
         Seq(Work(s"refresh the pool of series ${p.lpId}", s"refresh ${p.box.id}", p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox), Set(pool))) else Nil

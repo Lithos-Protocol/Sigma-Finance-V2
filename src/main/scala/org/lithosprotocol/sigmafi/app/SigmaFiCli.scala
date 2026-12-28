@@ -206,7 +206,8 @@ object SigmaFiCli {
       |      It also buys units of series pools, by the same yield, term and collateral terms applied to every loan it
       |      counts, unless --no-pooled-units. They come to this wallet, and you redeem them yourself.
       |      A series whose collateral floor, oracle age or reserve is under the offer's is refused, and so is one whose
-      |      auction opens under 105% or holds under 80%, or falls or falls back in under 360 blocks.
+      |      auction opens under 105%, holds under 80% or for under 720 blocks, or falls or falls back in under 360, or that
+      |      lends on prices over 720 blocks old. One that renews must fit another cycle in --max-blocks.
       |      Token rewards are proportional to original capital: --batcher-budget defaults to 0.2 ERG at
       |      the default 1% --min-fill-percent. --fees also funds box/reserve costs and the expiry refund.
       |  cancel-offer <offer box id>

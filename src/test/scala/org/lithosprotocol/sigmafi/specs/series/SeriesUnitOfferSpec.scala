@@ -109,7 +109,7 @@ class SeriesUnitOfferSpec extends SeriesSuite {
   private def book(kind: Kind, n: Int, edit: World => World = identity, twins: Boolean = false)(f: Book => Unit): Unit =
     withCtx(ctx => f(Book(edit(World(ctx, kind, sellable)), n, twins)))
   /** The shortest auction an offer accepts of a pool. The specs' own is shorter. */
-  private val sellable: Vector[Long] => Vector[Long] = _.updated(18, 360L).updated(19, 360L).updated(20, 360L)
+  private val sellable: Vector[Long] => Vector[Long] = _.updated(18, 360L).updated(19, 1080L).updated(20, 360L)
   private def also(edit: Vector[Long] => Vector[Long]): World => World = w => w.copy(edit = w.edit andThen edit)
   /** A pool with nothing left to refill, so its SigUSD counts in full. */
   private val full: World => World = w => if (w.erg) w else also(_.updated(25, 0L))(w)
@@ -242,16 +242,41 @@ class SeriesUnitOfferSpec extends SeriesSuite {
     }
     pool(identity) shouldBe true
     val limits = Seq((4, reserve, "reserve"), (5, 13000L, "collateral floor"), (8, 30L, "oracle age"), (16, 10500L, "opening price"),
-      (17, 8000L, "floor price"), (18, 360L, "fall"), (20, 360L, "fallback"))
+      (17, 8000L, "floor price"), (18, 360L, "fall"), (19, 1080L, "hold"), (20, 360L, "fallback"))
     limits.foreach { case (i, least, name) =>
       withClue(s"$name at its limit: ")(pool(_.updated(i, least)) shouldBe true)
       withClue(s"$name under it: ")(pool(_.updated(i, least - 1L)) shouldBe false)
     }
+    // The hold counts from the end of the fall.
+    pool(_.updated(18, 361L)) shouldBe false
+    pool(_.updated(18, 361L).updated(19, 1081L)) shouldBe true
+    // The pool lends on prices this old itself, however old a price the offer takes.
+    pool(_.updated(8, 720L)) shouldBe true
+    pool(_.updated(8, 721L)) shouldBe false
     // The first three follow the offer. The auction's limits hold for every offer.
     pool(_.updated(5, 12999L), _.updated(5, 12999L)) shouldBe true
     pool(_.updated(8, 29L), _.updated(8, 29L)) shouldBe true
     pool(_.updated(4, reserve - 1L), _.updated(4, reserve - 1L)) shouldBe true
     pool(_.updated(16, 0L).updated(17, 0L), _.updated(5, 1L).updated(8, 1L).updated(4, 1L)) shouldBe false
+  }
+
+  // Whoever misses the window of a renewing pool stays for a cycle, whose length the seller chose (fresh audit, F1).
+  for (kind <- kinds) property(s"$kind units: a pool that renews must fit one more cycle in the lender's longest term") {
+    book(kind, 0, w => also(t => t.updated(27, 2 * (t(2) - t(6))).updated(28, 720L))(full(w))) { b =>
+      import b._
+      val claim = claimOf(Nil) - (if (w.erg) w.terms(15) else 0L)
+      val next = maturity + w.terms(27) - w.cutoff
+      def longest(blocks: Long, height: Int = w.cutoff) = buy(claim = claim, height = height, offer = offerBox(offerTerms.updated(2, blocks)))
+      yes("exactly", longest(next))
+      no("a block over", longest(next - 1L))
+      yes("a block later", longest(next - 1L, w.cutoff + 1))
+      // The first maturity alone is well within it.
+      no("the next maturity only", longest(maturity.toLong - w.cutoff))
+    }
+    book(kind, 0, full) { b =>
+      import b._
+      yes("one that ends needs only its maturity", buy(offer = offerBox(offerTerms.updated(2, maturity.toLong - w.cutoff))))
+    }
   }
 
   for (kind <- kinds) property(s"$kind units: a pool that renews counts without the fee its window may cost, and then repays the claim") {

@@ -92,6 +92,10 @@ case class SeriesTerms(values: Seq[Long]) {
         s"at least ${Units.percent(SeriesProtocol.ClaimOpening)} and ${Units.percent(SeriesProtocol.ClaimFloor)}")
     else if (fall < SeriesProtocol.ClaimPhase || fallback < SeriesProtocol.ClaimPhase)
       Some(s"its auction falls over $fall blocks and its fallback over $fallback, and offers ask for at least ${SeriesProtocol.ClaimPhase} each")
+    else if (expiry - fall < SeriesProtocol.ClaimHold)
+      Some(s"its auction holds at the floor for ${expiry - fall} blocks, and offers ask for at least ${SeriesProtocol.ClaimHold}")
+    else if (oracleAge > SeriesProtocol.ClaimOracleAge)
+      Some(s"it lends on an oracle price up to $oracleAge blocks old, and offers ask for at most ${SeriesProtocol.ClaimOracleAge}")
     else None
 
   /** Why the mint would refuse these terms at `height`, in the contract's own order. */
@@ -470,10 +474,12 @@ object SeriesProtocol {
   /** The shortest withdrawal window, about a day, and what the client gives a renewing series by default. */
   val MinWindow = 720L
   val DefaultWindow = 2160L
-  /** What a lend offer asks of the auction of a pool whose units it buys: opening and floor in bps, and blocks for each fall. */
+  /** What a lend offer asks of the auction of a pool whose units it buys: opening and floor in bps, blocks for each fall and for the hold between them, and the oldest price it lends on. */
   val ClaimOpening = 10500L
   val ClaimFloor = 8000L
   val ClaimPhase = 360L
+  val ClaimHold = 720L
+  val ClaimOracleAge = 720L
   /** Blocks a cycle keeps to spare, so that late batching does not make a renewal skip one. */
   val CycleSlack = 720L
   /**

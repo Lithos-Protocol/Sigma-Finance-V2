@@ -330,7 +330,7 @@ object SeriesLivePlan {
   private val Terms = s"$Common --min-loan 0.05 --min-deposit 0.05"
   /** Lend offers ask for half a day for each part of a pool's auction. No loan of this track goes there. */
   private val OfferedTerms = Terms.replace("--auction-length 10 --auction-expiry 20 --auction-fallback 10",
-    "--auction-length 360 --auction-expiry 360 --auction-fallback 360")
+    "--auction-length 360 --auction-expiry 1080 --auction-fallback 360")
   private val RenewTerms = "--maturity {NM} --exact-maturity --cutoff {NK} " + Rates +
     s" --min-loan 0.05 --min-deposit 0.05 --auction-opening 300 --auction-floor 200 --renews 4850 --window $RenewWindow"
   private val UsdTerms = s"$Common --min-loan 1 --min-deposit 1 --erg-target 0.7 --auction-opening 300 --auction-floor 190"

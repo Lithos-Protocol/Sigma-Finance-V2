@@ -546,7 +546,10 @@ in `SeriesUnitOfferSpec` or `ZcOfferShellSpec`, after three of them got a sharpe
 
 **The pool's own terms (same day, after an audit).** `UnitClaim` gained seven limits on a pool's terms and the window fee. Each was removed in turn, and
 `SeriesUnitOfferSpec` fails every time. The specs' usual terms had hidden the gap: give a contract that trusts another's terms the worst ones its mint accepts.
-All 1,157 tests pass.
+
+**A second audit (same day)** added a least hold, a highest oracle age and room for one more cycle. Removing any fails that spec too. `SeriesBatchStallSpec` holds
+that a box nobody can serve does not stop a batcher: it runs a batch as a node would see it, since `FakeChain` drops the inputs of a transaction it refuses.
+All 1,163 tests pass.
 
 To run suites in parallel, export the classpath once (`sbt "export Test/fullClasspath"`) and give each JVM a part of the suites through
 `org.scalatest.tools.Runner -s`. The whole suite takes under two minutes that way with five JVMs.
