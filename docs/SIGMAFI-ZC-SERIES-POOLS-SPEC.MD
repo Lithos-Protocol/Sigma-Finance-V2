@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 13 · 27 December 2026 · Lend offers buy units (§8.10). The protected order is Lithos only (§8.11)**
+**Revision 14 · 27 December 2026 · After two audits: which pools a lend offer buys units from, and a longer default auction (§8.12)**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -2825,7 +2825,7 @@ number of terms and the auction limits. [The guide](ZC_SERIES_POOLS.md#series-th
 | Parameters of a series' own rules | From R5(30), still at most 8, so 38 values in all. In the mint request's R8, 32 to 40 |
 | Slot R8 | Same layout. Its parameters are now copied from R5(30) on |
 | Pool guard | A seventh operation, `ZC_Series_Renew`. R5 may change in that one alone |
-| Auction and fallback | At most 2,160 blocks together. Client defaults 360 to fall, no hold, 360 to nothing |
+| Auction and fallback | At most 2,160 blocks together. Client defaults 360 to fall, a hold of 720 (none before §8.12), 360 to nothing |
 | Slot's last resort, and a cash lot's wait for the auction state | 2,160 blocks each |
 | Terminal redemption | Also before `M`, when it is direct, burns every unit and no loan is out |
 
@@ -2850,13 +2850,14 @@ maturity. [The guide](ZC_SERIES_POOLS.md#selling-units-to-lend-offers) has the t
 | `ZC_Series_UnitClaim` | New expression in ERG and SigUSD, which a lend offer names in R6. It proves what all units repay |
 | `ZC_Standard_LendOffer` | R6 is the policy's hash and the unit rule's, 64 bytes. The rest of the purchase is as for shares |
 | Series and other ZC trees | Unchanged. No pool, slot or bond knows of the rule |
+| Pools it accepts | Limited since §8.12 |
 
 **Every slot is shown.** The first design let a loan be left out without a word, since that only lowers the price. That is unsafe: a data
 input may have been spent earlier in the same block. A loan repaid and swept in that block still reads as live while its cash is already in the
 pool, and could stand in for a bad loan nobody mentions. So all slots must be shown, and their count, repayments, prices and slopes must match the
 pool's. Loans whose totals are equal can still be exchanged. That gap is accepted for now.
 
-**Cost.** 124,128 units and 20,034 bytes with 200 loans, about 12% of the per-transaction limit. A proof spread over several transactions is not needed.
+**Cost.** 123,868 units and 20,191 bytes with 200 loans, about 12% of the per-transaction limit. A proof spread over several transactions is not needed.
 
 ### 8.11 The protected order is Lithos only
 
@@ -2872,3 +2873,26 @@ producer. Centralized pools and other block builders can write orders of their o
 | CLI | `deposit-series --protected`. `--lithos-only` is gone |
 
 Only the two `ZC_Series_LithosOrder` trees changed. Nothing pins them.
+
+### 8.12 Which pools a lend offer buys units from
+
+**Implemented on 27 December 2026, tested offline only,** after two internal audits. A pool lends on after its units are sold, on terms its creator
+chose, and the mint accepts terms that give a loan's collateral away. The first `UnitClaim` did not look at them. One person could
+sell units to offers, borrow the pool empty, default, and buy the collateral back for nothing.
+
+| Pool term | `UnitClaim` asks for |
+|---|---|
+| 4 reserve, 5 collateral floor, 8 oracle age | At least the offer's own |
+| 8 oracle age | Also at most 720 blocks: it is the oldest price the pool lends on |
+| 16 opening, 17 floor | At least 105% and 80% of the repayment |
+| 18 fall, 20 fallback | At least 360 blocks each |
+| 19 less 18, the hold | At least 720 blocks |
+| 2 plus 27, the maturity after the next | Within the offer's longest term. For a pool that ends, term 27 is 0 |
+
+In an ERG pool that renews, the claim leaves out the sweep fee, which whoever opens the withdrawal window may keep.
+
+**What remains.** After the fallback a lot is free to anyone, so the limits give rival buyers about two days and rely on there being one. A renewal
+started so late that it skips a cycle can pass the last limit. In SigUSD, up to about 5.5% of a claim can come back as ERG at
+the worst terms, with every loan repaid.
+
+**Trees.** Only `UnitClaim` moved. The mint is unchanged: a depositor can read a pool's terms, and a resting offer cannot.
