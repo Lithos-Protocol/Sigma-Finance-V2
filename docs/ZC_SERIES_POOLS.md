@@ -209,8 +209,19 @@ A person can `buy` it at any time. A lend offer that takes pooled units, which i
 cutoff until maturity**.
 
 **Why only then.** Until the cutoff a new deposit shares the interest of loans already made. After it no unit is issued, and
-every loan must earn more than it costs the pool. So without a default, what a unit repays can only stay the same or rise. One exception: a pool box unmoved
-for two years may pay up to 0.01 ERG for its refresh.
+every loan must earn more than it costs the pool. So without a default, what a unit repays can only stay the same or rise. Three exceptions: a SigUSD pool
+that buys ERG, a renewing pool that pays for opening its window, and a pool box unmoved for two years, which may pay up to 0.01 ERG for its refresh.
+
+**Which pools.** A pool lends on after its units are sold, on terms its creator chose. So an offer buys only from a pool whose terms meet these limits,
+since the mint itself allows an auction that gives a loan's collateral away:
+
+| Pool term | At least |
+|---|---|
+| Liquidation reserve (4), collateral floor (5), oracle age (8) | The offer's own |
+| Auction opening (16) and floor (17) | 105% and 80% of the repayment |
+| Auction fall (18) and fallback (20) | 360 blocks each |
+
+`create-series` and `sell` say so when a series misses the last two rows. Units of any series can still be sold to a person.
 
 **What an offer counts**
 
@@ -218,7 +229,7 @@ for two years may pay up to 0.01 ERG for its refresh.
 |---|---|---|
 | Cash | The box's ERG less 0.001 | Its SigUSD |
 | Each counted loan | Repayment + counted reserve + 0.002 ERG, which a sweep returns | Repayment |
-| Taken off | Nothing | What the pool can still pay for ERG up to its target, until it stops lending |
+| Taken off | The sweep fee, if the pool renews: whoever opens its window may keep it before anyone redeems | What the pool can still pay for ERG up to its target, until it stops lending |
 | Not counted | | Its ERG |
 
 A loan counts when its bond is live and passes what the offer asks of a bond: a ratio at least the offer's floor, an oracle age at least the

@@ -77,20 +77,71 @@ class SeriesUnitAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers 
       val half = pool.supply / 2
       // Half the units claim about 10 with both loans, 7.5 with one.
       val dear = w.cli(l, sellLine(s, id, half, 10)).head
-      val strict = w.cli(o, offerLine(s, 30, floor = 150)).head
-      val refusal = w.no(e, s"match-offer ${strict.id} --ask ${dear.id}")
-      refusal should include("1 loan(s) count as nothing")
-      refusal should include("its own ratio is under 150%")
-      val fair = w.cli(l, sellLine(s, id, pool.supply / 4, 3)).head
-      w.works should contain(s"match-offer ${strict.id} --ask ${fair.id}")
-      w.cli(e, s"match-offer ${strict.id} --ask ${fair.id}")
-      w.tokens(o)(id) shouldBe pool.supply / 4
-
-      // An offer that takes any loan here but holds too little for the whole ask buys what it can.
+      // An offer that holds too little for the whole ask buys what it can.
       val small = w.cli(o, offerLine(s, 4)).head
       val part = w.works.find(_.startsWith(s"match-offer ${small.id} --ask ${dear.id} --amount ")).get
-      w.cli(e, part)
-      w.tokens(o)(id) should be > pool.supply / 4
+      val rest = w.cli(e, part).flatMap(protocol.asAsk).head.box
+      val bought = w.tokens(o)(id)
+      bought should be > 0L
+
+      // One loan is repaid. Until it is swept its money is not in the pool, and it counts as nothing.
+      w.cli(borrower(ctx), s"repay ${w.loans(id).map(_.state).collectFirst { case LivePosition(x) => x.box.id }.get}")
+      val large = w.cli(o, offerLine(s, 30)).head
+      val refusal = w.no(e, s"match-offer ${large.id} --ask ${rest.id}")
+      refusal should include("1 loan(s) count as nothing")
+      refusal should include("repaid, not swept yet")
+      val fair = w.cli(l, sellLine(s, id, pool.supply / 4, 3)).head
+      w.works should contain(s"match-offer ${large.id} --ask ${fair.id}")
+      w.cli(e, s"match-offer ${large.id} --ask ${fair.id}")
+      w.tokens(o)(id) shouldBe bought + pool.supply / 4
+    }
+  }
+
+  for (m <- Market.withOracle) property(s"$m units: an offer refuses a series whose own terms are weaker than it asks") {
+    withCtx { ctx =>
+      val s = Scene(m)
+      val w = funded(ctx)
+      val (l, e, o) = (lender(ctx), executor(ctx), other(ctx))
+      val id = open(w, s)
+      val quick = "--auction-length 359"
+      w.notes(l, s"${s.create} $quick").mkString(" ") should include("no lend offer will buy units of this series")
+      w.notes(l, s.create).mkString(" ") should not include "no lend offer"
+      val weak = open(w, s, quick)
+      w.notes(l, sellLine(s, weak, w.pool(weak).supply / 2, 9)).mkString(" ") should include("no lend offer buys units of this series")
+      w.at(w.pool(id).terms.cutoff.toInt)
+      val ask = w.cli(l, sellLine(s, id, w.pool(id).supply / 2, 9)).head
+      val weakAsk = w.cli(l, sellLine(s, weak, w.pool(weak).supply / 2, 9)).head
+      def refused(ask: InputUTXO, more: String = "", floor: Int = 130): String = {
+        val offer = w.cli(o, offerLine(s, 30, more, floor)).head
+        val why = w.no(e, s"match-offer ${offer.id} --ask ${ask.id}")
+        w.works.filter(_.contains(s"${offer.id} --ask ${ask.id}")) shouldBe empty
+        w.cli(o, s"cancel-offer ${offer.id}")
+        why
+      }
+      refused(weakAsk) should include("its auction falls over 359 blocks")
+      refused(ask, floor = 150) should include("under the offer's 150%")
+      refused(ask, "--oracle-age 31") should include("under the offer's 31")
+      refused(ask, "--fee-reserve 0.06") should include("liquidation reserve")
+      val offer = w.cli(o, offerLine(s, 30)).head
+      w.works should contain(s"match-offer ${offer.id} --ask ${ask.id}")
+      w.cli(e, s"match-offer ${offer.id} --ask ${ask.id}")
+    }
+  }
+
+  for (m <- Market.withOracle) property(s"$m units: a series that renews sells to an offer, less the fee its window may cost") {
+    withCtx { ctx =>
+      val s = Scene(m)
+      val w = funded(ctx)
+      val (l, e, o) = (lender(ctx), executor(ctx), other(ctx))
+      val id = open(w, s, "--renews 8000 --window 720" + (if (s.erg) "" else " --erg-target 0"))
+      val pool = w.pool(id)
+      pool.repays(Nil, w.now, price) shouldBe BigInt(pool.cash) - (if (s.erg) pool.terms.sweepFee else 0L)
+      w.at(pool.terms.cutoff.toInt)
+      val ask = w.cli(l, sellLine(s, id, pool.supply / 2, 9)).head
+      val offer = w.cli(o, offerLine(s, 30)).head
+      // The command names the most it can claim, so the contract would refuse a unit more than this.
+      w.cli(e, s"match-offer ${offer.id} --ask ${ask.id}")
+      w.tokens(o)(id) shouldBe pool.supply / 2
     }
   }
 

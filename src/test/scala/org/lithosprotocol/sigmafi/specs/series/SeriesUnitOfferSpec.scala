@@ -107,9 +107,12 @@ class SeriesUnitOfferSpec extends SeriesSuite {
     }
   }
   private def book(kind: Kind, n: Int, edit: World => World = identity, twins: Boolean = false)(f: Book => Unit): Unit =
-    withCtx(ctx => f(Book(edit(World(ctx, kind)), n, twins)))
+    withCtx(ctx => f(Book(edit(World(ctx, kind, sellable)), n, twins)))
+  /** The shortest auction an offer accepts of a pool. The specs' own is shorter. */
+  private val sellable: Vector[Long] => Vector[Long] = _.updated(18, 360L).updated(19, 360L).updated(20, 360L)
+  private def also(edit: Vector[Long] => Vector[Long]): World => World = w => w.copy(edit = w.edit andThen edit)
   /** A pool with nothing left to refill, so its SigUSD counts in full. */
-  private val full: World => World = w => if (w.erg) w else w.copy(edit = _.updated(25, 0L))
+  private val full: World => World = w => if (w.erg) w else also(_.updated(25, 0L))(w)
 
   // ═══ PURCHASES ════════════════════════════════════════════════════════════
 
@@ -219,6 +222,51 @@ class SeriesUnitOfferSpec extends SeriesSuite {
       no("after it", buy(height = maturity + 5, offer = open))
       no("before the cutoff, by a later maturity in the claim", buy(longs = _.updated(2, maturity + 1L)))
       no("an earlier maturity in the claim", buy(longs = _.updated(2, maturity - 1L)))
+    }
+  }
+
+  // The pool lends on after the purchase. One person could otherwise mint a pool, sell its units to offers, borrow it empty,
+  // default, and buy the collateral back for a nanoERG (audit of 27 December 2026, U1).
+  for (kind <- kinds) property(s"$kind units: only a pool whose own terms protect its later loans is bought from") {
+    // Over the least the mint allows, so that one under it can be tried.
+    val reserve = 2 * batchingFee
+    def pool(edit: Vector[Long] => Vector[Long], offer: Vector[Long] => Vector[Long] = identity): Boolean = {
+      var bought = false
+      withCtx { ctx =>
+        val b = Book(also(t => edit(t.updated(4, reserve)))(full(World(ctx, kind, sellable))), 0)
+        accepts(b.w.runner, genesis(b.w).tx()) // The mint allows every one of these pools.
+        // The offer's own terms stay, whatever the pool's are.
+        bought = scriptAllows(b.buy(offer = b.offerBox(offer(b.offerTerms.updated(4, reserve)))), 1)
+      }
+      bought
+    }
+    pool(identity) shouldBe true
+    val limits = Seq((4, reserve, "reserve"), (5, 13000L, "collateral floor"), (8, 30L, "oracle age"), (16, 10500L, "opening price"),
+      (17, 8000L, "floor price"), (18, 360L, "fall"), (20, 360L, "fallback"))
+    limits.foreach { case (i, least, name) =>
+      withClue(s"$name at its limit: ")(pool(_.updated(i, least)) shouldBe true)
+      withClue(s"$name under it: ")(pool(_.updated(i, least - 1L)) shouldBe false)
+    }
+    // The first three follow the offer. The auction's limits hold for every offer.
+    pool(_.updated(5, 12999L), _.updated(5, 12999L)) shouldBe true
+    pool(_.updated(8, 29L), _.updated(8, 29L)) shouldBe true
+    pool(_.updated(4, reserve - 1L), _.updated(4, reserve - 1L)) shouldBe true
+    pool(_.updated(16, 0L).updated(17, 0L), _.updated(5, 1L).updated(8, 1L).updated(4, 1L)) shouldBe false
+  }
+
+  for (kind <- kinds) property(s"$kind units: a pool that renews counts without the fee its window may cost, and then repays the claim") {
+    book(kind, 0, w => also(t => t.updated(27, 2 * (t(2) - t(6))).updated(28, 720L))(full(w))) { b =>
+      import b._
+      accepts(w.runner, genesis(w).tx())
+      val fee = if (w.erg) w.terms(15) else 0L
+      val claim = claimOf(Nil) - fee
+      yes("all but the fee", buy(claim = claim))
+      no("one more", buy(claim = claim + 1L))
+      // Whoever opens the window takes the whole fee before anybody redeems.
+      val in = poolBox()
+      val opened = output(accepts(w.runner, buildAt(w.ctx, maturity, Seq(at(op(inputAt(in, w.ctx, 0), w.c.renew), 4, 0), funding(w.ctx, w.runner, 9)),
+        Seq(in.subValue(w.terms(15)).withRegNum(5, longsValue(w.terms.updated(29, maturity + 720L): _*))), w.runner.getAddress)), 0)
+      w.cash(opened) shouldBe claim
     }
   }
 

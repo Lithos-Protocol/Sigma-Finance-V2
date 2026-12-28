@@ -116,7 +116,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
       else s"buys Selective or Dutch shares with an auction floor of at least ${Units.percent(s.auctionFloorBps)} and an " +
         s"expiry of at most ${s.auctionExpiry} blocks",
       if (s.pooledUnits) "buys units of series pools on the standard rules, from their deposit cutoff to maturity, by the same yield, term and collateral " +
-        "terms; they come to this wallet, and you redeem them yourself from the pool's maturity (--no-pooled-units to refuse them)"
+        "terms, if the pool's own terms are as strict; they come to this wallet, and you redeem them yourself from the pool's maturity (--no-pooled-units to refuse them)"
       else "buys no units of series pools",
       s.delivery.fold("bond units come to this wallet")(d => s"bond units are delivered into ${d.terms.shares} shares" +
         d.terms.auction.fold(" (plain fractional)")(a => s" (${a.kind})") + s", named '${d.terms.metadata(standard.get).head}'"),

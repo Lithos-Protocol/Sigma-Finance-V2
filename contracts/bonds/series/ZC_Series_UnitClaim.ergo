@@ -7,7 +7,8 @@
     //
     // WHY A UNIT IS A FIXED CLAIM
     // From the deposit cutoff to maturity no unit is issued, and a pool buys a loan only when its interest covers what
-    // the loan costs the pool. So without a default the pool's cash and the repayments of its loans together only grow.
+    // the loan costs the pool. So without a default the pool's cash and the repayments of its loans together only grow,
+    // apart from the ERG refill, the window fee and a two-year-old pool's refresh. The first two are taken off below.
     // Units redeem from maturity, once the loans are settled in the pool.
     //
     // CONSTANTS (one expression per lending currency)
@@ -28,7 +29,8 @@
     //
     // THE CLAIM
     // Repayment: at most the pool's cash plus the face of each counted loan. An ERG pool adds what a sweep returns beside
-    // it: the counted reserve and two box floors. A SigUSD pool that may still buy ERG loses what that can cost now.
+    // it: the counted reserve and two box floors. An ERG pool that renews loses the sweep fee, which whoever opens its
+    // withdrawal window at maturity may keep. A SigUSD pool that may still buy ERG loses what that can cost now.
     // A SigUSD pool's own ERG is not counted.
     //
     // A COUNTED LOAN is live (its bond is unspent under the bond script), and passes what the collateral policy asks of a
@@ -36,6 +38,15 @@
     // reserve is at least the lender's and at most the rule's 5% charge. The liquidation rule, the number of collateral tokens
     // and repeats were checked by the pool's pinned policy when it bought the loan, and a bond never changes them.
     // Any other loan counts as zero. Leaving a good loan out only lowers the price.
+    //
+    // THE POOL'S OWN TERMS
+    // The pool goes on lending its cash after this purchase, on terms its creator chose, and the mint allows terms that give
+    // a loan's collateral away. So they are bounded here, or one person could sell units, borrow the pool empty, default
+    // and buy the collateral back for nothing:
+    // - least reserve R5(4), collateral floor R5(5) and oracle age R5(8) at least the offer's own, as for a bond it buys;
+    // - an auction that opens at 105% of the repayment or more, R5(16), and holds at 80% or more, R5(17);
+    // - at least 360 blocks, half a day, for its fall, R5(18), and as many for its fallback, R5(20).
+    // The mint keeps the hold, R5(19), at least as long as the fall. A renewal changes none of these.
     //
     // WHY EVERY SLOT IS SHOWN
     // A data input may have been spent earlier in this same block. So a loan repaid and swept in this block still reads as
@@ -81,6 +92,10 @@
         undated(config.slice(2, config.size)) == undated(poolTerms) &&
         pool.R6[Coll[Byte]].get == CONST_POOL_PINS
 
+    val sound =
+        poolTerms(4) >= terms(4) && poolTerms(5) >= terms(5) && poolTerms(8) >= terms(8) &&
+        poolTerms(16) >= 10500L && poolTerms(17) >= 8000L && poolTerms(18) >= 360L && poolTerms(20) >= 360L
+
     val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
     val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
     val price = oracle.R4[Long].get
@@ -88,7 +103,7 @@
     val quoted = oracle.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L } &&
         price > 0L && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8)
 
-    if (!genuine || !quoted || HEIGHT.toLong < poolTerms(6)) {
+    if (!genuine || !sound || !quoted || HEIGHT.toLong < poolTerms(6)) {
         sigmaProp(false)
     } else {
         val first = at + 2
@@ -132,7 +147,8 @@
         val gap = if (erg || HEIGHT.toLong >= poolTerms(2) - poolTerms(1) || held >= poolTerms(25)) 0L
             else poolTerms(25) - held
         val refill = gap.toBigInt * 100L.toBigInt * (10000L + poolTerms(26)).toBigInt / (price.toBigInt * 10000L.toBigInt)
-        val cash = if (erg) held else if (pool.tokens.size == 3) pool.tokens(2)._2 else 0L
+        val windowFee = if (poolTerms(27) > 0L) poolTerms(15) else 0L
+        val cash = if (erg) held - windowFee else if (pool.tokens.size == 3) pool.tokens(2)._2 else 0L
         val proven = claim(0).toBigInt <= cash.toBigInt + due.toBigInt - refill &&
             claim(1) == 2000000000000001L - reserve && claim(2) == poolTerms(2)
 

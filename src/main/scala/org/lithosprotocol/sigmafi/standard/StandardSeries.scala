@@ -149,6 +149,14 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     else if (!o.unitRule.exists(_.sameElements(rule.hashedValueBytes))) Left("it names a unit rule this client does not know")
     else if (p.market != o.market) Left(s"it lends in ${o.market}, the series in ${p.market}")
     else if (!p.rules.same(standardRules(p.market))) Left("the series does not run on the standard rules")
+    else if (p.terms.unsoldToOffers.isDefined) Left(p.terms.unsoldToOffers.get)
+    // The pool lends on after the purchase, so its own terms must be as strict as the offer's.
+    else if (p.terms.collateralFloorBps < o.floorBps)
+      Left(s"the series lends at a ${Units.percent(p.terms.collateralFloorBps)} collateral floor, under the offer's ${Units.percent(o.floorBps)}")
+    else if (p.terms.oracleAge < o.maxAge)
+      Left(s"the series' oracle age of ${p.terms.oracleAge} blocks is under the offer's ${o.maxAge}")
+    else if (p.terms.reserve < o.feeReserve)
+      Left(s"the series' liquidation reserve of ${Fmt.erg(p.terms.reserve)} is under the offer's ${Fmt.erg(o.feeReserve)}")
     // A script sees the height it is built at when signed offline, and the next one when included.
     else if (height.toLong < p.terms.cutoff) Left(s"offers buy units from the deposit cutoff, height ${p.terms.cutoff}: until then new deposits share the interest")
     else if (next >= p.terms.maturity) Left(s"the series matured at height ${p.terms.maturity}: its units are redeemed, not sold to offers")
@@ -185,8 +193,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     Seq(s"${formatUnits(units, p.market)} units of series ${p.lpId}: worth ${Units.amount(p.worth(units, math.min(now, t.maturity)), p.market)} now, and " +
       s"${Units.amount((whole * units / p.supply).toLong, p.market)} at height ${t.maturity} if every loan is repaid") ++
       (if (now >= t.maturity) Seq(s"the series has matured: its units can be redeemed (`redeem-series ${p.lpId}`)")
+      else if (selling && t.unsoldToOffers.isDefined) Seq(s"no lend offer buys units of this series, only a person can: ${t.unsoldToOffers.get}")
       else if (selling && now < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can buy them, or deposit instead")
-      else if (selling) Seq("lend offers that take pooled units can buy them")
+      else if (selling) Seq("lend offers that take pooled units can buy them, if the series' collateral floor, oracle age and reserve are at least their own")
       else Seq(s"you redeem them yourself from height ${t.maturity} (`redeem-series ${p.lpId}`), once its loans are settled; a default can delay that by up to five days")) ++
       (if (selling) Nil else stayNotes(t))
   }
@@ -244,7 +253,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     prepare(s"Create $m series", plan(Seq(wallet), Seq(request), minted = Some(wallet.id)),
       Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet") ++
         m.token.map(_ => s"ERG for loans' boxes, reserves and fees: ${Fmt.erg(ergReserve)}, part of what the units claim").toSeq ++
-        describeTerms(m, terms) ++
+        describeTerms(m, terms) ++ terms.unsoldToOffers.map(why => s"WARNING: no lend offer will buy units of this series: $why").toSeq ++
         Seq(s"any batcher mints it for its ${Fmt.erg(mintFee)} fee; output 0 is the request (`mint-series`, `cancel-series`)",
           if (terms.renews) "nothing can change a series' terms once it is minted; only its dates move on, one cycle at a time"
           else "nothing can change a series' terms once it is minted, and deposits stop at the cutoff"))

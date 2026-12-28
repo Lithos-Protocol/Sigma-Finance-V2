@@ -544,5 +544,9 @@ All 1,114 tests pass.
 Every condition of `ZC_Series_UnitClaim`, and those `LendOffer` gained or changed, was removed in turn: 45 variants. All make a spec fail
 in `SeriesUnitOfferSpec` or `ZcOfferShellSpec`, after three of them got a sharper case. A 46th condition was redundant and is gone.
 
+**The pool's own terms (same day, after an audit).** `UnitClaim` gained seven limits on a pool's terms and the window fee. Each was removed in turn, and
+`SeriesUnitOfferSpec` fails every time. The specs' usual terms had hidden the gap: give a contract that trusts another's terms the worst ones its mint accepts.
+All 1,157 tests pass.
+
 To run suites in parallel, export the classpath once (`sbt "export Test/fullClasspath"`) and give each JVM a part of the suites through
 `org.scalatest.tools.Runner -s`. The whole suite takes under two minutes that way with five JVMs.

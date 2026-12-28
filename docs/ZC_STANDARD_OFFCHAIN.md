@@ -455,7 +455,7 @@ A batcher following this profile:
   rule it does not know is still matched with orders, bonds and shares, only not with units.
 - **Matches units of a series like any other source.** Units rank by the same yield, with what the unit rule proves as the repayment. The
   batcher counts every loan the offer would accept and shows all the others, and plans on one state of the pool, slots and bonds. If one of
-  them is spent first, it plans again. Units have no metadata check: the series id is the mint request's id, and that request proves them.
+  them is spent first, it plans again. It passes over a series whose own terms the unit rule refuses. Units have no metadata check: the series id is the mint request's id, and that request proves them.
 - **Expects malformed boxes.** Anyone can post an offer or an order with any register values. One that cannot be read is
   passed over and never ends the scan. An offer takes a source only once the match has been built, so an offer nobody
   can serve does not keep the source from one somebody can.

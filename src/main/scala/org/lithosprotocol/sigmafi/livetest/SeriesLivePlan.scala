@@ -219,7 +219,7 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
   // Units sold to a lend offer, between the cutoff and maturity.
   private val O = "O units to an offer"
   private val offered = Seq(
-    tx("O1", O, "Post series O: 0.3 ERG", s"create-series --capital 0.3 $Terms --auction-opening 300 --auction-floor 200", "Its units will be sold like a bond.",
+    tx("O1", O, "Post series O: 0.3 ERG", s"create-series --capital 0.3 $OfferedTerms --auction-opening 300 --auction-floor 200", "Its units will be sold like a bond.",
       after = Seq("S1"), binds = Seq(out("seriesO", 0))),
     tx("O2", O, "Mint series O", "mint-series {seriesO}", "As P2.", after = Seq("O1"), binds = Seq(out("poolO", 1)), check = Check.PoolLoans("poolO", 0L)),
     tx("O3", O, "Order 8 for series O", s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.2 $Rule", "An ordinary order.",
@@ -328,6 +328,9 @@ object SeriesLivePlan {
   private lazy val Rates = "--rates 5:20:100 --collateral-floor 130 --min-blocks 30 --oracle-age 720 " +
     "--auction-length 10 --auction-expiry 20 --auction-fallback 10 --fill-fee 0.002 --pull-fee 0.002 --sweep-fee 0.002 --mint-fee 0.002 --fee-reserve 0.005"
   private val Terms = s"$Common --min-loan 0.05 --min-deposit 0.05"
+  /** Lend offers ask for half a day for each part of a pool's auction. No loan of this track goes there. */
+  private val OfferedTerms = Terms.replace("--auction-length 10 --auction-expiry 20 --auction-fallback 10",
+    "--auction-length 360 --auction-expiry 360 --auction-fallback 360")
   private val RenewTerms = "--maturity {NM} --exact-maturity --cutoff {NK} " + Rates +
     s" --min-loan 0.05 --min-deposit 0.05 --auction-opening 300 --auction-floor 200 --renews 4850 --window $RenewWindow"
   private val UsdTerms = s"$Common --min-loan 1 --min-deposit 1 --erg-target 0.7 --auction-opening 300 --auction-floor 190"

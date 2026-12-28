@@ -82,6 +82,18 @@ case class SeriesTerms(values: Seq[Long]) {
   /** ERG a new slot holds: two box floors and the fees that pull and sweep it. */
   def slotFunding: Long = 2L * MinBox + pullFee + sweepFee
 
+  /**
+   * Why no lend offer on the standard unit rule buys units of a series on these terms, or None. The pool lends on after such
+   * a purchase, so ZC_Series_UnitClaim asks for an auction in which a loan's collateral cannot be had for nothing.
+   */
+  def unsoldToOffers: Option[String] =
+    if (openingBps < SeriesProtocol.ClaimOpening || floorBps < SeriesProtocol.ClaimFloor)
+      Some(s"its auction opens at ${Units.percent(openingBps)} and holds at ${Units.percent(floorBps)} of the repayment, and offers ask for " +
+        s"at least ${Units.percent(SeriesProtocol.ClaimOpening)} and ${Units.percent(SeriesProtocol.ClaimFloor)}")
+    else if (fall < SeriesProtocol.ClaimPhase || fallback < SeriesProtocol.ClaimPhase)
+      Some(s"its auction falls over $fall blocks and its fallback over $fallback, and offers ask for at least ${SeriesProtocol.ClaimPhase} each")
+    else None
+
   /** Why the mint would refuse these terms at `height`, in the contract's own order. */
   def problem(height: Long): Option[String] = {
     val v = values
@@ -214,12 +226,13 @@ case class SeriesPool(box: InputUTXO, market: Market, state: Seq[Long], terms: S
 
   /**
    * What all units together repay at maturity if each loan in `counted` is repaid: the pool's cash, their faces, and in
-   * ERG what a sweep returns beside them. A SigUSD pool's SigUSD may still buy ERG, so what that can cost now is left out.
+   * ERG what a sweep returns beside them. A SigUSD pool's SigUSD may still buy ERG, so what that can cost now is left out, as
+   * is the sweep fee an ERG pool that renews may pay for opening its window.
    * The most ZC_Series_UnitClaim accepts from `height` on, with `rate` the oracle's nanoERG per USD.
    */
   def repays(counted: Seq[SeriesSlot], height: Long, rate: Long): BigInt =
     BigInt(cash) + counted.map(s => BigInt(s.face) + (if (erg) BigInt(s.reserve) + 2L * MinBox else BigInt(0))).sum -
-      (if (rate <= 0L) 0L else refillPays(refillGap(height), rate))
+      (if (erg && terms.renews) terms.sweepFee else 0L) - (if (rate <= 0L) 0L else refillPays(refillGap(height), rate))
 
   /**
    * The smallest repayment a purchase at `price` accepts from `start`: the average of the rate curve over the
@@ -457,6 +470,10 @@ object SeriesProtocol {
   /** The shortest withdrawal window, about a day, and what the client gives a renewing series by default. */
   val MinWindow = 720L
   val DefaultWindow = 2160L
+  /** What a lend offer asks of the auction of a pool whose units it buys: opening and floor in bps, and blocks for each fall. */
+  val ClaimOpening = 10500L
+  val ClaimFloor = 8000L
+  val ClaimPhase = 360L
   /** Blocks a cycle keeps to spare, so that late batching does not make a renewal skip one. */
   val CycleSlack = 720L
   /**

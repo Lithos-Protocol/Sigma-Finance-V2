@@ -600,7 +600,8 @@ reserve. They also set the smallest loan an offer can fund: 20 times its reserve
 
 The **unit rule** does that work for units. `ZC_Series_UnitClaim` checks that the pool is genuine and runs the standard rules, and buys only
 from its deposit cutoff to its maturity. It counts the pool's cash and each loan shown to be live and as well covered as a bond this offer
-would buy. Any other loan counts as nothing. Every slot of the pool must still be shown: a loan repaid and swept in the same block reads as
+would buy. Any other loan counts as nothing. The pool lends on afterwards, so its own collateral floor, oracle age and reserve must be at least the offer's,
+and its auction must open at 105% and hold at 80% of the repayment, with 360 blocks for its fall and as many for its fallback. Every slot of the pool must still be shown: a loan repaid and swept in the same block reads as
 live, and could otherwise stand in for a bad one while its cash counts too. [The guide](docs/ZC_SERIES_POOLS.md#selling-units-to-lend-offers)
 has the transaction.
 
@@ -935,3 +936,7 @@ Validation is offline (533 tests across 30 suites); nothing has run on a live no
 `LendOffer` changed in ERG and SigUSD, and `ZC_Series_UnitClaim` is new in both. No other tree moved. An offer's R6 grew from
 32 bytes to 64: the collateral policy's hash, then the unit rule's. A continuation adds its predecessor's id after them, as
 before. Clients that wrote or read 32 bytes must change. No offer was open on the old contract.
+
+**Changed the same day,** after an audit. The first `UnitClaim` did not look at a pool's own terms, so the maker of a hostile pool could sell its units to offers,
+borrow the pool empty and buy the collateral back for almost nothing. It now bounds them, and takes off the fee a renewing ERG pool may pay for
+opening its window. Only `UnitClaim` moved. **An offer posted with the first rule's hash stays exposed: cancel it.** The CLI no longer matches units with one.
