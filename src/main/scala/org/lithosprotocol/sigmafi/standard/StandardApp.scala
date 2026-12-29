@@ -48,7 +48,8 @@ case class StdLoan(market: Market, principal: Long, repayment: Long, collateralE
 class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, out: String => Unit = println,
                   val protocol: StandardProtocol = new StandardProtocol(), scripts: ScriptBook = new ScriptBook)
   extends AppBase(ctx, node, settings, out, scripts)
-    with StandardShares with StandardAsks with StandardOffers with StandardBatch with StandardWraps with StandardSeries {
+    with StandardShares with StandardAsks with StandardOffers with StandardBatch with StandardWraps with StandardSeries
+    with StandardAuctionCheck {
 
   import StandardProtocol._
 
@@ -374,7 +375,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         s"${Units.percent(loan.auctionOpening.getOrElse(MinAuctionOpening))} of the repayment, falling to that debt over $AuctionBlocks " +
         "blocks; you get what the sale brings above it. Unsold, all the collateral goes to the lender",
       s"expiry: height ${loan.expiry}; from then anyone may return it to you and keep the ${Fmt.erg(loan.expiryFee)} " +
-        "expiry fee, which a fill refunds to you instead") ++ noOracleNotes(m, borrowing = true) ++ coverNotes ++ termNotes :+
+        "expiry fee, which a fill refunds to you instead") ++ noOracleNotes(m, borrowing = true) ++
+      auctionNotes(m, loan.repayment, loan.collateralErg, loan.collateralTokens, AuctionCheck.PostingReserve) ++ coverNotes ++ termNotes :+
       "Output 0 is the order. Cancel it any time before it is filled with `cancel-order <its box id>`."
     val priceNotes = line.toSeq.map { l =>
       val rate = if (l.fixed) s"${Units.percent(l.startBps)} simple yield per 262800 blocks"
@@ -524,7 +526,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     val coverNotes = coverCheck(prospect, allowLiquidatable, "the bond would start",
       "Wait for the price or for the borrower to cancel") ++
       order.fillRatio.map(f => s"the order's fill guard (at least ${Units.percent(f)}) runs in this fill").toSeq ++
-      reserveNote(prospect) ++ noOracleNotes(m, borrowing = false)
+      reserveNote(prospect) ++ noOracleNotes(m, borrowing = false) ++ auctionNotes(prospect)
     val borrower = fillBorrower(order)
     val asset = order.box.id
 

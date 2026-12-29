@@ -78,6 +78,8 @@ object SigmaFiCli {
       |      collateral at the oracle price and returns the rest to you. From maturity the collateral is
       |      sold for --auction-opening (default 300, at most 1000) percent of the repayment, falling to 105%
       |      over 1440 blocks, and you get what the sale brings above that. Unsold, the lender gets it all.
+      |      When today's DEX pools would not buy it at 105%: This collateral may not sell at auction
+      |      (fill-order and buy say so too)
       |      An oracle order carries a fill guard: its contract refuses any fill that leaves the collateral
       |      under --fill-ratio of the repayment (default: --ratio) at a fresh oracle price, so it cannot be
       |      filled into a bond liquidatable at once. --no-fill-guard leaves it out; such an order already

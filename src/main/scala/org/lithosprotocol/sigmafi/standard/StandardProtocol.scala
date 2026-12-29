@@ -670,9 +670,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
       case _ =>
         val have = if (erg) nano else held(bond.market.token)
         val elapsed = height - bond.maturity
-        val nothingToSell = bond.collateral.forall(t => bond.market.token.contains(t.id)) && (erg || nano <= MinBox)
         if (have >= owed) Right(split(bond.market.token, if (erg) 0 else owed, if (erg) owed else MinBox))
-        else if (elapsed >= AuctionBlocks || nothingToSell) Right(whole)
+        else if (elapsed >= AuctionBlocks || !needsBuyer(bond.market, bond.repayment, bond.collateralErg, bond.collateral)) Right(whole)
         else {
           val opening = auctionOpening(bond)
           val fallen = BigInt(opening) * AuctionBlocks - BigInt(opening - 10000L - ChargeBps) * elapsed
@@ -716,6 +715,16 @@ object StandardProtocol {
 
   /** What a lender is owed after a default: the repayment and the charge, rounded up. */
   def debtOf(repayment: Long): BigInt = ceil(BigInt(repayment) * (10000L + ChargeBps), 10000)
+
+  /**
+   * Whether a loan's collateral goes up for sale at maturity: not when it holds the debt in the loan's own currency, nor when
+   * it holds nothing else.
+   */
+  def needsBuyer(m: Market, repayment: Long, collateralErg: Long, collateral: Seq[Token]): Boolean = {
+    val held = m.token.fold(BigInt(collateralErg))(id => collateral.filter(_.id == id).map(t => BigInt(t.amount)).sum)
+    val onlyCurrency = collateral.forall(t => m.token.contains(t.id)) && (m.token.isEmpty || collateralErg <= MinBox)
+    held < debtOf(repayment) && !onlyCurrency
+  }
 
   /** The start-height window a fill may use. */
   val StartSlack: Long = 8L

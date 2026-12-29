@@ -372,6 +372,60 @@ profile:
 The user can override the off-chain refusals for their own transaction; the CLI's flag is
 `--allow-liquidatable`. Nothing overrides a guard.
 
+## Collateral that may not sell (required)
+
+From maturity a defaulted loan's collateral is auctioned, down to 105% of the repayment. Batchers buy it in one transaction that
+sells it to DEX pools and pays the auction from the proceeds. If nobody buys, the lender gets all the collateral and the borrower
+loses any excess. So in every market, ERG and SigUSD included, a client tells the borrower before they post an order, and the
+lender before they fill one or buy a bond unit or its shares:
+
+> This collateral may not sell at auction
+
+If the pools cannot be read, it says instead:
+
+> Could not check whether this collateral would sell at auction
+
+Every client uses these exact words, adds nothing to them, and shows them before anything is signed or sent. Neither ever blocks
+an action.
+
+**No check and no warning** when the collateral already holds the debt in the loan's own currency, or holds nothing but that
+currency: it then needs no buyer.
+
+**Amounts**
+
+- **Debt:** the repayment and 5%, rounded up.
+- **ERG on hand:** the collateral's ERG and the fee reserve (0.05 ERG when posting an order, the real one otherwise), less
+  0.002 ERG for the outputs of a token loan.
+- **Margin:** 0.011 ERG has to be left for the buyer at the end.
+
+**It sells when any one of these leaves the margin.** Try each collateral token alone, selling all of it, and also the ERG alone.
+Other tokens count for nothing.
+
+1. **ERG loan:** the token to ERG in one or two swaps. That and the ERG on hand cover the debt.
+2. **Token loan, through ERG:** the token to ERG in one or two swaps, or only the ERG on hand, then ERG to the debt in the loan's
+   token in one or two swaps.
+3. **Token loan, directly:** one pool of the two tokens sells the debt for no more than the collateral token held, and the ERG on
+   hand covers the margin.
+
+**A route** takes at most 4 swaps, uses no pool twice, and has at most one pool that can only stand first. Compute each swap in
+exact integers with the pool's own fee, not from spot prices.
+
+| Pools | Where they can stand in a transaction |
+|---|---|
+| ErgoDEX, ERG/token and token/token | First only |
+| LithosDex V1, ERG:LIT and token/token | First only |
+| SigmaUSD bank | First only. It may be left out |
+| MewFinance, ERG/token and token/token | Anywhere |
+| LithosDex V2 | Anywhere |
+
+Before trusting a box as a pool, check its script, that its NFT is a single unit, and its token layout and fee. A LithosDex V1 pool
+is known by its NFT instead; the four are in
+[StandardAuctionCheck.scala](../src/main/scala/org/lithosprotocol/sigmafi/standard/StandardAuctionCheck.scala), as of
+29 December 2026. Its pending fees are not part of its reserves.
+
+The CLI leaves out LithosDex V2 pools, which take too much to authenticate for a warning, and the SigmaUSD bank. So it can warn
+where the Lithos Client does not.
+
 ## Markets without a price oracle (required)
 
 Only ERG and SigUSD have a price that contracts and clients can read. RSN, LIT, CYPX, SigRSV, rsBTC, rsFIRO, rsADA, HNS,
@@ -628,6 +682,7 @@ opening and floor of a lot.
 | Maturity grid | `create-order --maturity` and `--term` at least 21,600 blocks out snap to the grid, and the summary says when the height moved; nearer ones and `--exact-maturity` keep the height. `create-order` does not look at open offers, so aiming at an offer's window takes `--exact-maturity` or a grid height chosen by hand. `match-offer`, `batch` and the listings ignore the grid. |
 | Cover at the fill | `create-order` gives an oracle order the fill guard at its `--ratio`, or at `--fill-ratio`; `--no-fill-guard` leaves it out. It notes the cover now and the ERG price at which the guard stops fills, and warns when it would refuse one now; an unguarded order already under its own ratio is refused. `fill-order`, `match-offer` and `batch` supply the guard and the oracle and check the guard first. `sell --min-cover <percent> [--oracle-age <blocks>]` adds the sale guard at a yield or a fixed price; `buy`, `match-offer` and `batch` check it. `fill-order` and `buy` refuse a bond under its own ratio, and `buy` names the `liquidate` command instead; `--allow-liquidatable` overrides those and the unguarded create-order refusal, never a guard. A fixed-maturity order's default expiry is half its term at most, and a later `--expires-in` warns. Without a readable oracle, unguarded boxes are not checked and a note says so. |
 | Liquidation | `liquidate` splits a bond or sends it whole, and refuses one whose collateral is for sale; `buy-lot <bond box id>` buys that; `bonds` shows the price now and when it ends. `pack` and `batch` include what needs no buyer. `create-order --auction-opening` raises the opening. `fill-order` warns of a fee reserve worth over 5% of the repayment. |
+| Collateral that may not sell | `create-order`, `fill-order` and `buy` print either text as a `WARNING:` note before signing, dry runs included. Pools are read confirmed, from the node's index, and the three deepest of each pair and place are tried. A node that lists no pool at all counts as a failed read. LithosDex V2 pools and the SigmaUSD bank are left out. |
 | Shares | `fractionalize` and `create-offer --deliver-shares` make only Selective (default) or Dutch (`--vault dutch`) requests, and need `--auction-opening` and `--auction-floor`. Plain fractional vaults made earlier stay listable, pullable and claimable. `match-offer` buys shares only from the Dutch-pair mint, within the offer's floor and expiry bounds, and the batch scan pairs an offer with a share ask only under the same terms, so an offer that buys no shares never claims one. |
 | Lots | `sell-lot`, `lots`, `take-lot`, `cancel-lot`, `refund-lot`; `pack` and `batch` include expired lots. |
 | Window orders | `create-order --window <min>:<max> [--yield <cap>] [--curve ...]`; `fill-order --maturity`, defaulting to the earliest grid height; `match-offer --maturity`, defaulting to the zcs1 rule, which `batch` uses and names in each match command. `orders` shows the window and curve. |
