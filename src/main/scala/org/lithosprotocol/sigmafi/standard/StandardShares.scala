@@ -153,10 +153,19 @@ trait StandardShares extends AppBase { self: StandardApp =>
       s"${t.shares} shares of bond $asset ($market), named '${metadata(0)}' with ${metadata(2)} decimals") ++
       t.departures(standard) ++ Seq(
       t.auction.fold("WARNING: a plain fractional vault: after a liquidation holders are paid in kind, and a token " +
-        "too thin to split goes to the last claimant. Lend offers do not buy these shares")(a => s"${a.kind}: ${a.describe}"),
+        "too thin to split goes to the last claimant. Lend offers do not buy these shares")(a => s"${a.kind}: ${a.describe}")) ++
+      sharesWarning(market, t.auction).map("WARNING: " + _) ++ Seq(
       s"fees committed: mint ${Fmt.erg(t.mintFee)}, pull ${Fmt.erg(t.pullFee)}",
       "Output 0 is the request; any batcher can mint it with `mint-shares <its box id>`."))
   }
+
+  /**
+   * The warning zcs1 requires before a bond of a market without an oracle is split into Selective or Dutch shares.
+   * Its own auction already offers the collateral down to 105% of the repayment, so the vault's may sell it for less
+   * than it is worth. The words are the same for both vaults and in every client.
+   */
+  private[standard] def sharesWarning(m: Market, auction: Option[AuctionTerms]): Option[String] =
+    if (m.hasOracle || auction.isEmpty) None else Some("Auctions on token loans may not clear effectively")
 
   /** The Dutch mint's own bounds on auction terms, checked before a request commits to them. */
   private[standard] def checkAuction(a: AuctionTerms): Unit = {

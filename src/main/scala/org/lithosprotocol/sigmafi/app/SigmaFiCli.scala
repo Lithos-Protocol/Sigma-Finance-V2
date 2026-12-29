@@ -142,6 +142,7 @@ object SigmaFiCli {
       |      holders take an unsold lot in kind. If the vault already holds the floor, a thin lot is sold in an
       |      excess auction instead, falling from --auction-opening to nothing over --auction-length blocks,
       |      after which holders take it in kind. Lend offers buy only Selective and Dutch shares.
+      |      With either vault: Auctions on token loans may not clear effectively
       |      zcs1 defaults: 100000000 shares with 6 decimals (1.000000 = 1% of the bond), the name ZC Bond Shares
       |      and a description built from the bond. Overriding any of them is nonstandard.
       |  mint-shares <request box id>       anyone: mint a request's shares; keeps the mint fee

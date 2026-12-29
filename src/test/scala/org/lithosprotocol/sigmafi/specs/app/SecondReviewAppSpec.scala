@@ -183,6 +183,36 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
+  property("splitting a bond of a market without an oracle into Selective or Dutch shares gives one warning, and nothing else does") {
+    withCtx { ctx =>
+      val warning = "WARNING: Auctions on token loans may not clear effectively"
+      val prices = "--auction-opening 120 --auction-floor 90"
+      Seq(Market.Rsn, Market.Lit, Market.Erg, Market.SigUsd).foreach { m =>
+        val w = funded(ctx)
+        m.token.foreach(id => Seq(borrower(ctx), lender(ctx)).foreach(p => w.fund(p, erg("5"), Token(id, 1000000000000L))))
+        val order = w.cli(borrower(ctx), s"create-order --market $m --principal 1 --repayment 1.2 --duration 1000 --collateral-erg 5").head
+        val live = protocol.asBond(w.cli(lender(ctx), s"fill-order ${order.id}")(1)).get
+        live.market shouldBe m
+        def given(notes: Seq[String]): Seq[String] = notes.filter(_.contains("Auctions on token loans"))
+        val expected = if (m.hasOracle) Seq.empty else Seq(warning)
+        Seq("", "--vault selective", "--vault dutch", "--dutch").foreach { vault =>
+          withClue(s"$m '$vault': ")(given(w.notes(lender(ctx), s"fractionalize ${live.asset} $vault $prices")) shouldBe expected)
+        }
+        // The CLI writes no plain vault, so this asks the app for one.
+        val plain = w.as(lender(ctx)).fractionalize(live.asset.toString, ShareTerms(pullFee = 5000000L, mintFee = 5000000L))
+        withClue(s"$m plain: ")(given(plain.notes) shouldBe empty)
+        // It refuses nothing: both requests are signed, and stay in the bond's market.
+        val kind = if (m == Market.Rsn || m == Market.Erg) "dutch" else "selective"
+        val request = w.cli(lender(ctx), s"fractionalize ${live.asset} --vault $kind $prices").head
+        protocol.asShareRequest(request).get.dutch shouldBe Some(m)
+      }
+      // The only other command that commits to a share mint has no token market.
+      val w = funded(ctx)
+      w.no(lender(ctx), s"create-offer --market ${Market.Rsn} --capital 20 --yield 0.01 --collateral-floor 130 --oracle-age 60 " +
+        s"--max-blocks 5000 --deliver-shares $prices") should include("has no price oracle")
+    }
+  }
+
   property("a claim on a bond whose liquidation rule this client does not know is flagged and not bought, whole or in shares") {
     withCtx { ctx =>
       val w = funded(ctx)

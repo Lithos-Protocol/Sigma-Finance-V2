@@ -412,6 +412,17 @@ It tells the lender, before they fill or buy:
 - After a default they may wait 1,440 blocks past maturity, and get the collateral if nobody buys it. Shares can auction it
   again at a lower price, but their holders wait for that too, and still get the collateral if nobody buys.
 
+It tells a bond's owner, before they split it into Selective or Dutch shares:
+
+> Auctions on token loans may not clear effectively
+
+- Every client uses these exact words for both vaults, adds nothing to them, and shows them before anything is sent.
+- It is only a warning. Both vaults stay allowed, and Selective stays the default.
+- Plain shares do not get it, nor does any bond in ERG or SigUSD.
+
+The reason: the bond's own auction already offers the collateral down to 105% of the repayment. A Dutch vault then auctions
+it again, and a Selective vault does so when an item holds under 100 raw units. Either may sell it for less than it is worth.
+
 ## Batching
 
 A batcher following this profile:
