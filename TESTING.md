@@ -583,3 +583,15 @@ one, and ERG alone as the collateral of a SigUSD pool, which a looser cash test 
 what is sold are not negative: Ergo's arithmetic already refuses the overflow that would make them useful.
 
 **The CLI is not updated yet.** 975 tests pass in the 58 contract suites. 72 in `specs.app` fail, since the CLI builds the old liquidations and the new contracts refuse them.
+
+## Audit of the new rules (2026-12-30)
+
+No contract changed. Three suites from the audit:
+
+| Suite | Covers |
+|---|---|
+| `SaleFuzzAuditSpec` | The three contracts that sell in parts and both liquidation expressions, against models written from their comments. Random lots and bonds, a transaction that just satisfies the model, and up to two changes to it: the script and the model must agree. No expected price comes from `SalePricing`. `AUDIT_FUZZ=20000` runs that many cases for each contract and market |
+| `RepaymentAuditSpec` | A repayment with 20 kinds of junk from R6 on, through every contract that collects one. Finding F3 |
+| `UnpaidLoanAuditSpec` | Findings F1 and F2: what a pool's creator and a large borrower can do. **They show what the contracts allow, so a fix turns the matching spec red** |
+
+**When you give a contract the limits of another's terms, try the highest value the other accepts too, not only the lowest.** F1 passed every spec, since each limit was tried from below alone.
