@@ -3,7 +3,8 @@ package livetest
 
 import org.lithosprotocol.sigmafi.app.{NodeApi, NodeJson}
 import org.lithosprotocol.sigmafi.app.Protocol._
-import org.lithosprotocol.sigmafi.standard.{SeriesProtocol, StandardProtocol}
+import org.lithosprotocol.sigmafi.standard.{PlainVault, SeriesProtocol, StandardProtocol}
+import scorex.util.encode.Base16
 
 import scala.util.Try
 
@@ -23,6 +24,18 @@ object LiveChecks {
         case Some(vault) if vault.holding => Some("the vault still holds its bond unit")
         case Some(vault) if !vault.state.contains(want.toByte) =>
           Some(s"the vault's state is ${vault.state.fold("unset")(_.toString)}, not $want")
+        case _ => None
+      }
+      case Check.BondVault(b, selling) => box(v(b)).flatMap(protocol.asSettlement) match {
+        case None => Some(s"box ${v(b)} is not a bond vault")
+        case Some(vault) if vault.sale.isDefined != selling || (!selling && vault.state != PlainVault) =>
+          Some(s"the vault is ${if (vault.state == PlainVault) "plain" else "on sale"}, not ${if (selling) "on sale" else "plain"}")
+        case Some(vault) if !selling =>
+          val owed = box(Base16.encode(vault.bondId)).flatMap(protocol.asBond).map(bond => bond.market -> StandardProtocol.debtOf(bond.repayment))
+          owed.fold(Option(s"the bond that vault ${v(b)} names could not be read")) { case (m, debt) =>
+            val held = m.token.fold(vault.box.value)(id => vault.proceeds.filter(_.id == id).map(_.amount).sum)
+            if (BigInt(held) >= debt) None else Some(s"the vault holds $held, under the $debt owed")
+          }
         case _ => None
       }
       case Check.BondHolds(b, t, amount) => box(v(b)).flatMap(protocol.asBond) match {

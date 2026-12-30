@@ -100,11 +100,11 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       }
     }
 
-    property(s"$m default: deposits stop, the lot sells, the borrower gets the surplus and the pool what it is owed$timing") {
+    property(s"$m default: nobody buys out the loan's sale, so the series sells the rest in parts and keeps all of it$timing") {
       withCtx { ctx =>
         val w = funded(ctx, lag)
         val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
-        val id = open(w, s, "--auction-length 100 --auction-expiry 200 --auction-fallback 100")
+        val id = open(w, s)
         val back = Units.amount(s.raw(5) * 105 / 100, m).split(" ").head
         val order = w.cli(b, s.order(5, back, if (s.erg) 1 else 600, w.pool(id).terms.maturity,
           if (s.erg) s"--collateral-token $SigUsd:1700" else "")).head
@@ -113,32 +113,43 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         val live = w.loans(id).head
         w.at(maturity)
         w.no(e, s"pull-slot ${live.slot.box.id}") should include("not settled")
-        // The bond's own auction comes first. Nobody buys, so the whole lot goes to the series, which sells it again.
-        w.no(e, s"liquidate ${live.state.asInstanceOf[LivePosition].bond.box.id}") should include("up for sale")
-        val unsold = maturity + StandardProtocol.AuctionBlocks.toInt
-        w.at(unsold)
         w.cli(e, s"liquidate ${live.state.asInstanceOf[LivePosition].bond.box.id}")
+        w.no(o, s"deposit-series $id --amount ${s.money(1)}") should include("stopped taking deposits")
+        w.cli(o, s"buy-lot ${order.id} --percent 10")
+        w.unsold(order.id, early = 1)
+        w.works.exists(_.startsWith("pull-slot")) shouldBe false
+        w.no(e, s"pull-slot ${live.slot.box.id}") should include("is on sale")
+        w.unsold(order.id)
         w.works should contain(s"pull-slot ${live.slot.box.id}")
         w.no(e, s"sweep-series $id ${live.slot.box.id}") should include("pull it first")
         w.no(o, s"redeem-series $id --units 1") should include("units")
+        val before = (w.nano(b), w.tokens(b))
         w.cli(e, s"pull-slot ${live.slot.box.id}")
-        val auction = w.loans(id).head
+        def auction = w.loans(id).head
         auction.state shouldBe AuctionPosition
         w.no(e, s"sweep-series $id ${auction.slot.box.id}") should include("still selling")
         val face = auction.slot.face
-        auction.slot.target(unsold) shouldBe face * 250 / 100
-        w.at(unsold + 50)
-        val target = auction.slot.target(w.now)
-        target should (be < face * 250 / 100 and be > auction.slot.owed)
-        val before = w.balance(b, m)
+        val cash = auction.slot.held
+        (auction.slot.left, auction.slot.heldAtStart) shouldBe ((SalePricing.Whole, cash + (if (s.erg) auction.slot.base - 2 * MinBox - auction.slot.sweepFee else 0L)))
+        val missing = SalePricing.debt(face) - auction.slot.heldAtStart
+        auction.slot.price(w.now) shouldBe missing
+        w.prints(o, "sales") should include(s"buy-slot ${auction.slot.box.id}")
+        // Half at 110%, then the rest at the floor, which is 80/110 of its share.
+        w.cli(o, s"buy-slot ${auction.slot.box.id} --percent 50")
+        auction.state shouldBe AuctionPosition
+        BigInt(auction.slot.held - cash) * 2 should be >= missing
+        w.at(w.now + 60)
+        val half = auction.slot.held
         w.cli(o, s"buy-slot ${auction.slot.box.id}")
-        (w.balance(b, m) - before) shouldBe target - auction.slot.owed
-        val sold = w.loans(id).head
-        sold.state shouldBe CashPosition
-        sold.slot.held shouldBe auction.slot.owed
-        val cash = w.pool(id).cash
+        auction.state shouldBe CashPosition
+        BigInt(auction.slot.held - half) * 220 should be >= missing * 80
+        BigInt(auction.slot.held - half) * 220 should be <= missing * 80 + 2 * 220
+        // The borrower is no longer concerned.
+        (w.nano(b), w.tokens(b)) shouldBe before
+        val had = w.pool(id).cash
+        val raised = auction.slot.held
         w.cli(e, s"sweep-series $id")
-        (w.pool(id).cash - cash) should be >= auction.slot.owed
+        (w.pool(id).cash - had) should be >= raised
         w.pool(id).empty shouldBe true
       }
     }
@@ -155,11 +166,11 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       w.at(w.pool(id).terms.maturity.toInt)
       val before = w.nano(b)
       w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
-      // The bond's rule pays the series 105% of the 5.2 ERG and the borrower the rest, so the slot has nothing to return.
-      (w.nano(b) - before) shouldBe erg("9") - erg("5.46")
+      // The bond's rule pays the series 110% of the 5.2 ERG and the borrower the rest, so the slot has nothing to sell.
+      (w.nano(b) - before) shouldBe erg("9") - erg("5.72")
       val slot = w.loans(id).head.slot
       w.cli(e, s"pull-slot ${slot.box.id}")
-      (w.nano(b) - before) shouldBe erg("9") - erg("5.46")
+      (w.nano(b) - before) shouldBe erg("9") - erg("5.72")
       w.loans(id).head.state shouldBe CashPosition
       w.no(e, s"buy-slot ${w.loans(id).head.slot.box.id}") should include("no open auction")
       w.cli(e, s"sweep-series $id")
@@ -186,7 +197,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
     }
   }
 
-  for (charge <- Seq("5", "0")) property(s"a SigUSD default that ends in SigUSD is divided at the pull, with a $charge% charge and no auction") {
+  for (charge <- Seq("10", "0")) property(s"a SigUSD default whose sale is bought out is cash at the pull, all of it the series', with a $charge% charge or not") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(Market.SigUsd)
@@ -195,22 +206,21 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       val order = w.cli(b, s.order(5, "520", 600, w.pool(id).terms.maturity)).head
       w.cli(e, s"lend-series $id --order ${order.id}")
       w.at(w.pool(id).terms.maturity.toInt)
-      // Someone buys the ERG from the bond, which leaves the series 546 SigUSD and 0.001 ERG.
-      w.cli(o, s"buy-lot ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      // Someone buys what ends the sale, which leaves the series 572 SigUSD and 0.001 ERG.
+      w.cli(o, s"buy-lot ${order.id}")
       val slot = w.loans(id).head.slot
       val before = (w.balance(b, Market.SigUsd), w.pool(id))
       w.works should contain(s"pull-slot ${slot.box.id}")
       w.cli(e, s"pull-slot ${slot.box.id}")
-      val surplus = 54600L - slot.owed
       w.loans(id).head.state shouldBe CashPosition
-      surplus > 0L shouldBe charge == "0"
-      (w.balance(b, Market.SigUsd) - before._1) shouldBe surplus.max(0L)
+      w.balance(b, Market.SigUsd) shouldBe before._1
       w.cli(e, s"sweep-series $id")
       val after = w.pool(id)
       after.empty shouldBe true
-      (after.cash - before._2.cash) shouldBe 54600L - surplus.max(0L)
-      // The slot's two boxes come back, and the vault's unless it carried a refund.
-      (after.ergReserve - before._2.ergReserve) shouldBe (if (surplus > 0L) 2 else 3) * MinBox
+      (after.cash - before._2.cash) shouldBe 57200L
+      // The slot's two boxes come back, and the vault's.
+      (after.ergReserve - before._2.ergReserve) shouldBe 3 * MinBox
     }
   }
 
@@ -228,11 +238,12 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       w.notes(o, s"deposit-series $id --amount 100").exists(_.contains("less oracle-priced collateral")) shouldBe true
       w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
       w.no(o, s"deposit-series $id --amount 100") should include("could pay for a loss")
+      // While the loan's own sale runs there is nothing for the series to do but wait.
+      w.works.exists(_.startsWith("pull-slot")) shouldBe false
       w.works.exists(_.startsWith("fill-series-orders")) shouldBe false
       w.notes(o, s"deposit-series $id --amount 100 --allow-unswept").exists(_.contains("WARNING")) shouldBe true
-      val ran = w.runBatch()
-      ran.filter(_._1.startsWith("pull-slot")).map(_._2) shouldBe Seq(true)
-      w.cli(o, s"buy-slot ${w.loans(id).head.slot.box.id}")
+      w.cli(o, s"buy-lot ${order.id}")
+      w.runBatch().filter(_._1.startsWith("pull-slot")).map(_._2) shouldBe Seq(true)
       w.runBatch().filter(_._1.startsWith("sweep-series")).map(_._2) shouldBe Seq(true)
       w.pool(id).empty shouldBe true
       w.cli(e, s"fill-series-orders $id ${resting.id}")
@@ -548,12 +559,13 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       val w = funded(ctx)
       val s = Scene(m)
       val (b, e, o) = (borrower(ctx), executor(ctx), other(ctx))
-      val id = open(w, s, "--auction-length 100 --auction-expiry 200 --auction-fallback 100")
+      val id = open(w, s)
       val back = Units.amount(s.raw(5) * 105 / 100, m).split(" ").head
       val order = w.cli(b, s.order(5, back, if (s.erg) 9 else 600, w.pool(id).terms.maturity)).head
       w.cli(e, s"lend-series $id --order ${order.id}")
-      w.at(w.pool(id).terms.maturity.toInt + StandardProtocol.AuctionBlocks.toInt)
+      w.at(w.pool(id).terms.maturity.toInt)
       w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
+      w.unsold(order.id)
       // The same position as a series on another settlement rule would hold it.
       val slot = w.loans(id).head.slot
       w.chain.unspent.remove(slot.box.id.toString)
@@ -577,8 +589,9 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       w.at(held.auctionEnd.toInt)
       w.no(o, s"buy-slot ${held.box.id}") should include("without it after height")
       w.at(w.now + 1080)
-      // Halfway down from 250% of the repayment, on top of what the lot already holds.
-      val price = held.held + held.face * 125 / 100
+      w.no(o, s"buy-slot ${held.box.id} --percent 50") should include("sells only whole")
+      // Halfway down from 110% of the repayment, on top of what the lot already holds.
+      val price = held.held + held.face * 55 / 100
       held.lastResort(w.now) shouldBe Some(price)
       w.cli(o, s"buy-slot ${held.box.id}")
       w.loans(id).head.state shouldBe CashPosition

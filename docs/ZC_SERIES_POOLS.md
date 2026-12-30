@@ -183,24 +183,26 @@ Rates are simple yields per 262,800 blocks. `create-series` and `series <id>` pr
 A series is named by the token id of its units. Every command is a dry run without `--send`.
 
 ```text
-create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-floor 80
+create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150
 mint-series <request id>
 series                                     every open series
 series <series id>                         its terms, loans and resting orders
 deposit-series <series id> --amount 10     add --queue to leave it for a batcher
 lend-series <series id> --order <order id>       or --ask <ask id>
 sweep-series <series id>
-pull-slot <slot id>                        after a liquidation
-buy-slot <slot id>                         buy the collateral at auction
+pull-slot <slot id>                        after a default, once the loan's own sale is over or down to 110%
+sales                                      everything on sale now, from loans, share vaults and series
+buy-slot <slot id>                         buy what a series auctions; --percent or --pay for a part
 refill-series <series id>                  sell a SigUSD series the ERG its loans need
 redeem-series <series id>                  from maturity
 renew-series <series id>                   open a renewing series' window, or start its next cycle
 close-series <series id>                   end it early, holding every unit
 ```
 
-`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates, collateral floor and auction floor have no defaults (the auction opens at 110% unless `--auction-opening` says otherwise): the person creating the
-series must choose them. `batch --run` does series work too: mints, fills, sweeps, pulls, renewals, resting orders, refunds and
-refreshes. It sweeps before it fills deposits. Refills trade the batcher's own ERG, so it lists
+`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates and the collateral floor have no defaults: the person creating the
+series must choose them. The auction defaults to what lend offers ask for: 110%, 80%, 60 blocks to halve, 90 and 90. `batch --run` does series work too: mints, fills, sweeps, pulls, renewals, resting orders, refunds and
+refreshes. It starts the sale of a series' unpaid loans like any other, and takes a lot nobody bought
+once it is free, so that the series can go on. It sweeps before it fills deposits. Refills trade the batcher's own ERG, so it lists
 them but runs them only with `--refill`.
 
 The client also refuses some things the contracts allow:
@@ -310,6 +312,9 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
 - **One transaction at a time spends the pool.** Deposits, loans and sweeps of one series queue behind each other,
   chained through the mempool or one per block.
 - **No loan size cap.** One loan can use the whole pool up to the lending cap, and its default falls on every holder.
+- **A SigUSD series cannot sell a large default for what it is worth,** since it is only paid in SigUSD and little of it is for sale. From about $12,500 of loans at
+  130% collateral, defaulting can cost a borrower less than repaying. The client warns lenders and depositors once a series is owed more than 30% of the SigUSD in the
+  largest pool, or 45% with a collateral floor of 150% or more ([rule](ZC_STANDARD_OFFCHAIN.md#sigusd)). It does not stop them.
 - **Extra ERG in a bought bond is not counted.** A seller chooses the liquidation reserve in the bond they sell, so
   entry prices count at most the series' own reserve term.
 

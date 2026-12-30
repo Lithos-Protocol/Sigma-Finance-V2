@@ -305,7 +305,7 @@ so a holder paid collateral in kind can turn it back into the repayment asset. S
 |---|---|
 | A | Fixed-maturity order at a yield falling from 50% to 20%; Selective shares sold at a yield rising from 5% to 10%, partial wallet fill, repayment and claims |
 | B | On-close order at a 50% yield; recollateralization and repayment from collateral |
-| D/E | A curve offer fills a guarded order whose yield rises from 100000% to 120000%, buys the unit back from an ask falling from 100000% to 80000%, and buys guarded Dutch shares at 400000%; bond D's Dutch vault already holds its floor, so its thin lot sells in an excess auction (state 4) |
+| D/E | A curve offer fills a guarded order whose yield rises from 100000% to 120000%, buys the unit back from an ask falling from 100000% to 80000%, and buys guarded Dutch shares at 400000%; bond D's collateral finds no buyer, and its Dutch vault already holds its floor, so its thin lot sells in an excess auction (state 4) |
 | G | On-close order at 50000%, matched by the batch runner with delivery into Selective shares; final claim un-fractionalizes the unit and `extinguish` closes the live bond directly |
 | K | A rising-yield order refunded at expiry, and a SigUSD yield order cancelled after a refused guarded fill |
 | L | Lot auctions: one bought, one refunded after expiry, one cancelled |

@@ -102,7 +102,7 @@ trait StandardOffers extends AppBase { self: StandardApp =>
           "(and is also paid outright on an expiry refund)")
       else Seq.empty) ++
       (if (s.auctionExpiry > 0L && s.auctionFloorBps == 0L)
-        Seq("WARNING: a 0% minimum auction floor admits Selective/Dutch shares with opening = 0%, which never open an auction on liquidation")
+        Seq("WARNING: a 0% minimum auction floor admits Selective/Dutch shares with opening = 0%, whose vault never sells what the loan's own sale left")
       else Seq.empty)
     prepare("Create lend offer", plan(Seq.empty, Seq(offer)), Seq(
       s"lend up to ${Units.amount(s.capital, m)} at a simple yield per 262800 blocks of ${curve.describe}, or better",
@@ -197,12 +197,12 @@ trait StandardOffers extends AppBase { self: StandardApp =>
     else if (at - oracle.get.created > o.maxAge) Some(s"the oracle price is older than the offer's ${o.maxAge} blocks")
     else if (!cover.exists { case (c, d) => c * 10000 >= d * o.floorBps })
       Some(s"the collateral is at ${protocol.ratioBps(bond, oracle.get.price).fold("?")(Units.percent)}, under the offer's floor")
-    // The policy refuses these two as well: either lets a default cost the lender more than the 5% charge brings in.
+    // The policy refuses these two as well: the first could go on sale at once, and the second leaves the lender too little of the charge.
     else if (protocol.belowOwnRatio(bond, oracle.get.price))
       Some(s"the bond is at ${protocol.ratioBps(bond, oracle.get.price).fold("?")(Units.percent)}, under its own " +
         s"${Units.percent(bond.payload(0))} ratio, so it could be liquidated at once")
-    else if (protocol.reserveOverCharge(bond, oracle.get.price))
-      Some(s"the bond's ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than the 5% charge on its " +
+    else if (protocol.reserveOverLimit(bond, oracle.get.price))
+      Some(s"the bond's ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than 5% of its " +
         s"${Units.amount(bond.repayment, bond.market)} repayment")
     else None
   }

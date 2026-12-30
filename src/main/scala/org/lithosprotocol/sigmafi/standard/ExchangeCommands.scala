@@ -16,9 +16,14 @@ object ExchangeCommands {
   val DefaultOfferFees = "0.5"
   val DefaultOfferOracleAge = 30L
   val DefaultMaxBlocks = 262800L
-  /** zcs1 client defaults for a Selective or Dutch vault's auction windows, in blocks. Its prices have none. */
-  val DefaultAuctionLength = 720L
-  val DefaultAuctionExpiry = 2160L
+  /**
+   * zcs1 client defaults for a Selective or Dutch vault's auction, the same as a series' own: the loan's sale already offered
+   * the collateral down to 110%, so it starts there, halves every 60 blocks to 80%, and ends after 180.
+   */
+  val DefaultAuctionOpening = 11000L
+  val DefaultAuctionFloor = 8000L
+  val DefaultAuctionLength: Long = SalePricing.Halving
+  val DefaultAuctionExpiry = 180L
   /** zcs1 client defaults for a lot auction: a day's fall, then three days at the floor. */
   val DefaultLotFall = 720L
   val DefaultLotHold = 2160L
@@ -38,7 +43,7 @@ object ExchangeCommands {
     case "mint-shares" => app.submit(app.mintShares(one(a, "request box id")))
     case "cancel-share-request" => app.submit(app.cancelShareRequest(one(a, "request box id")))
     case "pull" => app.submit(app.pull(one(a, "share vault box id")))
-    case "buy-lot" => app.submit(app.buyLot(one(a, "Dutch vault or matured bond box id")))
+    case "buy-lot" => app.submit(app.buyLot(one(a, "bond asset, share token or vault box id"), app.takeOf(a)))
     case "claim-shares" => app.submit(app.claimShares(one(a, "share token id"), a.opt("amount").map(parseLong(_, "--amount"))))
 
     case "asks" => listAsks(app, a.flag("mine"))
@@ -111,12 +116,10 @@ object ExchangeCommands {
         "plain fractional shares nor any other)")
     }
     val length = a.opt("auction-length").map(parseLong(_, "--auction-length")).getOrElse(DefaultAuctionLength)
-    // zcs1: a client never defaults a price, so the auction's opening and floor are the user's own.
-    def price(key: String): Long = percent(a, key).getOrElse(throw CliError(s"missing --$key <percent of the repayment>: " +
-      "a Selective or Dutch vault auctions a liquidated bond's collateral, and its prices are yours to choose"))
+    val opening = percent(a, "auction-opening").getOrElse(DefaultAuctionOpening)
     val auction = Some(AuctionTerms(
-      price("auction-opening"),
-      price("auction-floor"),
+      opening,
+      percent(a, "auction-floor").getOrElse(math.min(DefaultAuctionFloor, opening)),
       length,
       a.opt("auction-expiry").map(parseLong(_, "--auction-expiry")).getOrElse(math.max(DefaultAuctionExpiry, length)),
       threshold))
@@ -264,28 +267,18 @@ object ExchangeCommands {
       metadataLine(app.shareMetadataIssues(v.shareId))
       val status =
         if (v.holding) "holds the bond unit; pull its settlement once the bond is repaid or liquidated"
-        else if (v.auctionOpen && Try(if (v.excess) app.excessPrice(v, app.height.toLong) else app.lotTarget(v, app.height.toLong)).isFailure)
-          "MALFORMED auction terms: its lot cannot be bought"
-        else if (v.excess) {
-          val m = Market.of(v.currencyToken)
-          app.excessPrice(v, app.height.toLong) match {
-            case Some(p) => s"EXCESS AUCTION OPEN (the floor is already held): the thin lot costs " +
-              s"${m.fold(p.toString)(Units.amount(p, _))} now (`buy-lot ${v.box.id}`), falling to nothing at height " +
-              s"${v.claimableFrom}, when claims take it in kind"
-            case None => s"excess auction over: its price reached zero at height ${v.claimableFrom}; claims take the lot in kind"
-          }
-        } else if (v.auctionOpen) {
-          val m = Market.of(v.currencyToken)
-          val fallEnd = v.auctionStart + v.auctionLength
-          val target = app.lotTarget(v, app.height.toLong)
-          val owe = math.max(0L, target - app.currencyHeld(v))
-          val priceText = m.fold(owe.toString)(Units.amount(owe, _))
-          if (app.height.toLong >= v.claimableFrom)
-            s"AUCTION EXPIRED (still buyable at the floor until the first partial claim): the lot costs $priceText " +
-              s"now (`buy-lot ${v.box.id}`), or holders may claim in kind"
-          else
-            s"AUCTION OPEN: the lot costs $priceText now (`buy-lot ${v.box.id}`), falling to the floor at height " +
-              s"$fallEnd; claims wait for its expiry at height ${v.claimableFrom}"
+        else if (v.auctionOpen && (v.auction.size != 9 || v.halving < 1L)) "MALFORMED auction terms: its lot cannot be bought"
+        else if (v.auctionOpen) {
+          val now = app.height.toLong
+          val price = SalePricing.cost(v.price(now), 0L, if (v.excess) SalePricing.Whole else v.left)
+          val text = Market.of(v.currencyToken).filter(_ => price.isValidLong).fold(price.toString)(Units.amount(price.toLong, _))
+          val over = now >= v.claimableFrom
+          if (v.excess && over) s"excess auction over since height ${v.claimableFrom}; claims take the lot in kind"
+          else if (v.excess) s"EXCESS AUCTION OPEN (the floor is already held): the thin items cost $text now (`buy-lot ${v.shareId}`), " +
+            s"until height ${v.claimableFrom}, when claims take them in kind"
+          else if (over) s"AUCTION EXPIRED (still buyable at the floor until the first partial claim): what is left costs $text now (`buy-lot ${v.shareId}`), " +
+            "or holders may claim in kind"
+          else s"AUCTION OPEN: ${app.percentOf(v.left)} of the lot is left and costs $text now (`buy-lot ${v.shareId}`), in parts too; claims wait for its expiry at height ${v.claimableFrom}"
         } else v.state.map {
           case 0 => "repaid"
           case 1 if !v.dutch => "liquidated: paid in kind"

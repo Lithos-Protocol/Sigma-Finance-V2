@@ -283,7 +283,7 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   def start: Long = terms(9)
   def slope: Long = terms(10)
   def reserve: Long = terms(11)
-  /** The most a liquidation leaves with the series; the rest is the borrower's. */
+  /** What a default owes the series, which its collateral had to cover. The settlement rule does not read it. */
   def owed: Long = terms(12)
   /** What the loan cost the series, in its lending currency. */
   def costs: Long = terms(13)
@@ -294,26 +294,20 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
   /** What the auction's buyer takes: every token but the slot's own and the currency. */
   def lot: Seq[Token] = box.tokens.drop(1).filterNot(t => market.token.contains(t.id))
   def auctionEnd: Long = start + terms(7) + terms(8)
-  /** A lot already in the lending currency that waited so long that it was pulled into an auction: it only divides. */
-  def cashLot: Boolean = SeriesProtocol.cashLot(market, box.value - base, box.tokens.drop(1))
 
-  /** Currency the slot and the borrower must hold together once the lot sells at `height`. Never rises with height. */
-  def target(height: Long): Long = if (cashLot) held else {
-    val elapsed = height - start
-    val (opening, floor, fall, expiry, fallback) = (terms(4), terms(5), terms(6), terms(7), terms(8))
-    def up(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
-    val asked: BigInt =
-      if (elapsed <= expiry) {
-        val since = math.min(elapsed, fall)
-        val excess = BigInt(held) * 10000 >= BigInt(face) * floor
-        val end = if (excess) 0L else floor
-        up(BigInt(face) * (BigInt(opening) * fall - BigInt(opening - end) * since), BigInt(10000) * fall) + (if (excess) held else 0L)
-      } else {
-        val left = expiry + fallback - elapsed
-        if (left <= 0L) BigInt(0) else up(BigInt(face) * floor * left, BigInt(10000) * fallback)
-      }
-    asked.max(BigInt(held) + (if (elapsed > expiry + fallback) 0 else 1)).toLong
-  }
+  /** What is left of an auction's lot in billionths, and the lending currency the slot held when it opened (R4 and R5). */
+  def left: Long = countedLong(4)
+  def heldAtStart: Long = countedLong(5)
+  private def countedLong(r: Int): Long = bytesReg(box, r).filter(_.length == 8).map(java.nio.ByteBuffer.wrap(_).getLong).getOrElse(0L)
+  /** The lot's ERG in a token market: all over the slot's own floor. */
+  def lotErg: Long = if (erg) 0L else math.max(0L, box.value - MinBox - sweepFee)
+
+  /** What the whole original lot costs at `height` by the standard settlement rule. Nothing once its fallback has run out. */
+  def price(height: Long): BigInt =
+    SalePricing.backupPrice(face, terms(4), terms(5), terms(6), height - start, heldAtStart, terms(7), terms(8))
+  /** What stays of the lot when it goes to `after` billionths: its ERG and its tokens. */
+  def stays(after: Long): (Long, Seq[Token]) = (SalePricing.stays(lotErg, left, after),
+    if (after == 0L) Nil else lot.map(t => Token(t.id, SalePricing.stays(t.amount, left, after))))
 
   /**
    * Currency the slot must hold for anyone to buy the lot without the settlement rule, once the whole auction has run
@@ -328,9 +322,6 @@ case class SeriesSlot(box: InputUTXO, market: Market, ids: Array[Byte], terms: S
     }
   }
 
-  /** How `total` recovered splits: (kept by the series, returned to the borrower). Dust is not worth a box. */
-  def split(total: Long): (Long, Long) =
-    if (total - owed < (if (erg) MinBox else 1L)) (total, 0L) else (owed, total - owed)
 }
 
 /**

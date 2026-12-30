@@ -18,6 +18,12 @@ case class DexPool(id: String, x: Option[ErgoId], y: ErgoId, heldX: Long, heldY:
   import DexPools._
 
   def pair: Set[Asset] = Set(x, Some(y))
+
+  /** The pool after a swap that paid `in` of `sold` for `got` of the other side. Its side fee leaves the reserves. */
+  def after(sold: Asset, in: BigInt, got: BigInt): DexPool = {
+    val fed = reaching(sold == x, in)
+    if (sold == x) copy(heldX = (heldX + fed).toLong, heldY = (heldY - got).toLong) else copy(heldX = (heldX - got).toLong, heldY = (heldY + fed).toLong)
+  }
   def depth: BigInt = BigInt(heldX) * heldY
 
   /** What reaches the curve: a token/token pool rounds its side fee up, an ERG pool rounds it down. */
@@ -163,15 +169,15 @@ object DexPools {
 }
 
 /**
- * Whether batchers could buy a loan's collateral if it defaulted: whether one transaction could sell it to `pools` and pay the
- * lowest price its maturity auction reaches. Every client answers this by the same rule (docs/ZC_STANDARD_OFFCHAIN.md, "Collateral
+ * Whether batchers could buy a loan's collateral if it defaulted: whether selling it to `pools` pays the 110% its sale ends
+ * at, in one transaction or in parts. Every client answers this by the same rule (docs/ZC_STANDARD_OFFCHAIN.md, "Collateral
  * that may not sell").
  */
 class AuctionCheck(pools: Seq[DexPool]) {
   import AuctionCheck._
   import DexPools._
 
-  /** The deepest pools of each pair, those that must stand first apart from the others. */
+  /** The deepest pools of each pair, those that must stand first apart from the others. Named by id, since sales change them. */
   private val byPair: Map[Set[Asset], Seq[DexPool]] = pools.groupBy(_.pair).map { case (pair, all) =>
     pair -> all.groupBy(_.first).values.flatMap(_.sortBy(-_.depth).take(PoolsPerPair)).toSeq
   }
@@ -182,7 +188,7 @@ class AuctionCheck(pools: Seq[DexPool]) {
   private def fits(route: Seq[DexPool]): Boolean = route.count(_.first) <= 1 && route.map(_.id).distinct.size == route.size
 
   /** One or two swaps from `from` to `to`, each with the asset paid into it. */
-  private def paths(from: Asset, to: Asset): Seq[Seq[(Asset, DexPool)]] =
+  private def paths(from: Asset, to: Asset): Seq[Path] =
     between(from, to).map(p => Seq(from -> p)) ++ (for {
       mid <- (partners.getOrElse(from, Set.empty) & partners.getOrElse(to, Set.empty)).toSeq
       a <- between(from, mid)
@@ -190,68 +196,162 @@ class AuctionCheck(pools: Seq[DexPool]) {
       if fits(Seq(a, b))
     } yield Seq(from -> a, mid -> b))
 
-  def sells(m: Market, repayment: Long, collateralErg: Long, collateral: Seq[Token], feeReserve: Long): Boolean = {
-    val debt = StandardProtocol.debtOf(repayment)
-    val onHand = BigInt(collateralErg) + feeReserve - (if (m.token.isEmpty) 0L else OutputErg)
+  /** `collateralErg` and `collateral` are what goes on sale, without the bond's fee reserve, which pays whoever starts the sale. */
+  def sells(m: Market, repayment: Long, collateralErg: Long, collateral: Seq[Token]): Boolean = {
+    // The loan's own currency in the collateral counts as raised
+    val own = m.token.fold(BigInt(collateralErg))(id => collateral.filter(_.id == id).map(t => BigInt(t.amount)).sum)
+    val missing = StandardProtocol.debtOf(repayment) - own
+    val onHand = if (m.token.isEmpty) BigInt(0) else BigInt(collateralErg) - OutputErg
+    val lot = collateral.filterNot(t => m.token.contains(t.id))
+    missing <= 0 || atOnce(m, missing, onHand, lot) || inParts(m, missing, onHand, lot)
+  }
+
+  /** One transaction that buys everything left, for `missing` of the loan's currency. */
+  private def atOnce(m: Market, missing: BigInt, onHand: BigInt, lot: Seq[Token]): Boolean = {
     // Each token sold whole for ERG: the pools it takes, and what they pay
     val sales = for {
-      t <- collateral
+      t <- lot
       path <- paths(Some(t.id), None)
       got <- path.foldLeft(Option(BigInt(t.amount))) { case (amount, (paid, pool)) => amount.flatMap(pool.out(paid, _)) }
     } yield path.map(_._2) -> got
     m.token match {
-      case None => sales.exists { case (_, got) => onHand + got - debt >= Margin }
+      case None => sales.exists { case (_, got) => got - missing >= Margin }
       case owed =>
         lazy val buys = for {
           path <- paths(None, owed)
-          cost <- path.foldRight(Option(debt)) { case ((paid, pool), amount) => amount.flatMap(pool.cost(paid, _)) }
+          cost <- path.foldRight(Option(missing)) { case ((paid, pool), amount) => amount.flatMap(pool.cost(paid, _)) }
         } yield path.map(_._2) -> cost
-        def direct = onHand >= Margin && collateral.exists(t => !owed.contains(t.id) &&
-          between(Some(t.id), owed).exists(_.cost(Some(t.id), debt).exists(_ <= t.amount)))
+        // What a direct pool does not take of the token may still go for ERG
+        def direct = lot.exists(t => between(Some(t.id), owed).exists(pool => pool.cost(Some(t.id), missing).filter(_ <= t.amount).exists(cost =>
+          onHand >= Margin || paths(Some(t.id), None).filter(path => fits(pool +: path.map(_._2))).exists(path =>
+            path.foldLeft(Option(BigInt(t.amount) - cost)) { case (amount, (paid, p)) => amount.flatMap(p.out(paid, _)) }.exists(_ + onHand >= Margin)))))
         def throughErg = ((Seq.empty[DexPool] -> BigInt(0)) +: sales).exists { case (sold, got) =>
           buys.exists { case (bought, cost) => onHand + got - cost >= Margin && fits(sold ++ bought) }
         }
         direct || throughErg
     }
   }
+
+  /**
+   * `Parts` equal parts of one token and the ERG, one after another, each through whichever route pays most for it at the pools the
+   * parts before it left. Each stands in a transaction of its own, so different parts may use pools that cannot share one.
+   */
+  private def inParts(m: Market, missing: BigInt, onHand: BigInt, lot: Seq[Token]): Boolean = {
+    val erg = onHand - PartsMargin
+    def raised(token: Option[Token]): BigInt = {
+      val units = token.fold(BigInt(0))(t => BigInt(t.amount) / Parts)
+      val (sell, buy) = (token.toSeq.flatMap(t => paths(Some(t.id), None)), paths(None, m.token))
+      (1 to Parts).foldLeft((Map.empty[String, DexPool], BigInt(0))) { case ((moved, total), _) =>
+        type Got = (Map[String, DexPool], BigInt)
+        def along(path: Path, amount: BigInt, from: Map[String, DexPool]): Option[Got] =
+          path.foldLeft(Option(from -> amount)) { case (at, (paid, pool)) => at.flatMap { case (state, in) =>
+            val now = state.getOrElse(pool.id, pool)
+            now.out(paid, in).map(o => state.updated(pool.id, now.after(paid, in, o)) -> o)
+          }}
+        val sold: Seq[(Path, Got)] = sell.flatMap(p => along(p, units, moved).map(p -> _))
+        val options: Seq[Got] = if (m.token.isEmpty) sold.map(_._2) else {
+          val spare = erg / Parts
+          val through = ((Seq.empty[(Asset, DexPool)] -> (moved -> BigInt(0))) +: sold).flatMap { case (first, (state, got)) =>
+            buy.filter(second => fits((first ++ second).map(_._2))).flatMap(along(_, got + spare, state))
+          }
+          val direct = if (erg < 0) Nil else token.toSeq.flatMap(t => between(Some(t.id), m.token)).flatMap(p => along(Seq(token.map(_.id) -> p), units, moved))
+          through ++ direct
+        }
+        if (options.isEmpty) (moved, total) else { val (state, got) = options.maxBy(_._2); (state, total + got) }
+      }._2
+    }
+    val goal = if (m.token.isEmpty) missing + PartsMargin else missing
+    (lot.filter(_.amount >= Parts).map(Option(_)) ++ (if (m.token.isEmpty) Nil else Seq(None))).exists(raised(_) >= goal)
+  }
 }
 
 object AuctionCheck {
+  private type Path = Seq[(DexPools.Asset, DexPool)]
+
   val MayNotSell: String = "This collateral may not sell at auction"
   val Unchecked: String = "Could not check whether this collateral would sell at auction"
 
-  /** The fee reserve an order is taken to be filled with. */
-  val PostingReserve: Long = 50000000L
-
-  /** The ERG a token loan's own outputs take, and what a batcher has to be left with. */
+  /** The ERG a token loan's own outputs take, and what a buyer has to be left with: for one transaction, or for a sale in parts. */
   val OutputErg: Long = 2000000L
   val Margin: Long = 11000000L
+  val Parts: Int = 20
+  val PartsMargin: Long = 5L * Margin
 
   private val PoolsPerPair = 3
 }
 
-/** The warning a borrower gets before posting an order, and a lender before funding a loan or buying a claim on one. */
+/** What a client tells people about a loan before they sign, from pools and prices outside the contracts. */
 trait StandardAuctionCheck extends AppBase { self: StandardApp =>
+  import StandardAuctionCheck._
+
+  /** Every pool the check knows, read once per run. A node without the index answers that nothing is there. */
+  private lazy val poolsNow: Try[Seq[DexPool]] = Try(dexPools()).filter(_.nonEmpty)
 
   /**
    * Reads the pools, confirmed ones only, and says when the collateral would probably find no buyer, or when that could not be
    * checked. It never fails. Nothing is read or said when the loan would not need a buyer.
    */
-  private[standard] def auctionNotes(m: Market, repayment: Long, collateralErg: Long, collateral: Seq[Token], feeReserve: Long): Seq[String] =
+  private[standard] def auctionNotes(m: Market, repayment: Long, collateralErg: Long, collateral: Seq[Token]): Seq[String] =
     if (!StandardProtocol.needsBuyer(m, repayment, collateralErg, collateral)) Seq.empty
-    else Try {
-      val pools = dexPools()
-      // A node without the index answers that nothing is there
-      if (pools.isEmpty) fail("the node lists no pools")
-      new AuctionCheck(pools).sells(m, repayment, collateralErg, collateral, feeReserve)
-    } match {
+    else poolsNow.flatMap(p => Try(new AuctionCheck(p).sells(m, repayment, collateralErg, collateral))) match {
       case Success(true) => Seq.empty
       case Success(false) => Seq(s"WARNING: ${AuctionCheck.MayNotSell}")
       case _ => Seq(s"WARNING: ${AuctionCheck.Unchecked}")
     }
 
-  private[standard] def auctionNotes(b: StdBond): Seq[String] =
-    auctionNotes(b.market, b.repayment, b.collateralErg, b.collateral, b.feeReserve)
+  private[standard] def auctionNotes(b: StdBond): Seq[String] = auctionNotes(b.market, b.repayment, b.collateralErg, b.collateral)
+
+  // ─── SigUSD ───────────────────────────────────────────────────────────────
+
+  /** The largest ERG/SigUSD pool among the ones above: where most SigUSD for sale is. */
+  private def sigUsdPool: Option[DexPool] = poolsNow.toOption.flatMap(_.filter(_.pair == Set[DexPools.Asset](None, Some(Market.SigUsdId)))
+    .sortBy(-_.depth).headOption)
+
+  /** How far SigUSD's price in that pool is from the oracle's dollar, in basis points: 700 is 7% above. */
+  private[standard] def sigUsdPremium: Option[Long] = for {
+    pool <- sigUsdPool if pool.heldY > 0L
+    o <- oracleNow if o.price > 0L
+  } yield (BigInt(pool.heldX) * 100 * 10000 / (BigInt(pool.heldY) * o.price) - 10000).toLong
+
+  /**
+   * SigUSD counts as $1 in every contract. Says how far it is from that when it is over 5%, to whoever lends or borrows it or
+   * takes it as collateral.
+   */
+  private[standard] def sigUsdNotes(m: Market, collateral: Seq[Token]): Seq[String] =
+    if (m != Market.SigUsd && !collateral.exists(_.id == Market.SigUsdId)) Seq.empty
+    else sigUsdPremium.filter(p => math.abs(p) > PremiumShown).toSeq.map(p =>
+      s"NOTE: SigUSD is ${Units.percent(math.abs(p) / 10 * 10)} ${if (p > 0) "above" else "below"} $$1 in its largest pool. The contracts count it as $$1")
+
+  /** Whether the SigmaUSD bank could redeem every SigUSD: its ERG over what is owed at the oracle's price, in basis points. */
+  private[standard] def bankRatio: Option[Long] = for {
+    bank <- Try(decoded(nodeApi.withMempool(false).unspentByTokenId(BankNft.toString))).toOption.flatMap(_.find(b =>
+      b.tokens.map(_.id).lift(2).contains(BankNft) && b.tokens.head.id == Market.SigUsdId))
+    issued <- longReg(bank, 4) if issued > 0L
+    o <- oracleNow if o.price > 0L
+  } yield (BigInt(bank.value) * 100 * 10000 / (BigInt(issued) * o.price)).min(BigInt(Long.MaxValue)).toLong
+
+  /** An ERG loan on SigUSD is only as good as what the bank behind it can pay. Refused (`refuse`) when that is under $1. */
+  private[standard] def bankNotes(m: Market, collateral: Seq[Token], refuse: Boolean): Seq[String] =
+    if (m != Market.Erg || !collateral.exists(_.id == Market.SigUsdId)) Seq.empty
+    else bankRatio.filter(_ < BankComfort).toSeq.map { r =>
+      if (refuse && r < 10000L) fail(s"the SigmaUSD bank holds ${Units.percent(r)} of what its SigUSD claims, so SigUSD is worth less than the $$1 every contract " +
+        "counts it as: this client offers no loan against it now")
+      s"WARNING: the SigmaUSD bank holds only ${Units.percent(r)} of what its SigUSD claims. Under 100% SigUSD is worth less than the $$1 it counts as"
+    }
+
+  /**
+   * A SigUSD series is only ever paid in SigUSD, and a default can raise no more of it than is for sale. Warns once the loans it
+   * is owed for, with `added`, pass a share of the largest pool's: a larger default can cost its borrower less than repaying.
+   */
+  private[standard] def depthNotes(p: SeriesPool, added: Long = 0L): Seq[String] =
+    if (p.erg || p.face + added <= 0L) Seq.empty
+    else sigUsdPool.fold(Seq(s"WARNING: ${DepthUnchecked}")) { pool =>
+      val share = if (p.terms.collateralFloorBps >= StandardProtocol.SigUsdComfort) WideDepth else NarrowDepth
+      val limit = (BigInt(pool.heldY) * share / 10000).toLong
+      if (p.face + added <= limit) Seq.empty
+      else Seq(s"WARNING: the series is then owed ${Units.amount(p.face + added, p.market)}, over the ${Units.amount(limit, p.market)} that today's market can bring in " +
+        s"(${Units.percent(share)} of the SigUSD in its largest pool). If much of that defaults at once, the series may recover far less")
+    }
 
   /**
    * Every pool the check knows. The four shared trees hold a few hundred boxes, where a common token's own boxes run to
@@ -263,4 +363,16 @@ trait StandardAuctionCheck extends AppBase { self: StandardApp =>
     Seq(ErgoDexErg, ErgoDexToken, MewErg, MewToken).flatMap(tree => decoded(confirmed.unspentByErgoTree(tree))).flatMap(shared) ++
       LithosDex.flatMap { case (nft, x, y) => decoded(confirmed.unspentByTokenId(nft.toString)).flatMap(lithosDex(_, nft, x, y)) }
   }
+}
+
+object StandardAuctionCheck {
+  /** The SigmaUSD bank's NFT: its third token, after SigUSD and SigRSV. R4 is the SigUSD in circulation, in cents. */
+  val BankNft: ErgoId = ErgoId.create("7d672d1def471720ca5782fd6473e47e796d9ac0c138d9911346f118b2f6d9d9")
+  /** How far SigUSD has to be from $1 to be mentioned, and the bank's ratio under which a loan on SigUSD gets a warning. */
+  val PremiumShown: Long = 500L
+  val BankComfort: Long = 12000L
+  /** The part of the largest pool's SigUSD a series can be owed without a warning, by whether it asks for 150% collateral. */
+  val NarrowDepth: Long = 3000L
+  val WideDepth: Long = 4500L
+  val DepthUnchecked: String = "Could not check whether the market holds enough SigUSD for this series' loans"
 }

@@ -60,6 +60,9 @@ trait SeriesAppSupport extends StandardSpecSupport {
 
     def pool(id: ErgoId): SeriesPool = as(executor(ctx)).seriesPool(id.toString)
     def loans(id: ErgoId): Seq[SeriesPosition] = as(executor(ctx)).positions(pool(id))
+    /** Moves the chain to where the sale of `asset`'s bond is down to 110%, `early` blocks before it if given. No sale, no move. */
+    def unsold(asset: ErgoId, early: Int = 0): Unit =
+      as(executor(ctx)).settlementsOf(asset).head.collectableFrom.foreach(h => at(h.toInt - early))
     def works: Seq[String] = as(executor(ctx)).batchScan().work.map(_.command)
     def runBatch(): Seq[(String, Boolean)] = {
       val p = executor(ctx)
@@ -74,7 +77,7 @@ trait SeriesAppSupport extends StandardSpecSupport {
     def money(n: Int): String = if (erg) s"$n" else s"${n * 100}"
     def raw(n: Int): Long = Units.parse(money(n), m, "")
     val create: String = s"create-series --market $m --capital ${money(20)} --term 4000 --exact-maturity --rates 4:10:50 " +
-      "--collateral-floor 130 --auction-opening 250 --auction-floor 90 --min-blocks 30"
+      "--collateral-floor 130 --min-blocks 30"
     /** Repays `back` for `lent`, on ERG collateral worth `cover` times the repayment at the spec's price. */
     def order(lent: Int, back: String, collateral: Int, maturity: Long, extra: String = ""): String =
       s"create-order --market $m --principal ${money(lent)} --repayment $back --collateral-erg $collateral --maturity $maturity " +

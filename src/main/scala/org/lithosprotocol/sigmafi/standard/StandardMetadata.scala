@@ -110,7 +110,7 @@ object StandardMetadata {
     val what = bond.fold(Seq("market" -> str(m.name), "via" -> str("lend offer")))(b =>
       Seq("bond" -> str(id6(b.asset)), "market" -> str(m.name)) ++ terms(b))
     val sale = auction.toSeq.map(a => "auction" ->
-      json(Seq("from" -> percent(a.openingBps), "to" -> percent(a.floorBps), "blocks" -> a.length.toString,
+      json(Seq("from" -> percent(a.openingBps), "to" -> percent(a.floorBps), "blocks" -> a.halving.toString,
         "expiry" -> a.expiry.toString) ++ (if (a.selective) Seq("threshold" -> a.threshold.toString) else Seq.empty)))
     Seq(
       ShareName,

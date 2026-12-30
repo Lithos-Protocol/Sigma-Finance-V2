@@ -471,7 +471,8 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
       val fill = w.app(l).fillOrder(order.box.id.toString, reserve)
       fill.tx.getDataInputs.size shouldBe 1
       w.run(l, fill)
-      w.app(e).bonds().loneElement.payload shouldBe Seq(15000L, 30L, 15000L)
+      // Its collateral is worth 166.66%, so a sale at maturity would start at twice that.
+      w.app(e).bonds().loneElement.payload shouldBe Seq(15000L, 30L, 15000L, 33332L)
 
       // An offer fills a second guarded order the same way.
       w.run(b, w.app(b).createOrder(guardedLoan(w, 16000L)))
@@ -565,8 +566,8 @@ class StandardOffchainSpec extends AnyPropSpec with StandardSpecSupport with Lon
 
       val (b0, l0, o0, e0) = (w.nano(b), w.nano(l), w.nano(o), w.nano(e))
       w.run(e, w.app(e).pack(Seq(order, offer, ask, due).map(_.id.toString)))
-      // The order's 3 ERG, and 0.9 of the bond's 3: its lender is owed 105% of 2 ERG.
-      w.nano(b) shouldBe b0 + erg("3") + erg("0.9")
+      // The order's 3 ERG, and 0.9 of the bond's 3: its lender is owed 110% of 2 ERG.
+      w.nano(b) shouldBe b0 + erg("3") + erg("0.8")
       w.tokens(b).get(collateralToken) shouldBe Some(7L)
       w.nano(o) shouldBe o0 + erg("2") - fee
       w.tokens(l).get(collateralToken) shouldBe Some(3L)

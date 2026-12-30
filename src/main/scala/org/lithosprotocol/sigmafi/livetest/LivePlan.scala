@@ -35,6 +35,8 @@ object Gate {
   case class Unexpired(kind: BoxKind, box: String) extends Gate
   /** From the height at which the bond in `box` may take collateral again. */
   case class Recollateralizable(box: String) extends Gate
+  /** From the height at which the bond vault in `box` may be collected: its sale's price is down to the debt. */
+  case class Collectable(box: String) extends Gate
   /** From the height held in `height`. */
   case class Reached(height: String) extends Gate
   /** Only before the height held in `height`; afterwards the step is skipped. */
@@ -54,6 +56,8 @@ object Check {
   case class TokenGone(token: String) extends Check
   /** The share vault in `box` records `state` in R6 and no longer holds its bond unit. */
   case class VaultState(box: String, state: Int) extends Check
+  /** The bond vault in `box` still sells its loan's collateral (`selling`), or is a plain one that holds the debt. */
+  case class BondVault(box: String, selling: Boolean) extends Check
   /** The bond in `box` holds exactly `amount` of the token in `token`. */
   case class BondHolds(box: String, token: String, amount: Long) extends Check
   /** The historical fill records the actual borrower payment and preserves all non-price terms. */
@@ -114,6 +118,7 @@ case class Step(id: String, track: String, title: String, kind: Kind, command: S
     case Gate.Expired(_, b) => Seq(b)
     case Gate.Unexpired(_, b) => Seq(b)
     case Gate.Recollateralizable(b) => Seq(b)
+    case Gate.Collectable(b) => Seq(b)
     case Gate.Reached(h) => Seq(h)
     case Gate.Before(h) => Seq(h)
     case Gate.QuietBatch(bs) => bs
@@ -121,6 +126,7 @@ case class Step(id: String, track: String, title: String, kind: Kind, command: S
   }) ++ (check match {
     case Check.TokenGone(t) => Seq(t)
     case Check.VaultState(b, _) => Seq(b)
+    case Check.BondVault(b, _) => Seq(b)
     case Check.BondHolds(b, t, _) => Seq(b, t)
     case Check.PricedFill(o, b, p) => Seq(o, b, p)
     case Check.AskPricing(a, _, _) => Seq(a)
@@ -138,12 +144,12 @@ case class Step(id: String, track: String, title: String, kind: Kind, command: S
  *
  *  - A: fixed-maturity issuance at a falling yield; Selective shares sold at a rising yield, repaid and claimed
  *  - B: on-close yield issuance with token collateral, recollateralized after the 60-block wait, repaid from collateral
- *  - C: an oracle-rule bond below its ratio, refused by an offer, liquidated early in a pack with a refund; its Dutch
- *    vault holds less than its floor, so its auction opens and its lot is bought
+ *  - C: an oracle-rule bond below its ratio, refused by an offer, put on sale early in a pack with a refund. Part of its
+ *    collateral is bought; the rest waits until the price is down to 110%, and its Dutch vault auctions that in parts
  *  - D/E: a curve lend offer filling a rising-yield order, buying the unit from a yield ask and guarded yield-priced
- *    Dutch shares; at maturity bond E is split between lender and borrower beside bond D, liquidated early; D's Dutch
+ *    Dutch shares; at maturity bond E is split between lender and borrower. Nobody buys bond D's collateral; its Dutch
  *    vault already holds its floor, so its thin lot goes to an excess auction (state 4)
- *  - H: a bond on the maturity rule whose collateral is bought from its own auction
+ *  - H: a bond on the maturity rule whose collateral is bought in parts, until its sale ends
  *  - V: window orders, where the lender picks the maturity: one filled from the wallet at a chosen maturity, one
  *    matched by a lend offer at zcs1's default maturity; both repaid and claimed
  *  - K: expiry refunds and cancels of orders, offers and asks, and a SigUSD-market order and ask
@@ -204,9 +210,8 @@ object LivePlan extends LiveScript {
     s"""Loans are 0.1 ERG. At most about 3.2 ERG sits in contracts at once, and all of it comes back to this
        |wallet; the cost is the miner fees, about ${transactions + 10} x 0.001 ERG.
        |
-       |Bonds E and H mature $maturityBlocks blocks after the setup. Bond B is recollateralized 60 blocks
-       |after its fill (the contract's wait), so the whole run takes about 70 blocks, roughly 2.5 hours.
-       |`skip B3` finishes about an hour sooner.""".stripMargin
+       |Bonds E and H mature $maturityBlocks blocks after the setup. The sales of bonds C and D wait 92 blocks for their
+       |price to fall to 110%, so the whole run takes about 115 blocks, roughly 4 hours. You can `exit` meanwhile.""".stripMargin
 
   private val Placeholder = """\{([A-Za-z0-9]+)\}""".r
 
@@ -287,11 +292,16 @@ object LivePlan extends LiveScript {
       binds = Seq(out("bondH", 1))),
     refusal("H2x", "H maturity", "Bond H cannot be liquidated before maturity", "liquidate {bondH}",
       "it can be liquidated from then on", after = Seq("H2"), gate = Before("M")),
-    refusal("H3x", "H maturity", "From maturity bond H's collateral is for sale, not free to take", "liquidate {bondH}",
-      "up for sale", after = Seq("H2", "H2x"), gate = Reached("M")),
-    tx("H4", "H maturity", "Buy bond H's collateral at its current price", "buy-lot {bondH}", after = Seq("H3x")),
-    read("H5", "H maturity", "Bond H lists as claimable", "claims", Seq("{orderH}"), after = Seq("H4")),
-    tx("H6", "H maturity", "Claim bond H: 105% of its repayment", "claim {orderH}", after = Seq("H5"),
+    tx("H3", "H maturity", "Put bond H's collateral on sale", "liquidate {bondH}", after = Seq("H2", "H2x"), gate = Reached("M"),
+      binds = Seq(out("saleH", 0)), check = Check.BondVault("saleH", selling = true)),
+    read("H3l", "H maturity", "The sale lists with its price", "sales --mine", Seq("{orderH}", "ends the sale", "you are its borrower"), after = Seq("H3")),
+    refusal("H3x", "H maturity", "Bond H cannot be claimed while its price is above 110%", "claim {orderH}", "is on sale", after = Seq("H3")),
+    tx("H4", "H maturity", "Buy 0.02 ERG worth of it", "buy-lot {orderH} --pay 0.02", after = Seq("H3l", "H3x"),
+      binds = Seq(out("saleH", 0)), check = Check.BondVault("saleH", selling = true)),
+    tx("H4b", "H maturity", "Buy what ends the sale", "buy-lot {orderH}", after = Seq("H4"),
+      binds = Seq(out("saleH", 0)), check = Check.BondVault("saleH", selling = false)),
+    read("H5", "H maturity", "Bond H lists as claimable", "claims", Seq("{orderH}"), after = Seq("H4b")),
+    tx("H6", "H maturity", "Claim bond H: 110% of its repayment", "claim {orderH}", after = Seq("H5"),
       check = Check.TokenGone("orderH")),
     read("E3", "D/E Dutch", "The offer lists with its remaining capital", "offers --mine", Seq("{offer1}"),
       after = Seq("E2")),
@@ -303,7 +313,7 @@ object LivePlan extends LiveScript {
     tx("E6", "D/E Dutch", "The offer buys the unit from the yield ask; the unit comes back to this wallet",
       "match-offer {offer1} --ask {pricedAskE}", after = Seq("E4", "E5"), settled = Seq("E2"),
       binds = Seq(out("offer1", 2))),
-    tx("E7", "D/E Dutch", "Fractionalize bond E's unit into Dutch shares: 300% down to 250% over 20 blocks, held 30",
+    tx("E7", "D/E Dutch", "Fractionalize bond E's unit into Dutch shares: from 300% to 250%, halving every 20 blocks, for 30",
       "fractionalize {orderE} --dutch --auction-opening 300 --auction-floor 250 --auction-length 20 --auction-expiry 30",
       after = Seq("E6"), settled = Seq("E2"), binds = Seq(out("reqE", 0))),
     tx("E8", "D/E Dutch", "Mint the Dutch shares (this wallet as batcher)", "mint-shares {reqE}", after = Seq("E7"),
@@ -314,15 +324,17 @@ object LivePlan extends LiveScript {
     tx("E10", "D/E Dutch", "The offer buys the Dutch shares from the ask", "match-offer {offer1} --ask {askE}",
       after = Seq("E9", "E6"), settled = Seq("E7"), binds = Seq(out("offer1", 2))),
     tx("E11", "D/E Dutch", "Cancel what is left of the offer", "cancel-offer {offer1}", after = Seq("E10")),
-    tx("DE1", "D/E Dutch", "Liquidate bond D by the oracle and matured bond E together", "liquidate {bondD} {bondE}",
-      after = Seq("D2", "E10"), gate = Reached("M")),
+    tx("D9", "D/E Dutch", "Put bond D's collateral on sale by the oracle", "liquidate {bondD}", after = Seq("D2"),
+      binds = Seq(out("saleD", 0)), check = Check.BondVault("saleD", selling = true)),
+    tx("E13", "D/E Dutch", "Liquidate matured bond E: its ERG covers the debt, so it is divided at once", "liquidate {bondE}",
+      after = Seq("E10"), gate = Reached("M"), binds = Seq(out("saleE", 0)), check = Check.BondVault("saleE", selling = false)),
     tx("D3", "D/E Dutch", "Fractionalize bond D's unit into Dutch shares: 20% down to 10%, under the ERG it holds",
       "fractionalize {orderD} --dutch --auction-opening 20 --auction-floor 10 --auction-length 30 --auction-expiry 30",
       settled = Seq("D2"), binds = Seq(out("reqD", 0))),
     tx("D4", "D/E Dutch", "Mint bond D's Dutch shares (this wallet as batcher)", "mint-shares {reqD}", after = Seq("D3"),
       binds = Seq(out("vaultD", 1))),
-    tx("D5", "D/E Dutch", "Pull liquidated bond D: the floor is already held, so an excess auction opens (state 4)",
-      "pull {vaultD}", after = Seq("DE1", "D4"), binds = Seq(out("vaultD", 0)), check = Check.VaultState("vaultD", 4)),
+    tx("D5", "D/E Dutch", "Pull bond D once its sale is down to 110%: the floor is already held, so an excess auction opens (state 4)",
+      "pull {vaultD}", after = Seq("D9", "D4"), gate = Collectable("saleD"), binds = Seq(out("vaultD", 0)), check = Check.VaultState("vaultD", 4)),
     read("D6", "D/E Dutch", "The excess auction lists with its falling price", "shares --mine", Seq("EXCESS AUCTION OPEN"),
       after = Seq("D5")),
     refusal("D6x", "D/E Dutch", "Claims wait for the excess auction's end", s"claim-shares {reqD} --amount ${10 * SharePct}",
@@ -332,7 +344,7 @@ object LivePlan extends LiveScript {
     tx("D8", "D/E Dutch", "Final claim on bond D's Dutch shares", "claim-shares {reqD}", after = Seq("D7"),
       check = Check.TokenGone("reqD")),
     tx("E12", "D/E Dutch", "Pull bond E's liquidation into the Dutch vault: all ERG, so nothing is auctioned",
-      "pull {vaultE}", after = Seq("DE1", "E8"), binds = Seq(out("vaultE", 0)), check = Check.VaultState("vaultE", 2)),
+      "pull {vaultE}", after = Seq("E13", "E8"), binds = Seq(out("vaultE", 0)), check = Check.VaultState("vaultE", 2)),
     tx("E15", "D/E Dutch", "Claim 30% of the Dutch shares", s"claim-shares {reqE} --amount ${30 * SharePct}",
       after = Seq("E12", "E10"), binds = Seq(out("vaultE", 1))),
     tx("E16", "D/E Dutch", "Final claim on the Dutch shares", "claim-shares {reqE}", after = Seq("E15"),
@@ -349,7 +361,7 @@ object LivePlan extends LiveScript {
       binds = Seq(out("bondA", 1), out("principalA", 2)), check = Check.PricedFill("orderA", "bondA", "principalA")),
     refusal("A2x", "A shares", "Bond A cannot be claimed before it settles", "claim {orderA}",
       "has not been repaid or liquidated yet", after = Seq("A2")),
-    tx("A3", "A shares", "Fractionalize bond A's unit into 100 Selective shares (zcs1)", "fractionalize {orderA} --auction-opening 150 --auction-floor 80",
+    tx("A3", "A shares", "Fractionalize bond A's unit into 100 Selective shares (zcs1)", "fractionalize {orderA}",
       settled = Seq("A2"), binds = Seq(out("reqA", 0))),
     read("A4", "A shares", "The share request lists", "shares --mine", Seq("{reqA}"), after = Seq("A3")),
     tx("A5", "A shares", "Mint bond A's shares (this wallet as batcher)", "mint-shares {reqA}", after = Seq("A3", "A4"),
@@ -392,11 +404,11 @@ object LivePlan extends LiveScript {
       "fill-order {orderC} --allow-liquidatable",
       after = Seq("C1x"), binds = Seq(out("bondC", 1))),
     read("C3", "C oracle", "Bond C lists as liquidatable", "bonds --liquidatable", Seq("{bondC}"), after = Seq("C2")),
-    tx("C4", "C oracle", "Fractionalize bond C's unit", "fractionalize {orderC} --auction-opening 150 --auction-floor 80", settled = Seq("C2"),
+    tx("C4", "C oracle", "Fractionalize bond C's unit", "fractionalize {orderC}", settled = Seq("C2"),
       binds = Seq(out("reqC", 0))),
     tx("C5", "C oracle", "Cancel the share request: the unit comes back", "cancel-share-request {reqC}",
       after = Seq("C4")),
-    tx("C9", "C oracle", "Fractionalize it again, into Dutch shares: 300% down to 250% over 20 blocks, held 30",
+    tx("C9", "C oracle", "Fractionalize it again, into Dutch shares: from 300% to 250%, halving every 20 blocks, for 30",
       "fractionalize {orderC} --dutch --auction-opening 300 --auction-floor 250 --auction-length 20 --auction-expiry 30",
       settled = Seq("C5"), binds = Seq(out("dutchC", 0))),
     tx("C10", "C oracle", "Mint bond C's Dutch shares (this wallet as batcher)", "mint-shares {dutchC}", after = Seq("C9"),
@@ -497,13 +509,20 @@ object LivePlan extends LiveScript {
       "wrap {token} --amount 1 --refresh-reserve 0", after = Seq("S1"), binds = Seq(out("wrapReq2", 0))),
     tx("W6", "W wraps", "Cancel the wrap request", "cancel-wrap {wrapReq2}", after = Seq("W5")),
 
-    tx("C6", "C oracle", "One transaction: liquidate bond C by the oracle and refund expired order K2",
-      "pack {bondC} {orderK2}", after = Seq("C2", "C3", "K2"), gate = Expired(BoxKind.Order, "orderK2")),
-    tx("C11", "C oracle", "Pull bond C's collateral into the Dutch vault: the auction opens",
-      "pull {vaultC}", after = Seq("C6", "C10"), binds = Seq(out("vaultC", 0)), check = Check.VaultState("vaultC", 1)),
+    tx("C6", "C oracle", "One transaction: put bond C's collateral on sale by the oracle and refund expired order K2",
+      "pack {bondC} {orderK2}", after = Seq("C2", "C3", "K2"), gate = Expired(BoxKind.Order, "orderK2"),
+      binds = Seq(out("saleC", 0)), check = Check.BondVault("saleC", selling = true)),
+    tx("C7", "C oracle", "Buy a twentieth of bond C's collateral from its sale", "buy-lot {orderC} --percent 5", after = Seq("C6"),
+      binds = Seq(out("saleC", 0)), check = Check.BondVault("saleC", selling = true)),
+    refusal("C8x", "C oracle", "The share vault cannot pull bond C while its price is above 110%", "pull {vaultC}", "is on sale",
+      after = Seq("C7", "C10")),
+    tx("C11", "C oracle", "Pull bond C once its sale is down to 110%: the Dutch vault's auction opens",
+      "pull {vaultC}", after = Seq("C7", "C10", "C8x"), gate = Collectable("saleC"), binds = Seq(out("vaultC", 0)), check = Check.VaultState("vaultC", 1)),
     read("C12", "C oracle", "The open auction lists with its price", "shares --mine", Seq("AUCTION OPEN"), after = Seq("C11")),
-    tx("C13", "C oracle", "Buy the auction's lot (the test tokens) at its current price", "buy-lot {vaultC}",
-      after = Seq("C11", "C12"), binds = Seq(out("vaultC", 0)), check = Check.VaultState("vaultC", 2)),
+    tx("C12b", "C oracle", "Buy 40% of the auction's lot", "buy-lot {dutchC} --percent 40", after = Seq("C11", "C12"),
+      binds = Seq(out("vaultC", 0)), check = Check.VaultState("vaultC", 1)),
+    tx("C13", "C oracle", "Buy the rest of the lot at its current price", "buy-lot {dutchC}",
+      after = Seq("C12b"), binds = Seq(out("vaultC", 0)), check = Check.VaultState("vaultC", 2)),
     tx("C14", "C oracle", "Final claim on bond C's Dutch shares", "claim-shares {dutchC}", after = Seq("C13"),
       check = Check.TokenGone("dutchC")),
 
@@ -512,7 +531,7 @@ object LivePlan extends LiveScript {
       s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.25 $oracleOrder --duration 60 --expires-in 300 --yield 50000",
       after = Seq("S1"), binds = Seq(out("orderG", 0))),
     tx("O3", "G batch", "Lend offer of 0.3 ERG that delivers each bond unit into shares (batcher fee 0.006)",
-      s"create-offer --capital 0.3 $offerTerms --batcher-fee 0.006 --deliver-shares --auction-opening 150 --auction-floor 80", after = Seq("S1"),
+      s"create-offer --capital 0.3 $offerTerms --batcher-fee 0.006 --deliver-shares", after = Seq("S1"),
       binds = Seq(out("offer3", 0))),
     read("G2", "G batch", "The batch scan finds the match of order G with the share-delivering offer, and nothing else",
       "batch", Seq("{orderG}", "{offer3}"), after = Seq("G1", "O3"), gate = QuietBatch(Seq("offer3", "orderG"))),
@@ -560,9 +579,9 @@ object LivePlan extends LiveScript {
       "so its principal falls while it waits. The rate is huge because the loan lasts about 40 blocks; it leaves room " +
       "for the offer's fee. A fill guard protects its collateral."),
     "D1" -> ("An order backed by 0.1 ERG and 500 test tokens against 0.11 ERG, about 91% at the oracle, which gives the " +
-      "tokens no value. Liquidated early, its collateral covers less than 105%, so the lender gets all of it."),
+      "tokens no value. It goes on sale early and nobody buys, so the lender's side gets all of it."),
     "H1" -> ("A plain order repaid at height M, under the maturity rule. Its 0.05 ERG cannot pay the 0.11 back, so the " +
-      "collateral must be sold after a default. The borrower asks for the auction to open at 400%, not the least, 300%."),
+      "collateral must be sold after a default. The borrower asks for the sale to start at 400%, not the least, 300%."),
     "C1" -> ("An order backed by 0.1 ERG and 500 test tokens against 0.12 ERG, about 83%, well under its 150% oracle " +
       "ratio. It exists to be refused by an offer, then filled by hand and liquidated early: it leaves out the fill " +
       "guard, and --allow-liquidatable lets the CLI post it."),
@@ -575,9 +594,15 @@ object LivePlan extends LiveScript {
     "H2" -> "This wallet fills order H itself.",
     "H2x" -> ("Tries to liquidate bond H before its maturity, which the CLI must refuse. Shows a maturity-rule bond " +
       "is safe from liquidation until its maturity height."),
-    "H3x" -> ("Tries to take bond H's collateral for the lender at maturity, which the CLI must refuse: a buyer has 1,440 " +
-      "blocks to pay for it first."),
-    "H4" -> ("Buys bond H's collateral, near 400% of the repayment and falling. The vault gets 105%, and the rest goes back " +
+    "H3" -> ("From height M anyone may start the sale, for the bond's fee reserve. All the collateral moves into the lender's " +
+      "vault, which sells it by the rule the bond named. The check reads that rule in the vault."),
+    "H3l" -> ("Lists what is on sale: the price of all of it, what ends the sale, what is raised, and when the price reaches " +
+      "110%. The borrower sees that they can buy everything back."),
+    "H3x" -> ("Tries to claim bond H while its price is still above 110%, which the CLI must refuse: buyers go first, and the " +
+      "borrower gets what they leave."),
+    "H4" -> ("Buys as much of bond H's collateral as 0.02 ERG pays for, near 400% of the repayment for all of it. The vault keeps " +
+      "the money and goes on selling the rest."),
+    "H4b" -> ("Pays exactly what is missing to 110% and takes that share. The vault turns plain, and what was not sold goes back " +
       "to the borrower, who is this wallet, in the same transaction."),
     "H5" -> "Lists bond H as claimable after the sale.",
     "H6" -> "Claims bond H with its unit: the lender is paid in ERG, not in test tokens, and all three bond units burn.",
@@ -588,8 +613,8 @@ object LivePlan extends LiveScript {
     "E6" -> ("The O1 offer buys bond E's unit from the yield ask; the unit returns to this wallet, which owns both. " +
       "Shows an offer buying an existing bond: the origin check that proves the bond genuine, and the ask's pricing " +
       "expression running on chain."),
-    "E7" -> ("Puts bond E's unit into a Dutch mint request: after a liquidation its collateral is auctioned from 300% " +
-      "down to 250% of the repayment over 20 blocks, held until 30. Dutch, not Selective: 1,000 test tokens would split " +
+    "E7" -> ("Puts bond E's unit into a Dutch mint request: what the loan's own sale leaves is auctioned from 300% " +
+      "down to 250% of the repayment, until block 30. Dutch, not Selective: 1,000 test tokens would split " +
       "pro rata. Bond E's own ERG covers its debt, so its vault will have nothing to auction. Bond C's will."),
     "E8" -> ("Mints the Dutch shares, with this wallet as the batcher keeping the mint fee. The owner gets 100 shares, " +
       "and the share vault locks the bond unit."),
@@ -599,16 +624,18 @@ object LivePlan extends LiveScript {
       "auction terms against the floor and expiry it accepts."),
     "E11" -> ("Cancels what is left of the O1 offer, returning its capital. Shows the owner can withdraw an offer " +
       "at any time."),
-    "DE1" -> ("Waits for height M, then settles both bonds in one transaction. Bond D, below its ratio, goes whole to its " +
-      "lender. Bond E matured holding enough ERG, so its lender gets 105% and its borrower the other ERG and the tokens."),
+    "D9" -> ("Bond D started below its ratio, so anyone may put its collateral on sale at once. It holds a token the oracle cannot " +
+      "price, so the sale starts at 300%. Nobody buys, and in 92 blocks the price is down to 110%."),
+    "E13" -> ("Waits for height M. Bond E matured holding enough ERG, so no sale is needed: its lender gets 110% and its " +
+      "borrower the other ERG and the tokens, in one transaction."),
     "D3" -> ("Puts bond D's unit into a Dutch mint request whose floor, 10% of the repayment, is far under the 0.1 ERG " +
-      "the bond holds. After the liquidation the floor is already held, so the thin test tokens go to an excess auction."),
+      "the bond holds. After its sale the floor is already held, so the thin test tokens go to an excess auction."),
     "D4" -> "Mints bond D's Dutch shares, with this wallet as the batcher keeping the mint fee.",
-    "D5" -> ("Pulls liquidated bond D into its Dutch vault. The vault holds the floor, and the test tokens are thin, so " +
-      "it opens an excess auction (state 4), falling from 20% of the repayment to nothing over 30 blocks."),
+    "D5" -> ("Pulls bond D into its Dutch vault once nobody bought it down to 110%. The vault holds the floor in ERG, and the " +
+      "tokens count as thin, so an excess auction opens (state 4) from 20% of the repayment, for 30 blocks."),
     "D6" -> "Lists the vault with its excess auction open and the current price.",
     "D6x" -> ("Tries a partial claim during the excess auction, which the CLI must refuse: claims wait until the " +
-      "auction is sold or its price reaches zero, so no holder takes a thin item in kind early."),
+      "lot is sold or the auction ends, so no holder takes a thin item in kind early."),
     "D7" -> ("Buys the excess auction's lot at its falling price, paying ERG into the vault. Shows thin collateral " +
       "sold for ERG even when the floor is already held, rather than paid out in kind."),
     "D8" -> "Claims with every share, taking the vault's ERG and closing it.",
@@ -670,16 +697,21 @@ object LivePlan extends LiveScript {
     "C4" -> "Puts bond C's unit into a share mint request. It is never minted: C5 takes it back.",
     "C5" -> ("Cancels the share request, returning the unit. Shows the owner can take a unit back out of a request " +
       "nobody has minted yet."),
-    "C6" -> ("One transaction liquidates bond C by the oracle rule and refunds expired order K2. Shows unrelated work " +
-      "packed together for one miner fee, as a batcher would."),
-    "C9" -> ("Puts the unit into a Dutch mint request: after a liquidation the collateral is auctioned from 300% down to " +
-      "250% of the repayment over 20 blocks, held until 30. The bond holds less ERG than that, so an auction will open."),
+    "C6" -> ("One transaction puts bond C's collateral on sale by the oracle rule and refunds expired order K2. Shows unrelated " +
+      "work packed together for one miner fee, as a batcher would."),
+    "C7" -> ("Buys 5% of what bond C has on sale. The price of a part is that part of the whole price, so a small buyer pays " +
+      "no more than a large one. The rest finds no buyer."),
+    "C8x" -> ("Tries to pull bond C into the share vault while buyers still have their turn, which the CLI must refuse. The bond " +
+      "vault lets its units burn only once the price is down to 110%."),
+    "C9" -> ("Puts the unit into a Dutch mint request: what the loan's own sale leaves is auctioned from 300% down to " +
+      "250% of the repayment, until block 30. The bond holds less ERG than that, so an auction will open."),
     "C10" -> "Mints bond C's Dutch shares, with this wallet as the batcher keeping the mint fee.",
-    "C11" -> ("Pulls bond C's collateral into its Dutch share vault; anyone can, for the pull fee. The vault holds less " +
-      "ERG than the auction floor, so the auction of the test tokens opens."),
+    "C11" -> ("About 92 blocks after C6 the price is down to 110%, and anyone can pull what was raised and what is left into the " +
+      "share vault, for the pull fee. It holds less ERG than its floor, so its own auction opens."),
     "C12" -> "Lists the share vault with its auction open and the current price. Shows the falling price as readers see it.",
-    "C13" -> ("Buys the auction's lot, the test tokens, by topping the vault's ERG up to the current target. Shows " +
-      "anyone can buy a lot, and since the price only falls, a purchase priced now stays valid."),
+    "C12b" -> "Buys 40% of the test tokens in the auction, for 40% of its price. Shows that the vault counts what is left and goes on.",
+    "C13" -> ("Buys the rest of the test tokens. Shows anyone can buy, and since the price only falls, a purchase priced " +
+      "now stays valid while the vault does not move."),
     "C14" -> "Claims with every share, burning them and the vault's reserve, and closes the vault.",
 
     // K: expiries and cancels

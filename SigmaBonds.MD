@@ -999,5 +999,5 @@ liquidate their own SigUSD loan early and pay in ERG with SigUSD counted as $1, 
 | `Series_BondSlot`, `Series_AuctionSettlement` | The same for a pool. It keeps all it raises: the borrower was paid in the loan's own sale |
 | `Series_PoolMint`, `Series_UnitClaim` | A pool's own part takes at most 180 blocks, so a default takes under 12 hours in all |
 
-The vault's hash is in the bond, and the bond's in most others, so nearly every pin moved. Checked offline only. `StandardProtocol.liquidationOf` and the CLI commands
-built on it still describe the old rules.
+The vault's hash is in the bond, and the bond's in most others, so nearly every pin moved. Checked offline only. The CLI follows
+the new rules since the same day: `liquidate`, `sales`, `buy-lot` and `buy-slot` ([off-chain rules](docs/ZC_STANDARD_OFFCHAIN.md#liquidating)).

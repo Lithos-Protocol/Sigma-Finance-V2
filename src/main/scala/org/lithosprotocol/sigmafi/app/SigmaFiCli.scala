@@ -55,7 +55,8 @@ object SigmaFiCli {
       |  info                               heights, pinned contract addresses and hashes, your wallet address
       |  orders [--mine]                    open borrow orders, every market
       |  bonds [--mine] [--liquidatable]    live bonds, with oracle ratios and whether each asset is genuine
-      |  claims                             bond assets in your wallet whose bond has paid the vault
+      |  claims                             bond assets in your wallet whose bond is repaid or liquidated
+      |  sales [--mine]                     collateral of unpaid loans on sale now, and what it costs
       |
       |  Borrower:
       |  create-order --principal <amount> --repayment <amount> --collateral-erg <ERG>
@@ -74,11 +75,14 @@ object SigmaFiCli {
       |      --exact-maturity keep the height. --duration makes an on-close order: the bond matures that many
       |      blocks after the fill. --liquidation oracle liquidates below --ratio (e.g. 150) of the repayment
       |      at a USD oracle price at most --oracle-age blocks old (default 60), as well as at maturity.
-      |      After a default the lender is owed the repayment and 5%. An early liquidation splits the
-      |      collateral at the oracle price and returns the rest to you. From maturity the collateral is
-      |      sold for --auction-opening (default 300, at most 1000) percent of the repayment, falling to 105%
-      |      over 1440 blocks, and you get what the sale brings above that. Unsold, the lender gets it all.
-      |      When today's DEX pools would not buy it at 105%: This collateral may not sell at auction
+      |      The ratio may be at most 500.
+      |      If you do not repay, your collateral is sold in parts until 110% of the repayment is raised for the
+      |      lender. You get back the rest. The price of all of it halves every 60 blocks, about 2 hours. At
+      |      maturity it starts at --auction-opening percent of the repayment, 300 to 600. The default is twice
+      |      what the collateral is worth, between those, or 300 where no oracle can tell. Under the ratio it
+      |      starts at 1.2 times that. Once the price is down to 110%, the lender may also take what is raised
+      |      and all that is left. There is no grace period after maturity.
+      |      When today's DEX pools would not pay 110% for it: This collateral may not sell at auction
       |      (fill-order and buy say so too)
       |      An oracle order carries a fill guard: its contract refuses any fill that leaves the collateral
       |      under --fill-ratio of the repayment (default: --ratio) at a fresh oracle price, so it cannot be
@@ -114,11 +118,21 @@ object SigmaFiCli {
       |      A fill that would start a bond under its own oracle ratio is refused unless --allow-liquidatable.
       |      --maturity picks a window order's maturity (default: the earliest grid height in its window, else
       |      its shortest).
-      |  claim <bond asset id>               collect a repaid or liquidated bond from the vault
+      |  claim <bond asset id>               collect a repaid or liquidated bond from the vault. While its
+      |                                     collateral is on sale that waits until 110% is raised, or the price
+      |                                     is down to it: you then take what is raised and all that is left
       |
       |  Anyone:
-      |  liquidate <bond box id> [...]       keeps each bond's fee reserve; a matured bond whose collateral is for
-      |                                     sale waits for a buyer first (buy-lot), 1440 blocks at most
+      |  liquidate <bond box id> [...]       put unpaid loans' collateral on sale; keeps each bond's fee reserve.
+      |                                     Collateral that already holds 110% in the loan's currency is divided
+      |                                     at once instead
+      |  buy-lot <id> [--percent <n> | --pay <amount> | --all]
+      |      buy collateral on sale at its price now. <id> is the bond's asset or the shares' token, which stay
+      |      the same, or a vault box. From a loan's sale it buys what ends the sale: you pay what is missing to
+      |      110% and take that share, and the borrower gets the rest. The borrower buys everything back that way.
+      |      From a share vault's auction it buys all that is left. --percent takes that share of what is left,
+      |      --pay as much as the amount buys, and --all everything. At least 0.01% of the lot at a time. What
+      |      cannot be divided, such as an NFT, comes only with everything left
       |  refund-order <order box id>        return an expired order to its borrower; keeps its expiry fee
       |  pack <box id> [...]                refund expired orders, offers, asks and lots, liquidate bonds, and
       |                                     refresh old bonds and vaults, any mix, in one transaction with one
@@ -128,30 +142,30 @@ object SigmaFiCli {
       |                                     0.01 ERG of each. A wrap vault is refreshed on its own. A bond is not
       |                                     refreshed in the 720 blocks before its maturity.
       |
-      |  Shares (Selective or Dutch: a liquidated bond's collateral is auctioned for its repayment asset):
+      |  Shares (Selective or Dutch: collateral a loan's own sale left is auctioned for its repayment asset):
       |  shares [--mine]                    share requests and vaults, with any open auction's price
       |  fractionalize <bond asset id> [--shares <N>] [--share-name <s>] [--share-description <s>]
-      |               --auction-opening <percent> --auction-floor <percent> [--auction-length <blocks>]
+      |               [--auction-opening <percent>] [--auction-floor <percent>] [--auction-length <blocks>]
       |               [--auction-expiry <blocks>] [--decimals <d>] [--pull-fee <ERG>] [--mint-fee <ERG>]
       |               [--vault selective|dutch | --dutch]
       |      deposits a bond unit you hold; any batcher mints the shares to you. Fees default to 0.005 ERG.
-      |      --vault selective (the default) auctions a liquidated bond's collateral only if some item holds
-      |      fewer than 100 raw units (an NFT, or a token too thin to split); otherwise holders are paid in kind.
-      |      --vault dutch always auctions it, unless it is all in the repayment asset, with at most 0.01 ERG
-      |      beside a token loan's own token. The auction falls from --auction-opening to --auction-floor
-      |      percent of the repayment (both yours to choose) over --auction-length blocks (default 720), then
-      |      holds at the floor until --auction-expiry blocks after it opened (default 2160); only then can
-      |      holders take an unsold lot in kind. If the vault already holds the floor, a thin lot is sold in an
-      |      excess auction instead, falling from --auction-opening to nothing over --auction-length blocks,
-      |      after which holders take it in kind. Lend offers buy only Selective and Dutch shares.
+      |      An unpaid loan's own sale comes first. When it raises 110%, holders share that. When its price is
+      |      down to 110% with collateral left, the vault can be pulled, and holders may get part cash and part
+      |      collateral: --vault selective (the default) auctions what is left only if some item holds fewer
+      |      than 100 raw units (an NFT, or a token too thin to split). --vault dutch always auctions it, unless
+      |      it is only 0.01 ERG or less beside a token loan's own token.
+      |      The auction starts at --auction-opening percent of the repayment (default 110), less the cash already
+      |      held, halves every --auction-length blocks (default 60) down to --auction-floor (default 80), and
+      |      sells in parts. From --auction-expiry blocks after it opened (default 180) holders can take the rest
+      |      in kind. If the vault already holds the floor in cash, only the thin items are sold, together, from
+      |      --auction-opening with no floor. Lend offers buy only Selective and Dutch shares.
       |      With either vault: Auctions on token loans may not clear effectively
       |      zcs1 defaults: 100000000 shares with 6 decimals (1.000000 = 1% of the bond), the name ZC Bond Shares
       |      and a description built from the bond. Overriding any of them is nonstandard.
       |  mint-shares <request box id>       anyone: mint a request's shares; keeps the mint fee
       |  cancel-share-request <request box id>
-      |  pull <share vault box id>          anyone: pull a settled bond into its share vault; keeps the pull fee
-      |  buy-lot <Dutch vault or bond box id>  anyone: buy an open auction's lot, or a matured bond's
-      |                                     collateral, at its current price
+      |  pull <share vault box id>          anyone: pull a settled bond into its share vault; keeps the pull fee.
+      |                                     buy-lot buys from the auction this may open
       |  claim-shares <share id> [--amount <n>]   all outstanding shares make a final claim
       |
       |  Lots (sell a basket of tokens, and for a token market ERG too, in one Dutch auction):
@@ -209,8 +223,8 @@ object SigmaFiCli {
       |      It also buys units of series pools, by the same yield, term and collateral terms applied to every loan it
       |      counts, unless --no-pooled-units. They come to this wallet, and you redeem them yourself.
       |      A series whose collateral floor, oracle age or reserve is under the offer's is refused, and so is one whose
-      |      auction opens under 105%, holds under 80% or for under 720 blocks, or falls or falls back in under 360, or that
-      |      lends on prices over 720 blocks old. One that renews must fit another cycle in --max-blocks.
+      |      auction opens at anything but 110%, holds under 80%, halves in under 60 blocks, or keeps under 90 blocks for its
+      |      floor or its fallback, or that lends on prices over 720 blocks old. One that renews must fit another cycle in --max-blocks.
       |      Token rewards are proportional to original capital: --batcher-budget defaults to 0.2 ERG at
       |      the default 1% --min-fill-percent. --fees also funds box/reserve costs and the expiry refund.
       |  cancel-offer <offer box id>
@@ -458,12 +472,12 @@ case class Args(command: Option[String], positional: Seq[String], options: Map[S
 object Args {
   val Flags: Set[String] = Set("send", "mine", "liquidatable", "help", "old", "from-collateral", "dutch", "run",
     "deliver-shares", "exact-maturity", "mempool", "allow-liquidatable", "no-fill-guard",
-    "queue", "protected", "early", "allow-unswept", "gift", "refill", "no-pooled-units")
+    "all", "queue", "protected", "early", "allow-unswept", "gift", "refill", "no-pooled-units")
   val SessionOptions: Set[String] = Set("node", "api-key", "wallet-pass", "address", "fee")
   val Options: Set[String] = SessionOptions ++ Set(
     "principal", "principal-token", "repayment", "collateral-erg", "collateral-token", "batching-fee",
     "liquidation", "maturity", "term", "duration", "window", "refresh-reserve",
-    "market", "ratio", "oracle-age", "fill-ratio", "min-cover", "expires-in", "expiry-fee", "fee-reserve", "add-erg", "add-token",
+    "market", "ratio", "oracle-age", "fill-ratio", "min-cover", "expires-in", "percent", "pay", "expiry-fee", "fee-reserve", "add-erg", "add-token",
     "shares", "share-name", "share-description", "decimals", "pull-fee", "mint-fee",
     "vault", "auction-opening", "auction-floor", "auction-length", "auction-expiry", "amount",
     "price", "min-fill", "refund-fee", "end-yield", "end-height", "end-in",

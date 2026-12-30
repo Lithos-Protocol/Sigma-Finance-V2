@@ -25,7 +25,7 @@ class LitLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
 
   property("the plan is well formed: known steps, no unordered rebinding, every variable found, every step explained") {
     plan.map(_.id).distinct.size shouldBe plan.size
-    script.setupVars.toSet shouldBe Set("token", "T0", "M", "W")
+    script.setupVars.toSet shouldBe Set("token", "T0", "M")
     script.minimumToken.get._1 shouldBe Market.Lit
     plan.foreach { s =>
       withClue(s"${s.id}: ") {
@@ -43,9 +43,9 @@ class LitLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
         if (s.command.startsWith("fractionalize")) s.settled should not be empty
       }
     }
-    // Only the end of track D, and the closing listings, wait two days.
-    plan.filter(s => !s.last && (s.gate == Gate.Reached("W") || closures(s.id).exists(d => byId(d).gate == Gate.Reached("W")))).map(_.track).distinct shouldBe
-      Seq("D vault auction")
+    // Only the end of track D, and the closing listings, wait for a price to fall.
+    def waits(s: Step) = s.gate.isInstanceOf[Gate.Collectable]
+    plan.filter(s => !s.last && (waits(s) || closures(s.id).exists(d => waits(byId(d))))).map(_.track).distinct shouldBe Seq("D vault auction")
   }
 
   for (reversed <- Seq(false, true)) property("every step runs: signed, checked, refused or listed as planned, and nothing is left at the end" +
@@ -69,14 +69,15 @@ class LitLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       def open(s: Step): Boolean = s.gate match {
         case Gate.Reached(h) => w.now >= heights(h)
         case Gate.Before(h) => w.now < heights(h)
+        case Gate.Collectable(b) => protocol.asSettlement(NodeJson.box(node.boxById(state.vars(b)).get)).get.collectable(w.now)
         case Gate.Open => true
         case other => fail(s"${s.id} uses a gate this spec does not model: $other")
       }
       while (done.size < plan.size) {
         order.find(s => !done(s.id) && deps(s).forall(done.contains) && open(s)) match {
           case None =>
-            w.now should be < heights("W") + 100
-            w.at(if (w.now > heights("M")) heights("W") else w.now + 1)
+            w.now should be < heights("M") + 200
+            w.at(w.now + 1)
           case Some(s) => withClue(s"${s.id} at ${w.now}, M ${heights("M")}: ") {
             val line = LivePlan.fill(s.command, state.vars).right.get
             val expect = s.expect.map(LivePlan.fill(_, state.vars).right.get)
@@ -100,7 +101,8 @@ class LitLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       info(s"$fees transactions, cost ${Fmt.erg(before - w.nano(p))}; at most ${Fmt.erg(locked)} and ${Units.amount(lockedLit, Market.Lit)} out at once")
       // What the briefing tells the person before the first transaction.
       locked should be <= erg("0.3")
-      lockedLit should be <= Units.parse("3.2", Market.Lit, "")
+      lockedLit should be <= Units.parse("3.3", Market.Lit, "")
+      lockedLit should be <= script.minimumToken.get._2
       (before - w.nano(p)) should be <= fees * 1000000L + 1000000L
     }
   }

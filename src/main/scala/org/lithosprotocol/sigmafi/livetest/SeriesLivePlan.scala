@@ -17,11 +17,15 @@ import org.lithosprotocol.sigmafi.standard.Market
  *  - C: a series its only holder closes before maturity
  *  - N (with `--renew`): a series that opens its withdrawal window, starts a second cycle and takes a deposit in it, about
  *    three days in all
- *  - U (with `--sigusd`): a SigUSD series,  one loan repaid and one liquidated, both on SigUSD collateral;
+ *  - U (with `--sigusd`): a SigUSD series, one loan repaid and one liquidated, both on SigUSD collateral;
  *    and the ERG its loans use up bought back
+ *  - D (with `--sigusd`): an ERG series whose loan on SigUSD defaults. Little of it is bought, so once the price is down to
+ *    110%, about three hours after M, the series sells the rest itself, in parts
+ *  - S (with `--sigusd`): two SigUSD loans of this wallet's own, one put on sale early by the oracle and one at maturity,
+ *    each bought in parts for SigUSD
  *
- * What it cannot show live: filling a protected order (a Lithos miner's chain, not a wallet's), a liquidation the
- * oracle forces before maturity (the price would have to move), a slot's auction (a bond offers its collateral for two days first), and the two-year refresh, which is only refused.
+ * What it cannot show live: filling a protected order (a Lithos miner's chain, not a wallet's), and the two-year refresh, which
+ * is only refused. Without `--sigusd` no slot auctions anything, since an ERG series takes nothing else as collateral.
  *
  * The setup binds `token`, `T0`, `L` (the first lending height of Q), `K` (the deposit cutoff) and `M` (every
  * series' maturity). The mint needs K at least 30 blocks before M, and pools stop lending 30 blocks before M, so everything
@@ -37,21 +41,24 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
   val defaultMaturityBlocks = 75
   val leastMaturityBlocks = 60
   val splitBoxes = 8
-  val minimumBalance = "5"
+  val minimumBalance: String = if (sigUsd) "6" else "5"
   override val minimumToken: Option[(Market, Long)] = if (sigUsd) Some(Market.SigUsd -> 2500L) else None
   def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)] = Seq("T0" -> setup, "L" -> (setup + LendWait),
     "K" -> (setup + maturityBlocks - CutoffGap), "M" -> (setup + maturityBlocks)) ++
     (if (renew) Seq("NK" -> (setup + RenewLife - RenewGap), "NM" -> (setup + RenewLife), "NE" -> (setup + RenewLife + RenewWindow + RenewSlack)) else Nil)
   def briefing(transactions: Int, maturityBlocks: Int): String =
-    s"""Loans are 0.1 ERG${if (sigUsd) " and 1 SigUSD" else ""}. At most about ${if (sigUsd) "4.5 ERG and 18 SigUSD" else "4.2 ERG"} sits in contracts at once, and
+    s"""Loans are 0.1 ERG${if (sigUsd) " and 1 SigUSD" else ""}. At most about ${if (sigUsd) "5 ERG and 21 SigUSD" else "4.2 ERG"} sits in contracts at once, and
        |all of it comes back to this wallet; the cost is the miner fees, about ${transactions + 5} x 0.001 ERG.
        |
        |The series mature $maturityBlocks blocks after the setup and close about 15 blocks later: roughly
        |${((maturityBlocks + 15) * 2 + 30) / 60} hours. Keep it running (`auto`) for the first hour: loans and deposits must land before the
        |cutoff, ${maturityBlocks - CutoffGap} blocks after the setup. Later steps can wait as long as you like.""".stripMargin +
+      (if (!sigUsd) "" else s"""
+       |
+       |Track D goes on for about 3 more hours, until the price of its loan's collateral is down to 110%.""".stripMargin) +
       (if (!renew) "" else s"""
        |
-       |Track N takes about three days: its series matures $RenewLife blocks after the setup, and its withdrawal window then stays
+       |Track N takes about two and a half days: its series matures $RenewLife blocks after the setup, and its withdrawal window then stays
        |open for $RenewWindow more. You can `exit` in between and start again to finish.""".stripMargin)
 
   private def tx(id: String, track: String, title: String, command: String, about: String, after: Seq[String] = Nil,
@@ -70,6 +77,8 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
   private val P = "P series"
   private val Q = "Q opening window"
   private val U = "U SigUSD"
+  private val D = "D series auction"
+  private val S = "S SigUSD sales"
 
   private val basics = Seq(
     read("R1", "basics", "Pinned series contracts, network and wallet", "info",
@@ -80,9 +89,9 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
 
   private val series = Seq(
     tx("P1", P, "Post series P: 0.8 ERG, matures at M, deposits stop at K",
-      s"create-series --capital 0.8 $Terms --auction-opening 300 --auction-floor 200",
-      "Posts a mint request holding the seed and the whole supply of the slot token. A default auction falls from 300% to 200% " +
-        "of the repayment in 10 blocks; real series run far slower.",
+      s"create-series --capital 0.8 $Terms",
+      "Posts a mint request holding the seed and the whole supply of the slot token. What a defaulted loan's own sale leaves would be " +
+        "auctioned from 110% to 80% of the repayment, the default.",
       after = Seq("S1"), binds = Seq(out("seriesP", 0))),
     read("P1l", P, "The request lists", "series --mine", "Shows the request waiting for any batcher.",
       Seq("{seriesP}", "waiting to be minted"), after = Seq("P1")),
@@ -176,7 +185,7 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
       "stopped taking deposits", settled = Seq("P2"), gate = Reached("K")),
 
     // Maturity.
-    tx("P32", P, "Liquidate loans 2 and 3 at maturity", "liquidate {bond2} {bond3}", "Both borrowers defaulted. Each bond holds enough ERG, so its own rule pays the series 105% and returns the rest.",
+    tx("P32", P, "Liquidate loans 2 and 3 at maturity", "liquidate {bond2} {bond3}", "Both borrowers defaulted. Each bond holds enough ERG, so its own rule pays the series 110% and returns the rest.",
       after = Seq("P14"), gate = Reached("M")),
     refusal("P33x", P, "Redeeming now needs --early", "redeem-series {seriesP} --units 0.1", "Two loans are still to be swept, and redeeming now gives them up.",
       "not swept yet", after = Seq("P22"), gate = Reached("M")),
@@ -194,7 +203,7 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
       after = Seq("P39", "P12"), check = Check.TokenGone("seriesP")),
 
     // A series that opens to deposits first.
-    tx("Q1", Q, "Post series Q: 0.3 ERG, lends from height L", s"create-series --capital 0.3 $Terms --auction-opening 300 --auction-floor 200 --lend-from {L}",
+    tx("Q1", Q, "Post series Q: 0.3 ERG, lends from height L", s"create-series --capital 0.3 $Terms --lend-from {L}",
       "Collects deposits before any loan, so nobody enters beside a loan they could not price.", after = Seq("S1"), binds = Seq(out("seriesQ", 0))),
     tx("Q2", Q, "Mint series Q", "mint-series {seriesQ}", "Must land before L: a request whose lending height has passed can only be cancelled.",
       after = Seq("Q1"), gate = Before("L"), binds = Seq(out("poolQ", 1)), check = Check.PoolLoans("poolQ", 0L)),
@@ -212,14 +221,14 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
     tx("Q8", Q, "Redeem and close series Q at M", "redeem-series {seriesQ}", "One holder has every unit, so this closes it.", after = Seq("Q7"),
       gate = Reached("M"), check = Check.TokenGone("seriesQ")),
 
-    tx("X1", "X cancel", "Post a series request", s"create-series --capital 0.1 $Terms --auction-opening 300 --auction-floor 200", "Set up to be cancelled.",
+    tx("X1", "X cancel", "Post a series request", s"create-series --capital 0.1 $Terms", "Set up to be cancelled.",
       after = Seq("S1"), binds = Seq(out("seriesX", 0))),
     tx("X2", "X cancel", "Cancel it", "cancel-series {seriesX}", "The seed comes back and the slot token burns.", after = Seq("X1")))
 
   // Units sold to a lend offer, between the cutoff and maturity.
   private val O = "O units to an offer"
   private val offered = Seq(
-    tx("O1", O, "Post series O: 0.3 ERG", s"create-series --capital 0.3 $OfferedTerms --auction-opening 300 --auction-floor 200", "Its units will be sold like a bond.",
+    tx("O1", O, "Post series O: 0.3 ERG", s"create-series --capital 0.3 $Terms", "Its units will be sold like a bond. Offers ask for exactly these auction terms.",
       after = Seq("S1"), binds = Seq(out("seriesO", 0))),
     tx("O2", O, "Mint series O", "mint-series {seriesO}", "As P2.", after = Seq("O1"), binds = Seq(out("poolO", 1)), check = Check.PoolLoans("poolO", 0L)),
     tx("O3", O, "Order 8 for series O", s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.2 $Rule", "An ordinary order.",
@@ -244,7 +253,7 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
   // A series ended by its only holder.
   private val C = "C close early"
   private val early = Seq(
-    tx("C1", C, "Post series C", s"create-series --capital 0.1 $Terms --auction-opening 300 --auction-floor 200", "A series nobody else will join.",
+    tx("C1", C, "Post series C", s"create-series --capital 0.1 $Terms", "A series nobody else will join.",
       after = Seq("S1"), binds = Seq(out("seriesC", 0))),
     tx("C2", C, "Mint series C", "mint-series {seriesC}", "As P2.", after = Seq("C1"), binds = Seq(out("poolC", 1)), check = Check.PoolLoans("poolC", 0L)),
     tx("C3", C, "Close it before maturity", "close-series {seriesC}", "Whoever holds every unit of a series with no loan out may end it at any height.",
@@ -296,12 +305,57 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
     tx("U10", U, "Repay loan 6", "repay {bond6}", "Ordinary repayment.", after = Seq("U5", "U9")),
     tx("U11", U, "Sweep loan 6", "sweep-series {seriesU} {slot6}", "SigUSD and the loan's ERG both return.", after = Seq("U10", "U9g"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 1L)),
     tx("U12", U, "Liquidate loan 7 at maturity", "liquidate {bond7}", "The borrower defaulted. The bond's SigUSD covers the debt, so the borrower gets the test tokens back.", after = Seq("U9"), gate = Reached("M")),
-    refusal("U13x", U, "A default cannot be swept as a repayment", "sweep-series {seriesU} {slot7}", "A liquidated loan is divided by the series' settlement rule first.",
+    refusal("U13x", U, "A default cannot be swept as a repayment", "sweep-series {seriesU} {slot7}", "A liquidated loan's payout is pulled into its slot first.",
       "pull it first", after = Seq("U12")),
     tx("U13", U, "Pull it: SigUSD alone, so it is cash at once", "pull-slot {slot7}", "The 0.001 ERG that carries the SigUSD is not worth an auction, so it goes to the series too.", after = Seq("U12", "U13x"),
       binds = Seq(out("slot7", 0)), check = Check.SlotState("slot7", 2)),
     tx("U15", U, "Sweep it", "sweep-series {seriesU}", "The last loan returns.", after = Seq("U13", "U11"), binds = Seq(out("poolU", 0)), check = Check.PoolLoans("poolU", 0L)),
     tx("U16", U, "Redeem and close series U", "redeem-series {seriesU}", "Takes the SigUSD and the ERG left.", after = Seq("U15"), check = Check.TokenGone("seriesU")))
+
+  /** A default nobody buys, in an ERG series: the loan's own sale, then the series' auction. */
+  private val unsold = Seq(
+    tx("D1", D, "Post series D: 0.3 ERG", s"create-series --capital 0.3 $Terms", "Its one loan will default with collateral that is not ERG.", after = Seq("S1"), binds = Seq(out("seriesD", 0))),
+    tx("D2", D, "Mint series D", "mint-series {seriesD}", "As P2.", after = Seq("D1"), binds = Seq(out("poolD", 1)), check = Check.PoolLoans("poolD", 0L)),
+    tx("D3", D, "Order 9: borrow 0.1 ERG, repay 0.12, on 0.40 SigUSD", s"create-order --principal 0.1 --repayment 0.12 --collateral-erg 0.01 --collateral-token $dollar:40 $Rule --auction-opening 300",
+      "Worth far more than the loan. The CLI warns that one buyer may take it all at the start price, and would set 600% by itself.", after = Seq("S1"), binds = Seq(out("order9", 0))),
+    tx("D4", D, "Lend to order 9", "lend-series {seriesD} --order {order9}", "The loan that will default.", after = Seq("D3"), settled = Seq("D2"),
+      binds = Seq(out("slot9", 0), out("bond9", 1), out("poolD", 3)), check = Check.PoolLoans("poolD", 1L)),
+    tx("D5", D, "Put loan 9's collateral on sale at M", "liquidate {bond9}", "The same sale as for any other lender's loan. The borrower cannot tell that a series holds it.",
+      after = Seq("D4"), gate = Reached("M"), binds = Seq(out("saleD", 0)), check = Check.BondVault("saleD", selling = true)),
+    tx("D6", D, "Buy a tenth of it", "buy-lot {order9} --percent 10", "4 of the 40 cents, for a tenth of the price.", after = Seq("D5"),
+      binds = Seq(out("saleD", 0)), check = Check.BondVault("saleD", selling = true)),
+    refusal("D7x", D, "The series cannot pull it yet", "pull-slot {slot9}", "Buyers and the borrower have their turn until the price is down to 110%.", "is on sale", after = Seq("D6")),
+    tx("D7", D, "Pull what was raised and what is left into the slot", "pull-slot {slot9}", "About 92 blocks after D5. The series now sells the rest itself, from 110% of the repayment, what was raised included.",
+      after = Seq("D6", "D7x"), gate = Collectable("saleD"), binds = Seq(out("slot9", 0)), check = Check.SlotState("slot9", 1)),
+    read("D8", D, "The auction lists", "sales", "Every loan, share vault and series that sells collateral now, anyone's.", Seq("Series position {slot9}", "free from height"), after = Seq("D7")),
+    tx("D9", D, "Buy half of it", "buy-slot {slot9} --percent 50", "The slot stays on sale and counts what is left.", after = Seq("D8"),
+      binds = Seq(out("slot9", 0)), check = Check.SlotState("slot9", 1)),
+    tx("D10", D, "Buy the rest", "buy-slot {slot9}", "The slot then holds only ERG.", after = Seq("D9"), binds = Seq(out("slot9", 0)), check = Check.SlotState("slot9", 2)),
+    tx("D11", D, "Sweep it", "sweep-series {seriesD}", "The series keeps all that its own auction made.", after = Seq("D10"), binds = Seq(out("poolD", 0)), check = Check.PoolLoans("poolD", 0L)),
+    tx("D12", D, "Redeem and close series D", "redeem-series {seriesD}", "This wallet holds every unit.", after = Seq("D11"), check = Check.TokenGone("seriesD")))
+
+  /** Loans in SigUSD that this wallet makes itself: one sold early by the oracle, one at maturity. */
+  private val dollarSales = Seq(
+    tx("S2", S, "Order 10: borrow 1 SigUSD, repay 1.10, on 0.3 ERG", s"create-order --market SigUSD --principal 1 --repayment 1.10 --collateral-erg 0.3 $OracleRule --term 400 --exact-maturity --expires-in 200 --no-fill-guard --allow-liquidatable",
+      "Far under its ratio of 150% from the start, so that the oracle opens its sale at once.", after = Seq("S1"), binds = Seq(out("order10", 0))),
+    tx("S3", S, "Fill it from the wallet", "fill-order {order10} --fee-reserve 0.005 --allow-liquidatable", "No series or offer would.", after = Seq("S2"), binds = Seq(out("bond10", 1))),
+    tx("S4", S, "Put its collateral on sale early", "liquidate {bond10}", "The oracle price is a data input. It decides when the sale may start, never at what price: that is 1.2 times the ratio, 180%.",
+      after = Seq("S3"), binds = Seq(out("sale10", 0)), check = Check.BondVault("sale10", selling = true)),
+    tx("S5", S, "Buy 30% of it for SigUSD", "buy-lot {order10} --percent 30", "Pays about 0.59 SigUSD for 0.09 ERG.", after = Seq("S4"),
+      binds = Seq(out("sale10", 0)), check = Check.BondVault("sale10", selling = true)),
+    tx("S6", S, "Buy what ends the sale", "buy-lot {order10}", "The lender's vault keeps 1.21 SigUSD and the borrower gets the ERG that is left.", after = Seq("S5"),
+      binds = Seq(out("sale10", 0)), check = Check.BondVault("sale10", selling = false)),
+    tx("S7", S, "Claim it", "claim {order10}", "1.21 SigUSD.", after = Seq("S6"), check = Check.TokenGone("order10")),
+    tx("S8", S, "Order 11: the same loan on the maturity rule", "create-order --market SigUSD --principal 1 --repayment 1.10 --collateral-erg 0.3 --maturity {M} --exact-maturity --expires-in 30",
+      "Nothing can liquidate it before M.", after = Seq("S1"), binds = Seq(out("order11", 0))),
+    tx("S9", S, "Fill it from the wallet", "fill-order {order11} --fee-reserve 0.005", "An ordinary fill.", after = Seq("S8"), binds = Seq(out("bond11", 1))),
+    tx("S10", S, "Put its collateral on sale at M", "liquidate {bond11}", "From 300% of the repayment.", after = Seq("S9"), gate = Reached("M"),
+      binds = Seq(out("sale11", 0)), check = Check.BondVault("sale11", selling = true)),
+    tx("S11", S, "Buy 0.50 SigUSD worth of it", "buy-lot {order11} --pay 0.50", "Whatever share that pays for now.", after = Seq("S10"),
+      binds = Seq(out("sale11", 0)), check = Check.BondVault("sale11", selling = true)),
+    tx("S12", S, "Buy everything left", "buy-lot {order11} --all", "Costs the price of all that is left, more than the lender is owed. The borrower gets the difference in SigUSD.", after = Seq("S11"),
+      binds = Seq(out("sale11", 0)), check = Check.BondVault("sale11", selling = false)),
+    tx("S13", S, "Claim it", "claim {order11}", "1.21 SigUSD.", after = Seq("S12"), check = Check.TokenGone("order11")))
 
   private val last = Seq(
     end("Z1", "no units of an open series", "series --mine", "0 open series"),
@@ -310,7 +364,7 @@ class SeriesLivePlan(sigUsd: Boolean, renew: Boolean = false) extends LiveScript
     end("Z4", "no asks", "asks --mine", "No asks."),
     end("Z5", "no lend offers", "offers --mine", "No lend offers."))
 
-  val steps: Seq[Step] = basics ++ series ++ offered ++ early ++ (if (renew) renewal else Nil) ++ (if (sigUsd) dollars else Nil) ++ last
+  val steps: Seq[Step] = basics ++ series ++ offered ++ early ++ (if (renew) renewal else Nil) ++ (if (sigUsd) dollars ++ unsold ++ dollarSales else Nil) ++ last
 }
 
 object SeriesLivePlan {
@@ -318,20 +372,17 @@ object SeriesLivePlan {
   val LendWait = 15
   val CutoffGap = 35
   /** Track N: its first life, the gap from cutoff to maturity, the window, and spare blocks for opening it a little late. */
-  val RenewLife = 1300
-  val RenewGap = 1215
+  val RenewLife = 935
+  val RenewGap = 850
   val RenewWindow = 720
   val RenewSlack = 40
   private val OracleRule = "--liquidation oracle --ratio 150 --oracle-age 720"
   private val Rule = s"$OracleRule --maturity {M} --exact-maturity --expires-in 30"
   private val Common = "--maturity {M} --exact-maturity --cutoff {K} " + Rates
   private lazy val Rates = "--rates 5:20:100 --collateral-floor 130 --min-blocks 30 --oracle-age 720 " +
-    "--auction-length 10 --auction-expiry 20 --auction-fallback 10 --fill-fee 0.002 --pull-fee 0.002 --sweep-fee 0.002 --mint-fee 0.002 --fee-reserve 0.005"
+    "--fill-fee 0.002 --pull-fee 0.002 --sweep-fee 0.002 --mint-fee 0.002 --fee-reserve 0.005"
   private val Terms = s"$Common --min-loan 0.05 --min-deposit 0.05"
-  /** Lend offers ask for half a day for each part of a pool's auction. No loan of this track goes there. */
-  private val OfferedTerms = Terms.replace("--auction-length 10 --auction-expiry 20 --auction-fallback 10",
-    "--auction-length 360 --auction-expiry 1080 --auction-fallback 360")
   private val RenewTerms = "--maturity {NM} --exact-maturity --cutoff {NK} " + Rates +
-    s" --min-loan 0.05 --min-deposit 0.05 --auction-opening 300 --auction-floor 200 --renews 4850 --window $RenewWindow"
-  private val UsdTerms = s"$Common --min-loan 1 --min-deposit 1 --erg-target 0.7 --auction-opening 300 --auction-floor 190"
+    s" --min-loan 0.05 --min-deposit 0.05 --renews 3380 --window $RenewWindow"
+  private val UsdTerms = s"$Common --min-loan 1 --min-deposit 1 --erg-target 0.7"
 }

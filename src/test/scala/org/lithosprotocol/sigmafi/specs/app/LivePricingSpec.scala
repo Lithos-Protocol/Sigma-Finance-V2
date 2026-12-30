@@ -87,7 +87,7 @@ class LivePricingSpec extends AnyPropSpec with StandardSpecSupport {
     }
   }
 
-  property("C's Dutch vault auctions a whole lot, D's only the thin tokens, and a matured bond's collateral is bought or split") {
+  property("C's Dutch vault auctions a whole lot in parts, D's only the thin tokens, and a matured bond's collateral is sold or split") {
     withCtx { ctx =>
       val w = new World(ctx)
       val p = borrower(ctx)
@@ -98,11 +98,17 @@ class LivePricingSpec extends AnyPropSpec with StandardSpecSupport {
       r.now = r.state.vars("M").toInt
       w.oracle(500000000L, r.now)
       w.chain.unspent.remove(first.id.toString)
-      r.run(LivePlan.fill("liquidate {bondC}", r.state.vars).right.get)
-      Seq("DE1", "C11", "C13", "C14", "D5", "D7", "D8", "E12", "E16").foreach(r.exec)
-      val tokens = w.tokens(p)
-      Seq("H4", "H6").foreach(r.exec)
-      tokens(collateralToken) shouldBe 9500L
+      // C6 packs a refund beside this; here bond C goes alone.
+      val sale = r.run(LivePlan.fill("liquidate {bondC}", r.state.vars).right.get).getOutputsToSpend.get(0).getId.toString
+      r.state = r.state.bindAs("C6", Seq("saleC" -> sale))
+      LiveChecks.verify(step("C6"), r.state, r.node, protocol) shouldBe None
+      Seq("D9", "E13", "H3", "C7", "H4").foreach(r.exec)
+      def vault(name: String) = protocol.asSettlement(NodeJson.box(r.node.boxById(r.state.vars(name)).get)).get
+      vault("saleC").collectable(r.now) shouldBe false
+      Seq("H4b", "H6", "E12", "E16").foreach(r.exec)
+      r.now += 92
+      Seq("saleC", "saleD").foreach(n => vault(n).collectable(r.now) shouldBe true)
+      Seq("C11", "C12b", "C13", "C14", "D5", "D7", "D8").foreach(r.exec)
       w.tokens(p)(collateralToken) shouldBe 10000L
     }
   }

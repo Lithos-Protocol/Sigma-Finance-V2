@@ -47,9 +47,8 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
     val without = new SeriesLivePlan(sigUsd = false).steps
     without.exists(_.id.startsWith("U")) shouldBe false
     def run(steps: Seq[Step]) = steps.filter(_.command.nonEmpty).map(_.command.split(" ").head).toSet
-    // A bond offers its collateral for two days before a slot can, so no slot auction fits in the live test.
-    (SeriesCommands.Commands -- run(plan)) shouldBe Set("buy-slot")
-    // Only a SigUSD series needs refilling.
+    (SeriesCommands.Commands -- run(plan)) shouldBe empty
+    // Only a SigUSD series needs refilling, and an ERG one takes nothing but SigUSD that a slot could auction.
     (SeriesCommands.Commands -- run(without)) shouldBe Set("refill-series", "buy-slot", "renew-series")
   }
 
@@ -79,6 +78,7 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         def open(s: Step): Boolean = s.gate match {
           case Gate.Reached(h) => w.now >= heights(h)
           case Gate.Before(h) => w.now < heights(h)
+          case Gate.Collectable(b) => protocol.asSettlement(NodeJson.box(node.boxById(state.vars(b)).get)).get.collectable(w.now)
           case Gate.Expired(_, b) => w.now >= expiryOf(b)
           case Gate.Unexpired(_, b) => w.now < expiryOf(b)
           case _ => true
@@ -90,9 +90,9 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         while (done.size < plan.size) {
           order.find(s => !done(s.id) && ready(s) && open(s)) match {
             case None =>
-              w.now should be < heights.values.max + 100
+              w.now should be < heights.values.max + 200
               // Once the short series are over, only the renewing one waits, and only for its named heights.
-              w.at(if (w.now < heights("M") + 30) w.now + 1 else heights.values.filter(_ > w.now).reduceOption(_ min _).getOrElse(w.now + 1))
+              w.at(if (w.now < heights("M") + 120) w.now + 1 else heights.values.filter(_ > w.now).reduceOption(_ min _).getOrElse(w.now + 1))
             case Some(s) => withClue(s"${s.id} at ${w.now}, M ${heights("M")}: ") {
               val line = LivePlan.fill(s.command, state.vars).right.get
               val expect = s.expect.map(LivePlan.fill(_, state.vars).right.get)
@@ -115,8 +115,8 @@ class SeriesLivePlanSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         w.tokens(p) shouldBe Map(collateralToken -> LivePlan.TokenAmount, SigUsd -> 2500L)
         info(s"$fees transactions, ${w.now - w.h} blocks, cost ${Fmt.erg(before - w.nano(p))}; at most ${Fmt.erg(locked)} and $lockedUsd raw SigUSD out at once")
         // What the briefing tells the person before the first transaction.
-        locked should be <= erg(if (dollars) "4.5" else "4.2")
-        lockedUsd should be <= (if (dollars) 1800L else 0L)
+        locked should be <= erg(if (dollars) "5" else "4.2")
+        lockedUsd should be <= (if (dollars) 2100L else 0L)
         (before - w.nano(p)) should be <= fees * 1000000L + 1000000L
       }
     }

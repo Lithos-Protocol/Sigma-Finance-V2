@@ -184,10 +184,10 @@ class StandardAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElem
       w.run(e, w.app(e).liquidate(Seq(due.id.toString)))
       val settled = w.app(e).settlements().loneElement
       settled.liquidated shouldBe true
-      // The 3 ERG cover the 2 ERG repayment and its 5% charge: the lender gets that and the borrower the rest.
-      settled.box.value shouldBe erg("2.1")
+      // The 3 ERG cover the 2 ERG repayment and its 10% charge: the lender gets that and the borrower the rest.
+      settled.box.value shouldBe erg("2.2")
       settled.proceeds shouldBe empty
-      w.nano(b) shouldBe erg("20") + erg("0.9")
+      w.nano(b) shouldBe erg("20") + erg("0.8")
       w.tokens(b).get(collateralToken) shouldBe Some(5L)
       // The holder of the circulating unit claims it.
       w.fund(e, MinBox, Token(asset, 1L))

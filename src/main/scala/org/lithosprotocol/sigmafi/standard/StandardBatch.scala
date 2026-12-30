@@ -100,7 +100,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
   }
 
   /** The oracle price an early liquidation of `b` reads: None from maturity on, or when the bond has no terms its rule accepts. */
-  private def liquidationOracle(b: StdBond): Option[OracleState] = protocol.ruleOf(b.liqHash) match {
+  private[standard] def liquidationOracle(b: StdBond): Option[OracleState] = protocol.ruleOf(b.liqHash) match {
     case Some(OracleRatio(_)) if height.toLong < b.maturity && oracleTerms(b.market, b.payload).isDefined =>
       val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
       if (height.toLong + 1L - price.created > b.payload(1))
@@ -109,12 +109,24 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     case _ => None
   }
 
-  /** The vault output of a liquidation, holding at least `value`, and the borrower's output when something is due. */
-  private def liquidationOutputs(b: StdBond, value: Long, proceeds: Seq[Token], back: Option[(Long, Seq[Token])]): Seq[UTXO] = {
+  /**
+   * The outputs of a liquidation: the lender's vault, and the borrower's part when something is due at once. A vault that
+   * sells also gets the sale rule and its terms. The expressions want every vault stamped now, since a sale's last resort
+   * counts from its stamp.
+   */
+  private def liquidationOutputs(b: StdBond, does: Liquidation): Seq[UTXO] = {
     def funded(u: UTXO, least: Long): UTXO = u.setValue(math.max(least, minBoxValue(u.setValue(math.max(least, MinBox)))))
     val tag = bytesValue(b.box.id.getBytes)
-    funded(UTXO(protocol.contracts.vault, MinBox, b.box.tokens.head +: proceeds, Seq(tag, ErgoValue.of(1.toByte))), value) +:
-      back.toSeq.map { case (erg, tokens) => funded(UTXO(Contract(bondBorrowerTree(b)), MinBox, tokens, Seq(tag)), erg) }
+    def vault(ergs: Long, proceeds: Seq[Token], sale: Seq[ErgoValue[_]] = Nil): UTXO = funded(
+      UTXO(protocol.contracts.vault, MinBox, b.box.tokens.head +: proceeds, Seq(tag, ErgoValue.of(1.toByte)) ++ sale, Some(height)), ergs)
+    does match {
+      case s: SettleNow => vault(s.vaultErg, s.proceeds) +:
+        s.back.toSeq.map { case (erg, tokens) => funded(UTXO(Contract(bondBorrowerTree(b)), MinBox, tokens, Seq(tag)), erg) }
+      case StartSale(start) =>
+        bondBorrowerTree(b) // The vault names the borrower's script, so this transaction discloses it to whoever buys.
+        Seq(vault(b.collateralErg, b.collateral, Seq(bytesValue(protocol.contracts.saleRule.hashedValueBytes),
+          longsValue(b.repayment, start, height.toLong, SalePricing.Whole, b.heldRepaymentAsset), bytesValue(b.borrowerHash ++ b.market.tokenBytes))))
+    }
   }
 
   /** The bond with its rule in var 0, the vault output's index in var 1 and, when there is one, the borrower's in var 2. */
@@ -125,53 +137,26 @@ trait StandardBatch extends AppBase { self: StandardApp =>
   }
 
   /**
-   * A liquidation that needs no buyer: an early split or, from maturity, the split or the whole collateral. An early
-   * one reads the oracle pool as data input 0. The bond's fee reserve goes to the runner, less what it adds to
-   * outputs under their box minimum. A bond whose collateral is up for sale is refused: `buy-lot` buys it.
+   * A liquidation: it starts the sale of a bond's collateral, or settles a bond that needs none. An early one reads the
+   * oracle pool as data input 0. The bond's fee reserve goes to the runner, less what it adds to outputs under their box minimum.
    */
   private[standard] def liquidation(b: StdBond): Piece = {
     val reads = liquidationOracle(b)
     protocol.liquidationOf(b, height.toLong, reads.map(_.price)) match {
       case Left(why) => fail(s"bond ${b.box.id}: $why")
-      case Right(sale: OnSale) => fail(s"bond ${b.box.id}'s collateral is up for sale at ${Units.amount(sale.price, b.market)} " +
-        s"(`buy-lot ${b.box.id}`); unsold, it can be liquidated from height ${sale.ends}")
-      case Right(s: SettleNow) =>
-        val outputs = liquidationOutputs(b, s.vaultErg, s.proceeds, s.back)
+      case Right(does) =>
+        val outputs = liquidationOutputs(b, does)
         val reward = b.box.value - outputs.map(_.value).sum
-        Piece(b.box.id.toString, i => liquidationInput(b, i, s.back.isDefined), outputs, reward,
-          s"liquidates bond ${b.box.id} (${b.market}), for ${Fmt.erg(reward)} of its fee reserve: " +
-            (if (s.whole) "all the collateral goes to the lender"
-             else s"${Fmt.contents(outputs.head.value, s.proceeds)} to the lender" +
-               outputs.lift(1).fold("")(o => s", ${Fmt.contents(o.value, o.tokens)} back to the borrower")), reads)
+        Piece(b.box.id.toString, i => liquidationInput(b, i, outputs.size > 1), outputs, reward,
+          s"liquidates bond ${b.box.id} (${b.market}), for ${Fmt.erg(reward)} of its fee reserve: " + (does match {
+            case StartSale(start) => s"its collateral goes on sale from ${Units.percent(start)} of the repayment until " +
+              s"${Units.amount(debtOf(b.repayment).toLong, b.market)} is raised (`buy-lot ${b.asset}`)"
+            case s: SettleNow if s.whole => "all the collateral goes to the lender"
+            case s: SettleNow => s"${Fmt.contents(outputs.head.value, s.proceeds)} to the lender" +
+              outputs.lift(1).fold("")(o => s", ${Fmt.contents(o.value, o.tokens)} back to the borrower")
+          }), reads)
     }
   }
-
-  /**
-   * Buy a matured bond's collateral at its auction's current price, in the loan's currency. The lender's vault gets
-   * the debt and the borrower the rest; this wallet gets all the collateral, which may pay part of the price, and
-   * the bond's fee reserve. The price only falls, so a purchase priced now stays valid at later heights.
-   */
-  def buyCollateral(b: StdBond): Prepared =
-    protocol.liquidationOf(b, height.toLong, None) match {
-      case _ if height.toLong < b.maturity => fail(s"bond ${b.box.id} matures at height ${b.maturity}: nothing is for sale before that")
-      case Left(why) => fail(s"bond ${b.box.id}: $why")
-      case Right(_: SettleNow) => fail(s"bond ${b.box.id}'s collateral is not for sale: `liquidate ${b.box.id}` settles it")
-      case Right(sale: OnSale) =>
-        val m = b.market
-        // ERG due under a box minimum needs no output for the borrower: the vault gets the whole price.
-        val hasBack = if (m.token.isEmpty) sale.due >= MinBox else sale.due > 0L
-        val outputs = m.token match {
-          case None => liquidationOutputs(b, if (hasBack) sale.debt else sale.price, Seq.empty,
-            if (hasBack) Some(sale.due -> Seq.empty[Token]) else None)
-          case Some(id) => liquidationOutputs(b, MinBox, Seq(Token(id, sale.debt)),
-            if (hasBack) Some(0L -> Seq(Token(id, sale.due))) else None)
-        }
-        prepare(s"Buy the collateral of bond ${b.box.id}", plan(Seq(liquidationInput(b, 0, hasBack)), outputs), Seq(
-          s"price now: ${Units.amount(sale.price, m)}, falling to ${Units.amount(sale.debt, m)} by height ${sale.ends}",
-          s"you receive ${Fmt.contents(b.collateralErg, b.collateral)} and the ${Fmt.erg(b.feeReserve)} fee reserve; any ${m.name} " +
-            "among it pays part of the price",
-          s"the lender gets ${Units.amount(sale.debt, m)} and the borrower ${Units.amount(if (hasBack) sale.due else 0L, m)}"))
-    }
 
   /**
    * A paid refresh (StandardProtocol.RefreshAge): the box re-created unchanged, keeping at most the bounty and never
@@ -313,7 +298,8 @@ trait StandardBatch extends AppBase { self: StandardApp =>
         r.dutch.fold(" (plain fractional)")(_ => AuctionTerms.fromLongs(r.auction).fold(" (Dutch pair)")(a => s" (${a.kind})")),
         s"mint-shares ${r.box.id}", r.mintFee, Set(r.box.id.toString))
     }
-    val settled = settlements().map(s => s.asset -> s).toMap
+    // A vault still on sale is pulled once its price is down to the debt.
+    val settled = settlements().filter(_.collectable(now)).map(s => s.asset -> s).toMap
     shareVaults().filter(v => v.holding && settled.contains(v.bondAsset) && v.pullFee >= 0L && v.pullFee <= v.box.value &&
       alone(v.pullFee) && Try(pull(v.box.id.toString)).isSuccess).foreach { v =>
       work += Work(s"pull the settled bond ${v.bondAsset} into its share vault", s"pull ${v.box.id}", v.pullFee,
@@ -322,7 +308,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
 
     val liveBonds = self.bonds()
     liveBonds.foreach { b =>
-      // What needs a buyer is not a job for a fee, and is left to `buy-lot`.
+      // Starting a sale pays the fee reserve. Buying takes the buyer's own money, so it is left to `buy-lot`.
       Try(liquidation(b)).toOption.filter(_.reward > 0L).foreach(p =>
         work += packWork(s"liquidate bond ${b.box.id} (${b.market})", s"liquidate ${b.box.id}", p.reward, b.box.id.toString))
     }

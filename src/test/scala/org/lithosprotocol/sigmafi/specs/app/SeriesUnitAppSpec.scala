@@ -103,9 +103,11 @@ class SeriesUnitAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers 
       val w = funded(ctx)
       val (l, e, o) = (lender(ctx), executor(ctx), other(ctx))
       val id = open(w, s)
-      val quick = "--auction-length 359"
+      val quick = "--auction-length 59"
       w.notes(l, s"${s.create} $quick").mkString(" ") should include("no lend offer will buy units of this series")
       w.notes(l, s.create).mkString(" ") should not include "no lend offer"
+      // One that opens too high keeps every buyer out until its lots are free.
+      w.notes(l, s"${s.create} --auction-opening 120").mkString(" ") should include("offers ask for exactly 110%")
       val weak = open(w, s, quick)
       w.notes(l, sellLine(s, weak, w.pool(weak).supply / 2, 9)).mkString(" ") should include("no lend offer buys units of this series")
       w.at(w.pool(id).terms.cutoff.toInt)
@@ -118,7 +120,7 @@ class SeriesUnitAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers 
         w.cli(o, s"cancel-offer ${offer.id}")
         why
       }
-      refused(weakAsk) should include("its auction falls over 359 blocks")
+      refused(weakAsk) should include("its auction's price halves in 59 blocks")
       refused(ask, floor = 150) should include("under the offer's 150%")
       refused(ask, "--oracle-age 31") should include("under the offer's 31")
       refused(ask, "--fee-reserve 0.06") should include("liquidation reserve")

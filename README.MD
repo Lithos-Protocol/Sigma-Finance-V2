@@ -106,7 +106,8 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
 **ZC Standard, the default.** Commands build from the pinned trees in
 `src/main/resources/zc-standard/contracts.tsv`, never from a fresh compile.
 - Look around: `info`, `orders`, `bonds` (oracle ratios, recollateralize timing, and whether each bond
-  asset was really minted by a standard order), `claims`
+  asset was really minted by a standard order), `claims`, and `sales`: the collateral of unpaid loans on sale
+  now, from loans, share vaults and series alike
 - Borrower: `create-order` (`--market ERG`, `SigUSD`, or one of ten tokens without a price oracle, listed
   below; maturity or oracle-ratio liquidation; a fixed
   maturity at least 21,600 blocks out snaps to the grid unless `--exact-maturity`; any order
@@ -114,8 +115,8 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
   create a `PricedOrder` that prices principal at a simple yield, moving in a straight line to
   `--end-yield` by the order's expiry, while keeping repayment fixed (both fixed and on-close
   maturity); an oracle order carries a fill guard that its contract enforces, at `--ratio` or
-  `--fill-ratio`, unless `--no-fill-guard`; `--auction-opening <percent>` raises the price its collateral
-  is first offered at after maturity, 300% by default; `--window <min>:<max> --yield <cap> [--curve ...]`
+  `--fill-ratio`, unless `--no-fill-guard`; `--auction-opening <percent>` sets the price its collateral
+  is first offered at after maturity, 300% to 600% of the repayment, by default twice what the collateral is worth; `--window <min>:<max> --yield <cap> [--curve ...]`
   makes a window order, whose lender picks the maturity and pays the principal the borrower's curve
   prices there; up to 30 distinct collateral tokens off-chain so liquidated settlements fit inside
   `DutchAuctionVault` under Ergo's 4 KB box limit),
@@ -126,8 +127,9 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
   least 0.005; lend offers and series take at most 5% of the repayment;
   a window order's maturity defaults to the earliest grid height in it), `claim`. A fill or purchase
   that would leave a bond under its own oracle ratio is refused unless `--allow-liquidatable`
-- Anyone: `liquidate`, which keeps the bonds' fee reserves, `buy-lot <bond box id>`, which buys a matured
-  bond's collateral at its falling price, `refund-order`, which returns an expired
+- Anyone: `liquidate`, which puts an unpaid loan's collateral on sale for its fee reserve, `buy-lot <bond asset>`,
+  which buys it at a price that halves every 60 blocks, in parts (`--percent`, `--pay`, `--all`) or by default exactly what
+  raises the 110% the lender is owed, after which the borrower gets the rest back, `refund-order`, which returns an expired
   order to its borrower for its expiry fee, `refresh`, which re-creates bonds and vaults more than two
   years old for up to 0.01 ERG each, and `pack`, which refunds expired orders, offers, asks and lots,
   liquidates bonds and refreshes old ones in one transaction with one miner fee
@@ -139,11 +141,10 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
 - Wraps: `wraps`, `wrap <token id>` (a capability token, such as a LithosDex position's owner NFT, goes
   into a vault for a receipt; put the receipt, never the raw token, into orders and asks), `mint-wrap`
   (anyone, for the mint fee), `cancel-wrap`, `unwrap`
-- Shares: `shares`, `fractionalize` (Selective by default: a liquidated bond's collateral is auctioned
-  only if some item is too thin to split, under 100 raw units; `--vault dutch` always auctions; the
-  auction's `--auction-opening` and `--auction-floor` are yours to set, and it holds at the floor until
-  `--auction-expiry`), `mint-shares` and `pull` (anyone, for the fees the owner committed), `buy-lot`
-  (anyone, at an open auction's current price), `claim-shares`, `cancel-share-request`
+- Shares: `shares`, `fractionalize` (Selective by default: collateral the loan's own sale left is auctioned
+  only if some item is too thin to split, under 100 raw units; `--vault dutch` always auctions; it starts at
+  `--auction-opening`, 110% by default, falls to `--auction-floor`, 80%, and ends at `--auction-expiry`, 180 blocks),
+  `mint-shares` and `pull` (anyone, for the fees the owner committed), `buy-lot` (anyone, in parts too), `claim-shares`, `cancel-share-request`
 - Lots: `lots`, `sell-lot` (a basket of tokens, and in a token market ERG too, sold whole at a price
   falling from `--opening` to `--floor` and then held), `take-lot`, `cancel-lot`, `refund-lot`
 - Asks: `asks` (prices also as a percentage of face), `sell` (a fixed `--price`, or `--yield <percent>
@@ -199,8 +200,11 @@ CLI unlocks the wallet for a command, it locks it again afterwards.
 `sbt livetest` walks the CLI through every ZC Standard command on mainnet. Your node wallet is borrower,
 lender, seller, buyer and batcher throughout, so everything except miner fees comes back to it. It
 needs about 4 ERG and no SigUSD: loans are 0.1 ERG, at most about 3.2 ERG sits in contracts at once,
-and the miner fees come to about 0.07 ERG. A run takes about 70 blocks (roughly 2.5 hours), set by the
-bond's 60-block recollateralize wait; `skip B3` saves about an hour.
+and the miner fees come to about 0.08 ERG. A run takes about 115 blocks (roughly 4 hours), since two sales wait
+92 blocks for their price to fall to 110%.
+
+**Progress saved before 30 December 2026 belongs to other contracts.** Type `reset` first, or give a new `--state <file>`, in all
+three tests.
 
 ```bash
 sbt "livetest --node http://127.0.0.1:9053 --api-key <key> --wallet-pass <pass>"
@@ -228,9 +232,10 @@ nothing is in flight, since its scan cannot see what unconfirmed transactions ma
 
 The pricing paths include fixed-maturity and on-close yield orders, rising and falling, a curve lend
 offer, yield-priced unit resale, partial share sales at a rising yield and guarded yield-priced Dutch
-shares; bond D's Dutch vault holds its floor, so its thin lot sells in an excess auction (state 4);
+shares; bond D's collateral finds no buyer, and its Dutch vault holds its floor, so its thin lot sells in an excess auction (state 4);
+bond C's is bought in small part and its Dutch vault auctions the rest in parts;
 track V fills a window order from the wallet at a chosen maturity and another from a lend offer at
-zcs1's default; track H buys a matured bond's collateral from its own auction; track L sells lots; track W wraps a test token, mints and unwraps its receipt, cancels a
+zcs1's default; track H starts the sale of a matured bond's collateral, buys part of it and then ends the sale; track L sells lots; track W wraps a test token, mints and unwraps its receipt, cancels a
 second wrap, and shows a refresh refused as too early (a refresh opens after two years, so a paid
 refresh is covered offline only). Priced-fill checks compare the actual borrower payment (less the expiry
 refund) with the bond's recorded principal; ask checks verify the committed yield points. Each check
@@ -239,7 +244,7 @@ blocks, so the yields that leave room for batcher fees run to thousands of perce
 The full coverage matrix is in [the pricing guide](docs/ZC_STANDARD_PRICING.md#live-test-coverage).
 
 Steps also run the listings and check what they show, and run commands the CLI must refuse: a claim
-before settlement, recollateralizing within 60 blocks, an early maturity liquidation, a refund before
+before settlement or during a sale, recollateralizing within 60 blocks, an early maturity liquidation, a refund before
 expiry, and an offer facing an undercollateralized order. Progress is saved to `sigmafi-livetest.json`,
 so `exit` and starting again resumes. Use a fresh `--state <file>` to exercise the revised pricing
 paths from scratch; completed steps in an older progress file are not rerun. Everything printed also goes to `sigmafi-livetest.log`. `cleanup`
@@ -250,7 +255,7 @@ covered; a SigUSD order and ask are only created and cancelled.
 ### Series pool live test
 
 `sbt livetest-series` does the same for series pools alone, in the same shell. Your wallet is creator,
-depositor, borrower, buyer and batcher. It needs about 5 ERG, locks at most about 4.2 ERG at once, and
+depositor, borrower, buyer and batcher. It needs about 5 ERG, locks at most about 4.2 ERG at once (6 and 5 with `--sigusd`), and
 costs about 0.05 ERG in miner fees. A run takes about 90 blocks, roughly 3 hours.
 
 ```bash
@@ -266,18 +271,21 @@ sbt "livetest-series --node http://127.0.0.1:9053 --api-key <key> --wallet-pass 
 - **Track O** sells a series' units to a lend offer. The match has to land between the deposit cutoff and maturity, so use `auto`
   or stay at the keyboard.
 - **Track N** is a series that renews: it opens its withdrawal window, starts a second cycle and takes a deposit in it. Add
-  `--renew` to run it. It takes about three days, and you can `exit` in between.
-- **Track U** is a SigUSD series with one repaid and one defaulted loan, and a refill of its ERG. Add `--sigusd` to run it; it locks up to 4 ERG and needs
+  `--renew` to run it. It takes about two and a half days, and you can `exit` in between.
+- **Track U** is a SigUSD series with one repaid and one defaulted loan, and a refill of its ERG. Add `--sigusd` to run it and the next two. They need
   25 SigUSD, all of which comes back.
+- **Track D** is an ERG series whose loan on SigUSD defaults. Little of it is bought, so once the price is down to 110%, about 3 hours after maturity, the series
+  sells the rest itself, in parts.
+- **Track S** makes two SigUSD loans of this wallet's own. One is put on sale early by the oracle, the other at maturity, and each is bought in parts.
 
 Keep it running for the first hour: loans and deposits must confirm before the cutoff, 40 blocks after the
 setup. The steps after that can wait. Progress is in `sigmafi-livetest-series.json`. The test cannot fill a
-protected deposit (only a Lithos miner can), force an oracle liquidation before maturity, or reach a refresh
+protected deposit (only a Lithos miner can), move the oracle's price, or reach a refresh
 (two years); those are covered offline.
 
 ### LIT market live test
 
-`sbt livetest-lit` tests a market without a price oracle, in LIT. It needs about 3 ERG and 6 LIT, all of which comes back
+`sbt livetest-lit` tests a market without a price oracle, in LIT. It needs about 3 ERG and 4 LIT, all of which comes back
 except about 0.04 ERG in miner fees.
 
 ```bash
@@ -285,13 +293,13 @@ sbt "livetest-lit --node http://127.0.0.1:9053 --api-key <key> --wallet-pass <pa
 ```
 
 - **Track N** resells a loan in LIT, splits it into Selective shares, sells some of them, then repays and claims.
-- **Track T** defaults, and its collateral is bought from the bond's own auction.
+- **Track T** defaults, and its collateral is bought in parts until its sale ends.
 - **Track C** defaults holding enough LIT to be split at once, in one transaction with an expired order's refund.
 - **Track D** defaults with no buyer. Its collateral reaches a Dutch vault, which auctions it for LIT.
 - **Track X** shows what these markets refuse, and cancels an order.
 
-Most of it takes about 2 hours. The end of track D comes about two days later, since the bond's own auction must first run
-its 1,440 blocks. `exit` and start again then: progress is in `sigmafi-livetest-lit.json`.
+Most of it takes about 2 hours. The end of track D comes about 3 hours later, once the price of its collateral has fallen
+to 110%. You can `exit` and start again then: progress is in `sigmafi-livetest-lit.json`.
 
 ## Development
 - [ZC Standard reference](./docs/ZC_STANDARD_REFERENCE.md): every standard contract's tree hash, template

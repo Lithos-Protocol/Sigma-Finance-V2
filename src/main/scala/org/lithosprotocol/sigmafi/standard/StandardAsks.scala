@@ -150,7 +150,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     }
     val guardNote = guard.map(g => s"sale guard: it sells only while the bond's collateral is worth at least " +
       s"${Units.percent(g.minBps)} of its repayment at an oracle price at most ${g.maxAge} blocks old; below that, " +
-      "anyone may liquidate the bond and you claim its collateral with the unit").toSeq
+      "anyone may put the bond's collateral on sale, and your unit claims what that brings").toSeq
     val ask = UTXO(script, addAmount(MinBox, refundFee), Seq(Token(token, amount)), regs)
     val feeWarnings =
       (if (refundFee > 20000000L)
@@ -254,7 +254,9 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val pool = seriesOf(ask.token.id)
     pool.map(p => unknownRules(p.market, p.rules)).filter(_.nonEmpty).foreach(r => fail(s"series ${ask.token.id} runs a ${r.mkString(" and a ")} this " +
       "client does not know, so it cannot say what its units claim. This client does not buy them"))
-    val unitWarnings = pool.toSeq.flatMap(p => unitNotes(p, n, selling = false) ++ unitRisks(p))
+    val unitWarnings = pool.toSeq.flatMap(p => unitNotes(p, n, selling = false) ++ unitRisks(p)) ++
+      Try(bondOf(ask.token.id)).toOption.flatten.toSeq.flatMap { case (asset, _) => settlementsOf(asset).filter(_.liquidated).map(v => "WARNING: the loan was not repaid. " +
+        v.sale.fold(s"What its collateral brought is in the vault: ${Fmt.contents(v.box.value, v.proceeds)}")(s => s"Its collateral is ${saleText(s)}")) }
     val live = liveBondOf(ask.token.id)
     if (verifiedShareVault(ask.token.id).exists(_.dutch) && live.exists(_.collateral.size > MaxCollateralTokens))
       fail(s"bond ${live.get.asset} carries ${live.get.collateral.size} distinct collateral tokens (over the " +
@@ -265,8 +267,8 @@ trait StandardAsks extends AppBase { self: StandardApp =>
       "does not know, which may leave its holder with nothing. This client does not buy a claim on it"))
     live.filter(b => repeatsToken(b.collateral)).foreach(b => fail(s"bond ${b.asset}'s collateral lists a token twice, which this client " +
       "cannot sign for, so it could not settle or claim it. This client does not buy a claim on it"))
-    val coverNotes = live.toSeq.flatMap(b => noOracleNotes(b.market, borrowing = false) ++ auctionNotes(b)) ++ live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
-      s"Liquidate it instead (`liquidate ${b.box.id}`): its holder, the seller, then claims all the collateral"))
+    val coverNotes = live.toSeq.flatMap(b => defaultNotes(b) ++ noOracleNotes(b.market, borrowing = false) ++ auctionNotes(b) ++ sigUsdNotes(b.market, b.collateral)) ++ live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
+      s"Liquidate it instead (`liquidate ${b.box.id}`): its holder, the seller, then gets what the sale brings"))
     val (paid, bond) = askPrice(ask, n)
     // A guarded ask's expression reads the confirmed oracle after the bond; refuse here what it would refuse.
     val guardOracle = if (protocol.saleGuard(ask).isEmpty) None else Try(oracle()).toOption.flatten.map(readableOracle)

@@ -19,7 +19,7 @@ object SeriesCommands {
        |  series [<series id>] [--mine]      open series and mint requests; with an id, its terms, loans and resting orders
        |  create-series --capital <amount> (--maturity <height> | --term <blocks>) [--exact-maturity] [--market ERG|SigUSD]
        |               --rates <percent>:<percent>:<percent> --collateral-floor <percent>
-       |               --auction-floor <percent> [--auction-opening <percent>]
+       |               [--auction-opening <percent>] [--auction-floor <percent>]
        |               [--cutoff <height>] [--lend-from <height>] [--kink <percent>] [--cap <percent>]
        |               [--min-blocks <n>] [--min-loan <amount>] [--min-deposit <amount>] [--max-tokens <n>]
        |               [--oracle-age <blocks>] [--loan-charge <amount>] [--liquidation-charge <percent>]
@@ -41,7 +41,7 @@ object SeriesCommands {
        |      series keeps all of it. The collateral of every loan must cover the repayment, --liquidation-charge (default 10%)
        |      and --fee-reserve (default 0.05 ERG, at least 0.005), which pays whoever starts a sale. A default already
        |      in the lending currency (with at most 0.01 ERG beside SigUSD) is not auctioned.
-       |      The auction's price halves every --auction-length blocks (default 60) down to --auction-floor, stays there until
+       |      The auction's price halves every --auction-length blocks (default 60) down to --auction-floor (default 80), stays there until
        |      --auction-expiry (default 90), then falls to nothing over --auction-fallback (default 90). It lasts at most 180
        |      blocks in all.
        |      --erg-reserve (default 1 ERG) is what a SigUSD series pays its loans' boxes, reserves and fees from.
@@ -74,8 +74,11 @@ object SeriesCommands {
        |      anyone: return up to 12 repaid or settled loans to the series; keeps their fees
        |  refill-series <series id> [--amount <ERG>] [--gift]
        |      anyone: sell a SigUSD series the ERG its loans need, for SigUSD; --gift asks nothing for it
-       |  pull-slot <slot box id>            anyone: bring a liquidated loan's collateral into its slot; keeps the pull fee
-       |  buy-slot <slot box id>             anyone: buy the collateral a slot is auctioning at its current price
+       |  pull-slot <slot box id>            anyone: bring what a defaulted loan's sale raised, and what it did not sell, into its
+       |                                     slot; keeps the pull fee. The sale's price must be down to 110% first
+       |  buy-slot <slot box id> [--percent <n> | --pay <amount>]
+       |                                     anyone: buy the collateral a slot is auctioning at its current price, all that is
+       |                                     left unless told otherwise. What nobody bought is free in the end
        |""".stripMargin
 
   def dispatch(app: StandardApp, a: Args): Unit = a.command.get match {
@@ -105,7 +108,7 @@ object SeriesCommands {
     case "renew-series" => app.submit(app.renewSeries(one(a, "series id")))
     case "close-series" => app.submit(app.closeSeries(one(a, "series id")))
     case "pull-slot" => app.submit(app.pullSlot(one(a, "slot box id")))
-    case "buy-slot" => app.submit(app.buySlot(one(a, "slot box id")))
+    case "buy-slot" => app.submit(app.buySlot(one(a, "slot box id"), app.takeOf(a)))
   }
 
   // ═══ ARGUMENTS ════════════════════════════════════════════════════════════
@@ -133,6 +136,7 @@ object SeriesCommands {
     if (rates.size != 3) throw CliError("--rates takes three yields: nothing lent, at the kink, and all lent, such as 4:10:50")
     val fees = Seq("fill-fee", "pull-fee", "sweep-fee").map(erg(a, _, "0.005"))
     def amount(key: String, default: Long): Long = a.opt(key).map(Units.parse(_, m, s"--$key")).getOrElse(default)
+    val opening = bps(a, "auction-opening").getOrElse(SeriesProtocol.DefaultOpening)
     val fall = blocks(a, "auction-length", SalePricing.Halving)
     val fallback = blocks(a, "auction-fallback", SeriesProtocol.ClaimPhase)
     val hold = SeriesProtocol.ClaimPhase
@@ -145,8 +149,8 @@ object SeriesCommands {
       price(a, "collateral-floor", "the least collateral a loan starts with"),
       blocks(a, "cutoff", if (cycle > 0L) maturity - life / 2L else now + life / 2L), amount("min-loan", unit), blocks(a, "oracle-age", 30L),
       bps(a, "kink").getOrElse(8000L), rates(1), rates(2), bps(a, "cap").getOrElse(9500L), amount("min-deposit", unit),
-      fees(1), fees(2), bps(a, "auction-opening").getOrElse(SeriesProtocol.DefaultOpening),
-      price(a, "auction-floor", "the least it holds at before the fallback"), fall,
+      fees(1), fees(2), opening,
+      bps(a, "auction-floor").getOrElse(math.min(SeriesProtocol.ClaimFloor, opening)), fall,
       math.max(fall, blocks(a, "auction-expiry", hold)), fallback, blocks(a, "max-tokens", 10L),
       a.opt("lend-from").map(parseLong(_, "--lend-from")).getOrElse(0L),
       a.opt("loan-charge").map(s => if (Try(BigDecimal(s)).toOption.exists(_.signum == 0)) 0L else Units.parse(s, m, "--loan-charge"))
@@ -196,7 +200,7 @@ object SeriesCommands {
     } else {
       // Redemptions open at maturity and wait for sweeps, so by default the order rests well past both.
       val expiry = a.opt("expires-in").map(s => app.height + parseLong(s, "--expires-in"))
-        .getOrElse(math.max(app.height.toLong, p.terms.maturity) + StandardProtocol.AuctionBlocks + p.terms.expiry + p.terms.fallback + StandardCommands.DefaultExpiry)
+        .getOrElse(math.max(app.height.toLong, p.terms.maturity) + SeriesProtocol.LoanSale + p.terms.expiry + p.terms.fallback + StandardCommands.DefaultExpiry)
       app.submit(app.queueRedemption(id, n, a.opt("min").map(Units.parse(_, p.market, "--min")), a.flag("early"),
         erg(a, "batcher-fee", "0.005"), expiry))
     }
@@ -249,6 +253,7 @@ object SeriesCommands {
     val m = p.market
     summary(app, p).foreach(println)
     app.describeTerms(m, p.terms).foreach(t => println(s"  $t"))
+    app.depthNotes(p).foreach(n => println(s"  $n"))
     app.ruleNames(m, p.rules).foreach { case (role, name) =>
       println(name.fold(s"  WARNING: runs a $role this client does not know")(n => s"  $role: $n")) }
     val price = Try(app.oracle()).toOption.flatten
@@ -259,10 +264,11 @@ object SeriesCommands {
       val s = h.slot
       println(s"  ${s.box.id}  lent ${Units.amount(s.price, m)} for ${Units.amount(s.face, m)}; " + (h.state match {
         case LivePosition(b) => s"live, cover ${price.flatMap(o => app.protocol.ratioBps(b, o.price)).fold("?")(Units.percent)}, bond ${b.box.id}"
-        case SettledPosition(v) if v.liquidated => "liquidated: pull-slot"
+        case SettledPosition(v) if !v.collectable(app.height.toLong) => app.waiting(v)
+        case SettledPosition(v) if v.liquidated => "liquidated, and its own sale is over or down to 110%: pull-slot"
         case SettledPosition(_) => "repaid: sweep-series"
         case AuctionPosition => app.salePrice(s).fold(s"for sale by a rule this client does not know until ${s.auctionEnd}, then to anyone (buy-slot)")(t =>
-          s"auction: ${Units.amount(math.max(0L, t - s.held), m)} buys ${Fmt.contents(0L, s.lot)} and any spare ERG until ${s.auctionEnd} (buy-slot)")
+          s"auction: ${if (t.isValidLong) Units.amount(t.toLong, m) else t.toString} buys all that is left, ${Fmt.contents(s.lotErg, s.lot)}, free from height ${s.auctionEnd} (buy-slot)")
         case CashPosition => s"${Units.amount(s.held, m)} recovered: sweep-series"
         case UnknownPosition => "its bond cannot be read right now"
       }))

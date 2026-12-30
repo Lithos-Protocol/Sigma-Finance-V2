@@ -5,7 +5,7 @@ import io.circe.Json
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.app._
-import org.lithosprotocol.sigmafi.mutations.{Contract, Token, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 import org.lithosprotocol.sigmafi.standard._
 import org.scalatest.propspec.AnyPropSpec
 
@@ -101,21 +101,21 @@ class AuctionCheckSpec extends AnyPropSpec with SeriesAppSupport {
       // 96,000 of the pool's 160,041 ERG is all that 150% of 160,000 ERG in SigUSD would bring
       val deep = Token(SigUsd, half(2447143L))
       val check = new AuctionCheck(DexPools.shared(w.seed(usdPool)).toSeq)
-      check.sells(Market.Erg, erg("160000"), thin, Seq(deep), reserve) shouldBe false
-      check.sells(Market.Erg, erg("80000"), thin, Seq(deep), reserve) shouldBe true
+      check.sells(Market.Erg, erg("160000"), thin, Seq(deep)) shouldBe false
+      check.sells(Market.Erg, erg("80000"), thin, Seq(deep)) shouldBe true
     }
   }
 
   property("collateral that needs no buyer draws no warning, whatever the pools, and they are not read") {
     withCtx { ctx =>
       val w = world(ctx, Seq.empty)
-      told(w, Market.Rsn, 1000L, erg("0.01"), Token(rsn, 1050L)) shouldBe empty
-      told(w, Market.Erg, erg("10"), erg("10.5"), Token(collateralToken, 1L)) shouldBe empty
+      told(w, Market.Rsn, 1000L, erg("0.01"), Token(rsn, 1100L)) shouldBe empty
+      told(w, Market.Erg, erg("10"), erg("11"), Token(collateralToken, 1L)) shouldBe empty
       told(w, Market.Erg, erg("10"), erg("5")) shouldBe empty
       told(w, Market.Rsn, 1000L, Protocol.MinBox, Token(rsn, 900L)) shouldBe empty
       // One unit short of the debt, beside something to sell
       w.seed(usdPool)
-      told(w, Market.Rsn, 1000L, erg("0.01"), Token(rsn, 1049L), Token(collateralToken, 1L)) shouldBe Seq(MayNotSell)
+      told(w, Market.Rsn, 1000L, erg("0.01"), Token(rsn, 1099L), Token(collateralToken, 1L)) shouldBe Seq(MayNotSell)
     }
   }
 
@@ -179,16 +179,110 @@ class AuctionCheckSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
-  property("a batcher has to be left its margin: the fee reserve and the collateral's ERG count toward it") {
+  property("a buyer has to be left its margin: the collateral's ERG counts toward it, the fee reserve does not") {
     val direct = new AuctionCheck(Seq(DexPool("a", Some(rsn), meow, 1000000000L, 1000000000L, 990L, 1000L, first = true)))
-    def sells(nano: Long, fees: Long): Boolean = direct.sells(Market.Meow, 1000L, nano, Seq(Token(rsn, 2000L)), fees)
-    sells(1000000L, 12000000L) shouldBe true
-    sells(1000000L, 11999999L) shouldBe false
+    def sells(nano: Long): Boolean = direct.sells(Market.Meow, 1000L, nano, Seq(Token(rsn, 2000L)))
+    sells(13000000L) shouldBe true
+    sells(12999999L) shouldBe false
     val erg1 = new AuctionCheck(Seq(DexPool("b", None, rsn, 1000000000000L, 1000000000L, 990L, 1000L, first = true)))
     val got = (BigInt(990L * 1000000L) * 1000000000000L / (1000000000L * 1000L + 990L * 1000000L)).toLong
-    def lent(repayment: Long, onHand: Long): Boolean = erg1.sells(Market.Erg, repayment, onHand, Seq(Token(rsn, 1000000L)), 0L)
-    lent(1000000000L, 1050000000L + 11000000L - got) shouldBe true
-    lent(1000000000L, 1050000000L + 11000000L - got - 1L) shouldBe false
+    def lent(repayment: Long, onHand: Long): Boolean = erg1.sells(Market.Erg, repayment, onHand, Seq(Token(rsn, 1000000L)))
+    lent(1000000000L, 1100000000L + 11000000L - got) shouldBe true
+    lent(1000000000L, 1100000000L + 11000000L - got - 1L) shouldBe false
+  }
+
+  property("a lot too large for one transaction sells in parts through pools that cannot share one, and what the loan already holds counts") {
+    def pool(id: String, x: DexPools.Asset, y: ErgoId, heldX: Long): DexPool = DexPool(id, x, y, heldX, 1000000000L, 997L, 1000L, first = true)
+    val (a, b) = (pool("a", None, rsn, erg("1000")), pool("b", None, rsn, erg("1000")))
+    val lot = Seq(Token(rsn, 1200000000L))
+    // One pool pays 545 ERG for all of it, two pay 374 each for half.
+    def erg1(pools: DexPool*)(repayment: String, nano: String = "0.01") = new AuctionCheck(pools).sells(Market.Erg, erg(repayment), erg(nano), lot)
+    erg1(a)("490") shouldBe true
+    erg1(a)("500") shouldBe false
+    erg1(a, b)("500") shouldBe true
+    erg1(a, b)("675") shouldBe true
+    erg1(a, b)("690") shouldBe false
+    // 100 ERG in the collateral are raised from the start.
+    erg1(a, b)("760", "100") shouldBe true
+    erg1(a, b)("780", "100") shouldBe false
+    // A loan in a token, on ERG alone: 1,200 ERG in one pool buy 545 units, in two 748.
+    def meow1(pools: DexPool*)(repayment: Long) = new AuctionCheck(pools).sells(Market.Meow, repayment, erg("1200"), Nil)
+    val (c, d) = (pool("c", None, meow, erg("1000")), pool("d", None, meow, erg("1000")))
+    meow1(c)(490000000L) shouldBe true
+    meow1(c)(600000000L) shouldBe false
+    meow1(c, d)(600000000L) shouldBe true
+    meow1(c, d)(690000000L) shouldBe false
+    // Selling RSN and buying MEOW each need a pool that stands first, so no part can do both without a stake.
+    new AuctionCheck(Seq(a, c)).sells(Market.Meow, 1000000L, erg("0.01"), lot) shouldBe false
+    // A part has to be left its margin too, five times over.
+    new AuctionCheck(Seq(pool("e", None, rsn, erg("1")), pool("f", None, rsn, erg("1")))).sells(Market.Erg, erg("0.64"), 0L, lot) shouldBe false
+  }
+
+  // ─── SigUSD ───────────────────────────────────────────────────────────────
+
+  private def bank(w: SeriesWorld, percent: Int): InputUTXO = {
+    val issued = 44000000L // cents
+    w.seed(UTXO(Contract.SIGMA_TRUE, (BigInt(issued) * price / 100 * percent / 100).toLong,
+      Seq(Token(SigUsd, 1000L), Token(Market.SigRsv.token.get, 1000L), Token(StandardAuctionCheck.BankNft, 1L)), Seq(ErgoValue.of(issued), ErgoValue.of(5L))))
+  }
+
+  property("an ERG loan on SigUSD is warned about while the bank could barely redeem it, and refused once it could not") {
+    withCtx { ctx =>
+      val line = (w: SeriesWorld, m: String) => s"create-order --market $m --principal 5 --repayment 6 --maturity ${w.h + 1000} --exact-maturity " +
+        (if (m == "ERG") s"--collateral-erg 0.01 --collateral-token $SigUsd:2000" else "--collateral-erg 20")
+      for ((percent, warned, refusal) <- Seq((120, false, false), (119, true, false), (100, true, false), (99, true, true))) withClue(s"$percent%: ") {
+        val w = funded(ctx)
+        bank(w, percent)
+        val b = borrower(ctx)
+        // A loan in SigUSD itself takes no SigUSD as its collateral here, so the bank does not matter to it.
+        w.notes(b, line(w, "SigUSD")).exists(_.contains("SigmaUSD bank")) shouldBe false
+        if (refusal) w.no(b, line(w, "ERG")) should include("the SigmaUSD bank holds 99%")
+        else w.notes(b, line(w, "ERG")).exists(_.contains("SigmaUSD bank holds only")) shouldBe warned
+      }
+    }
+  }
+
+  property("SigUSD is said to be away from $1 only when it is over 5%, by the largest pool") {
+    withCtx { ctx =>
+      // Per USD the oracle says 0.5 ERG; the pool pays 0.5 ERG times this.
+      for ((cents, said) <- Seq(100 -> None, 105 -> None, 107 -> Some("7% above $1"), 93 -> Some("7% below $1"))) withClue(s"$cents: ") {
+        val w = funded(ctx)
+        val units = 10000000L
+        w.seed(usdPool.copy(value = price / 100 * units / 100 * cents, tokens = usdPool.tokens.init :+ Token(SigUsd, units)))
+        val notes = w.notes(borrower(ctx), s"create-order --market SigUSD --principal 5 --repayment 6 --maturity ${w.h + 1000} --exact-maturity --collateral-erg 20")
+        notes.find(_.contains("SigUSD is")).map(n => said.exists(n.contains(_))) shouldBe said.map(_ => true)
+      }
+    }
+  }
+
+  property("a SigUSD series over its share of the largest pool warns whoever lends and deposits, and is never stopped") {
+    withCtx { ctx =>
+      for ((floor, percent) <- Seq(130 -> 30, 150 -> 45)) withClue(s"$floor%: ") {
+        val w = funded(ctx)
+        val (b, l, e, o) = (borrower(ctx), lender(ctx), executor(ctx), other(ctx))
+        val s = Scene(Market.SigUsd)
+        val request = w.cli(l, s.create.replace("--collateral-floor 130", s"--collateral-floor $floor")).head
+        w.cli(e, s"mint-series ${request.id}")
+        def lend(): Seq[String] = {
+          val order = w.cli(b, s.order(5, "520", 700, w.pool(request.id).terms.maturity, "--ratio 150")).head
+          val line = s"lend-series ${request.id} --order ${order.id}"
+          val notes = w.notes(e, line)
+          w.cli(e, line)
+          notes
+        }
+        // Room for one loan of 520 and not for two.
+        val pool = w.seed(usdPool.copy(value = erg("20000"), tokens = usdPool.tokens.init :+ Token(SigUsd, 52000L * 100 / percent + 3)))
+        lend().exists(_.contains("over the")) shouldBe false
+        w.notes(o, s"deposit-series ${request.id} --amount 100").exists(_.contains("over the")) shouldBe false
+        lend().find(_.contains("over the")).get should include(s"$percent% of the SigUSD")
+        w.notes(o, s"deposit-series ${request.id} --amount 100").exists(_.contains("over the")) shouldBe true
+        w.notes(o, s"deposit-series ${request.id} --amount 100 --queue").exists(_.contains("over the")) shouldBe true
+        w.prints(o, s"series ${request.id}") should include("over the")
+        w.works.exists(_.startsWith("lend-series")) shouldBe false
+        w.chain.unspent.remove(pool.id.toString)
+        w.notes(o, s"deposit-series ${request.id} --amount 100").exists(_.contains(StandardAuctionCheck.DepthUnchecked)) shouldBe true
+      }
+    }
   }
 
   property("a swap's cost is the least input that buys the amount, in every kind of pool and both ways") {

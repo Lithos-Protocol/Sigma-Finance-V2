@@ -208,14 +208,15 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
   private val dutchAsset: ErgoId = ErgoId.create("ef" * 32)
 
   /**
-   * A Dutch vault for `share` in `state`, its auction begun at `start`: a 7 ERG repayment, 200% falling to 150% over
-   * 500 blocks, expiry 2160, Dutch threshold. `held` is its nanoERG; `assets` what it holds besides the reserve.
+   * A Dutch vault for `share` in `state`, its auction begun at `start` unless that is 0: a 7 ERG repayment, 200% halving
+   * every 500 blocks down to 150%, expiry 2160, Dutch threshold. `held` is its nanoERG; `assets` what it holds besides the reserve.
    */
   private def dutchVault(w: World, share: ErgoId, state: Byte, start: Long, held: Long,
                          assets: Seq[Token] = Seq(Token(collateralToken, 100L))): UTXO =
     UTXO(protocol.contracts.dutchVault, held, Token(share, 1001L) +: assets,
       Seq(bytesValue(dutchAsset.getBytes), longsValue(1000L, 1000L, erg("0.002")), ErgoValue.of(state),
-        longsValue(erg("7"), 20000L, 15000L, 500L, 2160L, Long.MaxValue, start), bytesValue(Array.emptyByteArray)), Some(w.h))
+        longsValue(Seq(erg("7"), 20000L, 15000L, 500L, 2160L, Long.MaxValue, start) ++ (if (start == 0L) Nil else Seq(SalePricing.Whole, held)): _*),
+        bytesValue(Array.emptyByteArray)), Some(w.h))
 
   property("Dutch excess auction: a pull holding the floor opens it, buy-lot pays its falling price, claims wait for its end") {
     withCtx { ctx =>
@@ -235,20 +236,18 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       pulled.excess shouldBe true
       pulled.auctionStart shouldBe w.h.toLong
 
-      // Open: 7 ERG at 200% at the start, falling to nothing over 500 blocks; claims wait for the end.
+      // Open: 7 ERG at 200% at the start, halving every 500 blocks with no floor; claims wait for the expiry.
       val open = w.seed(dutchVault(w, s2, 4.toByte, w.h.toLong, erg("10.5")))
       val v = w.app(e).shareVaults().find(_.shareId == s2).get
-      v.claimableFrom shouldBe w.h + 500L
-      w.app(e).excessPrice(v, w.h.toLong) shouldBe Some(erg("14"))
+      v.claimableFrom shouldBe w.h + 2160L
+      Seq(0L, 500L, 1000L, 2159L).map(t => v.price(w.h + t)) shouldBe Seq(erg("14"), erg("7"), erg("3.5"), BigInt(735875000L))
       refused(w.app(l).claimShares(s2.toString, Some(100L))) should include("excess auction runs until")
       w.run(e, w.app(e).buyLot(open.id.toString))
       w.app(e).shareVaults().find(_.shareId == s2).get.state shouldBe Some(2.toByte)
 
-      // Over: its price reached zero; the lot cannot be bought, and a claim takes its part in kind.
-      val over = w.seed(dutchVault(w, s3, 4.toByte, w.h.toLong - 500L, erg("10.5")))
-      val ended = w.app(e).shareVaults().find(_.shareId == s3).get
-      w.app(e).excessPrice(ended, w.h.toLong) shouldBe None
-      refused(w.app(e).buyLot(over.id.toString)) should include("reached zero")
+      // Over: its expiry passed; the lot cannot be bought, and a claim takes its part in kind.
+      val over = w.seed(dutchVault(w, s3, 4.toByte, w.h.toLong - 2160L, erg("10.5")))
+      refused(w.app(e).buyLot(over.id.toString)) should include("could not land in time")
       w.run(l, w.app(l).claimShares(s3.toString, Some(250L)))
       w.tokens(l).get(collateralToken) shouldBe Some(25L)
       w.app(l).shareVaults().find(_.shareId == s3).get.state shouldBe Some(3.toByte)
@@ -353,7 +352,7 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       val sigVault = w.seed(UTXO(protocol.contracts.dutchVault, erg("0.002"),
         Token(s4, 1001L) +: Token(SigUsd, 1000L) +: thinNft +: fatTokens,
         Seq(bytesValue(bigAsset.getBytes), longsValue(1000L, 1000L, erg("0.002")), ErgoValue.of(4.toByte),
-          longsValue(1000L, 10000L, 8000L, 500L, 2160L, 2000000L, w.h.toLong), bytesValue(SigUsd.getBytes)), Some(w.h)))
+          longsValue(1000L, 10000L, 8000L, 500L, 2160L, 2000000L, w.h.toLong, SalePricing.Whole, 1000L), bytesValue(SigUsd.getBytes)), Some(w.h)))
       // State-4 buyLot sells thinNft + lotERG, keeps 15 fat tokens + SigUSD (> 2,777 B), and funds >= 360 nanoERG/byte.
       val afterSale = w.run(e, w.app(e).buyLot(sigVault.id.toString))
       afterSale.getOutputsToSpend.get(0).getValue.longValue should be > MinBox
@@ -465,15 +464,13 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
       val bigAsk = protocol.asAsk(bigAskUtxo).get
       refused(w.app(e).askPrice(bigAsk, 4L)) should include("outside the supported amount range")
 
-      // R-1: overflowing lotTarget & excessPrice refused cleanly on extreme repayment * openingBps.
+      // R-1: an overflowing auction price is refused cleanly on extreme repayment * openingBps.
       val extremeDutch = w.seed(UTXO(protocol.contracts.dutchVault, erg("1"),
         Seq(Token(ErgoId.create("e3" * 32), 1001L), Token(collateralToken, 10L)),
         Seq(bytesValue(dutchAsset.getBytes), longsValue(1000L, 1000L, erg("0.002")), ErgoValue.of(4.toByte),
-          longsValue(Long.MaxValue / 2L, 50000L, 10000L, 500L, 2160L, Long.MaxValue, w.h.toLong),
+          longsValue(Long.MaxValue / 2L, 50000L, 10000L, 500L, 2160L, Long.MaxValue, w.h.toLong, SalePricing.Whole, 0L),
           bytesValue(Array.emptyByteArray)), Some(w.h)))
-      val extremeV = protocol.asShareVault(extremeDutch).get
-      refused(w.app(e).lotTarget(extremeV, w.h.toLong)) should include("exceeds the supported amount range")
-      refused(w.app(e).excessPrice(extremeV, w.h.toLong)) should include("exceeds the supported amount range")
+      refused(w.app(e).buyLot(extremeDutch.id.toString)) should include("exceeds the supported amount range")
 
       // R-4: ERG offer with large fixed batcherFee & rising curve has an interior-only feasible maturity in [1000, 10000].
       w.run(b, w.app(b).createOrder(loan(principal = erg("5"), repayment = erg("10"), collateralErg = erg("20"),

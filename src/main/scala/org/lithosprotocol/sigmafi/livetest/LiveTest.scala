@@ -188,6 +188,7 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
       }
     }
     def bond(id: String): Option[StdBond] = box(id).flatMap(protocol.asBond)
+    def vault(id: String): Option[StdSettlement] = box(id).flatMap(protocol.asSettlement)
   }
 
   private sealed trait TxState
@@ -301,6 +302,7 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     case Gate.Expired(_, b) => Seq(b)
     case Gate.Unexpired(_, b) => Seq(b)
     case Gate.Recollateralizable(b) => Seq(b)
+    case Gate.Collectable(b) => Seq(b)
     case Gate.Reached(h) => Seq(h)
     case Gate.Before(h) => Seq(h)
     case Gate.QuietBatch(bs) => bs
@@ -334,6 +336,11 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
       case Gate.Recollateralizable(b) => look.bond(vr(b)).map(_.recollateralizableFrom) match {
         case Some(h) if v.reached(h) => None
         case Some(h) => Some(Waiting(s"bond ${short(vr(b))} can take collateral from height $h", Some(h)))
+        case None => unread(vr(b))
+      }
+      case Gate.Collectable(b) => look.vault(vr(b)) match {
+        case Some(x) if x.collectableFrom.forall(v.reached(_)) => None
+        case Some(x) => Some(Waiting(s"the sale in ${short(vr(b))} is down to 110% at height ${x.collectableFrom.get}", x.collectableFrom))
         case None => unread(vr(b))
       }
       case Gate.Reached(h) =>
@@ -928,7 +935,11 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     val commands = session.withStandard(launch, state.chain) { (app, _) =>
       val next = app.height.toLong + 1L
       val mine: Array[Byte] => Boolean = app.isOwnHash
-      val settled = app.settlements().map(_.asset).toSet
+      val vaults = app.settlements()
+      // A sale nobody has to wait out: whoever holds the claim, or owes the loan, may buy what ends it.
+      val (ready, onSale) = vaults.partition(_.collectable(app.height.toLong))
+      val settled = ready.map(_.asset).toSet
+      onSale.filter(v => app.walletHolds(v.asset) || v.sale.exists(s => mine(s.borrowerHash))).map(v => s"buy-lot ${v.asset}") ++
       app.orders().filter(o => mine(o.borrowerHash)).map(o => s"cancel-order ${o.box.id}") ++
         app.offers().filter(o => mine(o.ownerHash)).map(o => s"cancel-offer ${o.box.id}") ++
         app.asks().filter(a => mine(a.sellerHash)).map(a => s"cancel-ask ${a.box.id}") ++
@@ -940,12 +951,15 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
           if (v.holding && settled.contains(v.bondAsset)) s"pull ${v.box.id}" else s"claim-shares ${v.shareId}") ++
         app.bonds().filter(b => mine(b.borrowerHash)).map(b =>
           if (next < b.maturity) s"repay ${b.box.id}" else s"liquidate ${b.box.id}") ++
-        app.settlements().filter(s => app.walletHolds(s.asset)).map(s => s"claim ${s.asset}") ++
+        ready.filter(s => app.walletHolds(s.asset)).map(s => s"claim ${s.asset}") ++
         app.seriesRequests().filter(r => mine(r.creatorHash)).map(r => s"cancel-series ${r.box.id}") ++
         (app.seriesIntents().filter(i => mine(i.ownerHash)).map(_.box) ++
           app.protectedOrders().filter(o => mine(o.ownerHash)).map(_.box)).map(b => s"cancel-series-order ${b.id}") ++
         app.seriesPools().filter(p => app.walletHolds(p.lpId) && next > p.terms.maturity && app.seriesVerified(p)).flatMap { p =>
-          app.positions(p).collect { case SeriesPosition(s, SettledPosition(v)) if v.liquidated => s"pull-slot ${s.box.id}" } ++
+          app.positions(p).collect {
+            case SeriesPosition(s, SettledPosition(v)) if v.liquidated => s"pull-slot ${s.box.id}"
+            case SeriesPosition(s, AuctionPosition) => s"buy-slot ${s.box.id}"
+          } ++
             (if (p.empty) Nil else Seq(s"sweep-series ${p.lpId}")) :+ s"redeem-series ${p.lpId}"
         }
     }

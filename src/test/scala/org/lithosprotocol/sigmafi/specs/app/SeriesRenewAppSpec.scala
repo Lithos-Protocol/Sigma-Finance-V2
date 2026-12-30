@@ -12,7 +12,7 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
 
   private val cycle = 9000L
   private def renewing(s: Scene, extra: String = ""): Scene = new Scene(s.m) {
-    override val create: String = s.create.replace("--term 4000", "--term 9000") + s" --renews $cycle --window 720 --auction-expiry 360 $extra"
+    override val create: String = s.create.replace("--term 4000", "--term 9000") + s" --renews $cycle --window 720 $extra"
   }
   private def back(s: Scene, n: Int): String = Units.amount(s.raw(n) * 105 / 100, s.m).split(" ").head
 
@@ -36,11 +36,16 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       w.at(first.maturity.toInt)
       w.no(e, s"renew-series $id") should include("not swept yet")
       w.works.exists(_.startsWith("renew-series")) shouldBe false
-      w.at(first.maturity.toInt + StandardProtocol.AuctionBlocks.toInt)
-      w.cli(e, s"liquidate ${w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id}")
-      w.cli(e, s"pull-slot ${w.loans(id).head.slot.box.id}")
-      w.at(w.loans(id).head.slot.auctionEnd.toInt + 1)
-      w.cli(o, s"buy-slot ${w.loans(id).head.slot.box.id}")
+      w.runBatch().filter(_._1.startsWith("pack")).map(_._2) shouldBe Seq(true)
+      w.unsold(order.id)
+      w.runBatch().filter(_._1.startsWith("pull-slot")).map(_._2) shouldBe Seq(true)
+      val lot = w.loans(id).head.slot
+      w.at(lot.auctionEnd.toInt - 1)
+      w.works.exists(_.startsWith("buy-slot")) shouldBe false
+      // From here on the lot is free, and a batcher takes it so that the series can go on.
+      w.at(lot.auctionEnd.toInt)
+      w.no(e, s"buy-slot ${lot.box.id} --percent 50") should include("only goes whole")
+      w.runBatch().filter(_._1.startsWith("buy-slot")).map(_._2) shouldBe Seq(true)
       w.cli(e, s"sweep-series $id")
 
       // The queued exit goes first, then the window opens.
@@ -145,10 +150,10 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       w.prints(o, s"series ${open(w, s)}") should not include "renews"
       w.no(l, s"${s.create} --window 720") should include("add --renews")
       w.no(l, s"${s.create} --renews 0") should include("positive whole number")
-      w.no(l, s"${s.create} --renews 4000 --window 720") should include("too short for a slow default")
+      w.no(l, s"${s.create} --renews 3000 --window 720") should include("too short for a slow default")
       w.no(l, s"${renewing(s).create.replace("--window 720", "--window 719")}") should include("at least 720 blocks")
       w.no(l, s"${s.create} --renews 9000 --window 720 --cutoff ${w.h + 2100}") should include("over four times")
-      w.no(l, s"${s.create} --auction-expiry 1801") should include("within 2160 blocks")
+      w.no(l, s"${s.create} --auction-expiry 1801") should include("within 180 blocks")
     }
   }
 
@@ -179,7 +184,9 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
     }
   }
 
-  for (m <- Market.withOracle) property(s"$m a cash lot sent to auction by an old vault stamp is divided and swept by the next batch") {
+  private def counted(n: Long): Array[Byte] = java.nio.ByteBuffer.allocate(8).putLong(n).array
+
+  for (m <- Market.withOracle) property(s"$m a cash lot sent to auction by an old vault stamp is closed and swept by the next batch") {
     withCtx { ctx =>
       val w = funded(ctx)
       val s = Scene(m)
@@ -189,7 +196,8 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       w.cli(e, s"lend-series $id --order ${order.id}")
       w.at(w.pool(id).terms.maturity.toInt)
       val bond = w.loans(id).head.state.asInstanceOf[LivePosition].bond.box.id
-      if (s.erg) w.cli(o, s"liquidate $bond") else w.cli(o, s"buy-lot $bond")
+      w.cli(o, s"liquidate $bond")
+      if (!s.erg) w.cli(o, s"buy-lot ${order.id}")
       // What someone who pulls the lot into the auction leaves: the slot at auction with only currency in it.
       val held = w.loans(id).head
       val vault = held.state.asInstanceOf[SettledPosition].settlement.box
@@ -197,12 +205,14 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       w.chain.unspent.remove(vault.id.toString)
       val moved = w.seed(held.slot.box.toUTXO.setValue(held.slot.box.value - held.slot.pullFee + vault.value)
         .setTokens(held.slot.marker +: vault.tokens.drop(1): _*)
-        .withRegNum(4, bytesValue(Array.emptyByteArray)).withRegNum(5, bytesValue(Array.emptyByteArray)).withRegNum(6, bytesValue(Array.emptyByteArray))
+        .withRegNum(4, bytesValue(counted(SalePricing.Whole))).withRegNum(5, bytesValue(counted(if (s.erg) vault.value else vault.tokens(1).amount)))
+        .withRegNum(6, bytesValue(Array.emptyByteArray))
         .withRegNum(8, longsValue(held.slot.terms.updated(9, w.now.toLong): _*)).withRegNum(9, org.ergoplatform.appkit.ErgoValue.of(Auctioning)))
       def raw(in: org.lithosprotocol.sigmafi.mutations.InputUTXO) = in.input.asInstanceOf[org.ergoplatform.appkit.impl.InputBoxImpl].getErgoBox
       w.chain.txs(moved.input.getTransactionId) = FakeTx(Seq(raw(held.slot.box), raw(vault)), Seq(raw(moved)))
       val lot = w.loans(id).head.slot
-      lot.cashLot shouldBe true
+      // Its cash already reaches the opening, so nothing is asked for it.
+      lot.price(w.now) shouldBe 0
       w.notes(e, s"buy-slot ${lot.box.id}").head should include("pay 0")
       w.works should contain(s"buy-slot ${lot.box.id}")
       w.runBatch().filter(_._1.startsWith("buy-slot")).map(_._2) shouldBe Seq(true)

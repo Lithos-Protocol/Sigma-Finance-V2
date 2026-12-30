@@ -35,7 +35,7 @@ class SeriesBatchStallSpec extends AnyPropSpec with SeriesAppSupport with Matche
     s"""{ sigmaProp(SELF.R4[Coll[Byte]].get == fromBase16("${"ab" * 2800}")) }"""))
 
   private def renewing(w: SeriesWorld, s: Scene): org.ergoplatform.sdk.ErgoId = {
-    val request = w.cli(lender(w.ctx), s.create.replace("--term 4000", "--term 9000") + " --renews 9000 --window 720 --auction-expiry 360").head
+    val request = w.cli(lender(w.ctx), s.create.replace("--term 4000", "--term 9000") + " --renews 9000 --window 720").head
     w.cli(executor(w.ctx), s"mint-series ${request.id}")
     request.id
   }

@@ -75,15 +75,15 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val known = standardRules(m)
     Seq(("collateral policy", "ERG/SigUSD oracle ratio", r.policy, known.policy),
       ("pricing rule", "average of the rate curve", r.pricing, known.pricing),
-      ("settlement rule", "falling auction, surplus to the borrower", r.settlement, known.settlement))
+      ("settlement rule", "falling auction in parts, all of it the series'", r.settlement, known.settlement))
       .map { case (role, name, has, of) => role -> (if (has.sameElements(of)) Some(name) else None) }
   }
   /** The roles whose expression this client does not know. It lends, deposits and settles nothing by a rule it cannot read. */
   def unknownRules(m: Market, r: SeriesRules): Seq[String] = ruleNames(m, r).collect { case (role, None) => role }
   private def knownSettlement(s: SeriesSlot): Boolean = s.settlementHash.sameElements(standardRules(s.market).settlement)
-  /** What the slot and borrower must hold together to buy a lot now: by the rule, or by the contract's last resort if unknown here. */
-  def salePrice(s: SeriesSlot): Option[Long] =
-    if (knownSettlement(s)) Some(s.target(height.toLong)) else s.lastResort(height.toLong)
+  /** What all that is left of a position's lot costs now: by the rule, or by the contract's last resort if unknown here. */
+  def salePrice(s: SeriesSlot): Option[BigInt] =
+    if (knownSettlement(s)) Some(SalePricing.cost(s.price(height.toLong), 0L, s.left)) else s.lastResort(height.toLong).map(t => BigInt(t - s.held))
   private def underRule(s: SeriesSlot): InputUTXO =
     s.box.withCtxVar(0.toByte, intValue(0)).withCtxVar(8.toByte, bytesValue(series.market(s.market).auctionSettlement.valueBytes))
 
@@ -130,7 +130,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       else if (b.feeReserve < o.feeReserve) Some(s"its liquidation reserve is under the offer's ${Fmt.erg(o.feeReserve)}")
       else if (!protocol.cover(b, p.price).exists { case (c, d) => c * 10000 >= d * b.payload(0) })
         Some(s"it is at ${protocol.ratioBps(b, p.price).fold("?")(Units.percent)}, under its own ${Units.percent(b.payload(0))} ratio")
-      else if (protocol.reserveOverCharge(b, p.price)) Some("its liquidation reserve is worth more than the 5% charge")
+      else if (protocol.reserveOverLimit(b, p.price)) Some("its liquidation reserve is worth more than 5% of its repayment")
       else None
     case SettledPosition(v) => Some(if (v.liquidated) "liquidated" else "repaid, not swept yet")
     case AuctionPosition => Some("its collateral is for sale")
@@ -200,9 +200,13 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       else if (selling && now < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can buy them, or deposit instead")
       else if (selling) Seq("lend offers that take pooled units can buy them, if the series' collateral floor, oracle age and reserve are at least their own" +
         (if (t.renews) s", and their longest term reaches height ${t.maturity + t.cycle}" else ""))
-      else Seq(s"you redeem them yourself from height ${t.maturity} (`redeem-series ${p.lpId}`), once its loans are settled; a default can delay that by up to five days")) ++
+      else Seq(s"you redeem them yourself from height ${t.maturity} (`redeem-series ${p.lpId}`), once its loans are settled; a default can delay that by up to 12 hours")) ++
       (if (selling) Nil else stayNotes(t))
   }
+
+  /** Every position of a genuine open series whose collateral is for sale. */
+  def auctioningSlots(): Seq[SeriesSlot] = seriesPools().filter(p => !p.empty && seriesVerified(p)).flatMap(positions)
+    .collect { case SeriesPosition(s, AuctionPosition) => s }
 
   private def slotOf(id: String): SeriesSlot = {
     val s = series.asSlot(unspent(id)).getOrElse(fail(s"$id is not a series position"))
@@ -212,7 +216,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
   }
 
   /**
-   * The script a slot returns a borrower's surplus to. A purchase and a pull disclose it. If the transaction that made
+   * The script of the borrower a slot names. A purchase and a pull disclose it. If the transaction that made
    * this slot did not, it is looked up the same way at each slot this one came from, then as the script the bond's fill paid.
    */
   private[standard] def slotBorrowerTree(s: SeriesSlot): ErgoTree = {
@@ -226,7 +230,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         .orElse(if (hops == 0) None else before(slot).flatMap(along(_, hops - 1)))
     along(s, 4)
       .filter(t => hashOf(t).sameElements(s.borrowerHash))
-      .getOrElse(fail(s"cannot find the script position ${s.box.id} returns a borrower's surplus to"))
+      .getOrElse(fail(s"cannot find the borrower's script that position ${s.box.id} names"))
   }
 
   // ═══ GENESIS ══════════════════════════════════════════════════════════════
@@ -258,7 +262,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet",
         s"wallets will show its units as ${StandardMetadata.seriesName(wallet.id)}") ++
         m.token.map(_ => s"ERG for loans' boxes, reserves and fees: ${Fmt.erg(ergReserve)}, part of what the units claim").toSeq ++
-        describeTerms(m, terms) ++ terms.unsoldToOffers.map(why => s"WARNING: no lend offer will buy units of this series: $why").toSeq ++
+        describeTerms(m, terms) ++
+        (if (m.token.isDefined && terms.collateralFloorBps < StandardProtocol.SigUsdComfort) Seq(s"WARNING: SigUSD often trades above $$1, so a series in it is " +
+          s"better with a collateral floor of at least ${Units.percent(StandardProtocol.SigUsdComfort)}") else Nil) ++ terms.unsoldToOffers.map(why => s"WARNING: no lend offer will buy units of this series: $why").toSeq ++
         Seq(s"any batcher mints it for its ${Fmt.erg(mintFee)} fee; output 0 is the request (`mint-series`, `cancel-series`)",
           if (terms.renews) "nothing can change a series' terms once it is minted; only its dates move on, one cycle at a time"
           else "nothing can change a series' terms once it is minted, and deposits stop at the cutoff"))
@@ -284,15 +290,13 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         (if (t.loanCharge > 0L) s" and ${Units.amount(t.loanCharge, m)}" else ""),
       s"collateral: at least ${Units.percent(t.collateralFloorBps)} of the repayment, at an oracle price at most ${t.oracleAge} blocks old, " +
         s"in at most ${t.maxTokens} tokens; loans of at least ${Units.amount(t.minLoan, m)} and ${t.minBlocks} blocks",
-      s"after a default: the collateral is auctioned from ${Units.percent(t.openingBps)} of the repayment to ${Units.percent(t.floorBps)} over " +
-        s"${t.fall} blocks, holds to ${t.expiry}, then falls to nothing over ${t.fallback}; the borrower gets back what is over " +
-        s"the repayment, a ${Units.percent(t.liquidationChargeBps)} charge and the ${Fmt.erg(t.reserve)} liquidation reserve") ++
-      (if (t.openingBps >= 10000L + t.liquidationChargeBps) Nil
-       else Seq(s"NOTE: the auction opens at ${Units.percent(t.openingBps)}, under the ${Units.percent(10000L + t.liquidationChargeBps)} a defaulted loan owes the " +
-         "series, so it can recover less than that even when the collateral is worth more")) ++
-      (if (t.floorBps <= 10000L + StandardProtocol.ChargeBps) Nil
-       else Seq(s"NOTE: a bond keeps at most ${Units.percent(10000L + StandardProtocol.ChargeBps)} of the repayment for the series when it can, so a lot is rarely " +
-         s"worth the ${Units.percent(t.floorBps)} floor: expect it to wait for the fallback")) ++
+      s"after a default: the loan's own sale raises ${Units.percent(10000L + SalePricing.ChargeBps)} of the repayment and returns the rest to the borrower. Collateral it " +
+        s"does not sell is auctioned by the series, in parts, from ${Units.percent(t.openingBps)} down to ${Units.percent(t.floorBps)}, halving every ${t.fall} blocks; it holds there to block " +
+        s"${t.expiry}, then falls to nothing over ${t.fallback}. The series keeps all of it",
+      s"every loan's collateral also covers a ${Units.percent(t.liquidationChargeBps)} charge and the ${Fmt.erg(t.reserve)} liquidation reserve") ++
+      (if (t.openingBps >= 10000L + SalePricing.ChargeBps) Nil
+       else Seq(s"NOTE: the auction opens at ${Units.percent(t.openingBps)}, under the ${Units.percent(10000L + SalePricing.ChargeBps)} the loan's own sale stops at: " +
+         "collateral left beside that much cash is free from the start")) ++
       (if (m.token.isEmpty) Nil
        else if (t.ergTarget == 0L) Seq("nobody is paid to refill the ERG it lends with: only gifts can (`refill-series --gift`)")
        else Seq(s"it buys ERG for its loans' costs from anyone, up to ${Fmt.erg(t.ergTarget)} held, at the oracle price plus ${Units.percent(t.refillPremiumBps)}"))
@@ -383,8 +387,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
         Some(s"the collateral is at ${protocol.ratioBps(bond, o.price).fold("?")(Units.percent)}, under the series' ${Units.percent(t.collateralFloorBps)}")
       case Some(o) if protocol.belowOwnRatio(bond, o.price) =>
         Some(s"the bond is under its own ${Units.percent(bond.payload(0))} ratio, so it could be liquidated at once")
-      case Some(o) if protocol.reserveOverCharge(bond, o.price) =>
-        Some(s"the bond's ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than the 5% charge on its ${Units.amount(face, m)} repayment")
+      case Some(o) if protocol.reserveOverLimit(bond, o.price) =>
+        Some(s"the bond's ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than 5% of its ${Units.amount(face, m)} repayment")
       case _ => None
     }
   }
@@ -432,7 +436,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val spend = purchaseInput(p, _.fillPrimary).withCtxVar(4.toByte, intValue(3))
     prepare(s"Lend from series $seriesId to order $orderId",
       plan(Seq(orderInput(order), spend), Seq(slot, bondOut, principal, next), minted = Some(asset), dataInputs = o.map(_.box).toSeq),
-      lendNotes(p, order.principal, order.repayment, primary = true))
+      lendNotes(p, order.principal, order.repayment, primary = true) ++ depthNotes(p, order.repayment))
   }
 
   /** The order as this series would fill it, and the bond that would make. */
@@ -460,7 +464,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       .withCtxVar(4.toByte, bytesValue(origin))) { case (b, (id, i)) => b.withCtxVar(id.toByte, intValue(i)) }
     prepare(s"Buy bond ${bond.asset} for series $seriesId", plan(Seq(askInput(ask, 0, None), spend),
       Seq(askPayout(ask, 1L, price), slot, next), dataInputs = bond.box +: o.map(_.box).toSeq),
-      lendNotes(p, price, bond.repayment, primary = false))
+      lendNotes(p, price, bond.repayment, primary = false) ++ depthNotes(p, bond.repayment))
   }
 
   private[standard] def seriesAsk(p: SeriesPool, ask: StdAsk): (StdBond, Long) = {
@@ -533,7 +537,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       fail(s"$off of the series' ${p.count} loans ended in a liquidation, or cannot be read, and are not swept yet: " +
         "the price still counts them in full, so a deposit now could pay for a loss. Wait for the sweep (`sweep-series`), or pass --allow-unswept")
     val short = shortLoans(held)
-    (if (off == 0L) Nil else Seq(s"WARNING: $off loan(s) liquidated or not found still count in full in the price (--allow-unswept)")) ++
+    depthNotes(p) ++ (if (off == 0L) Nil else Seq(s"WARNING: $off loan(s) liquidated or not found still count in full in the price (--allow-unswept)")) ++
       (if (short == 0) Nil else Seq(s"WARNING: $short live loan(s) hold less oracle-priced collateral than they repay, but count in full in the price"))
   }
 
@@ -825,80 +829,75 @@ trait StandardSeries extends AppBase { self: StandardApp =>
 
   // ═══ SETTLEMENT ═══════════════════════════════════════════════════════════
 
-  /** A currency output returning a borrower's surplus, tagged with the position it came from. */
-  private def surplusOutput(s: SeriesSlot, surplus: Long): UTXO = {
-    val base = UTXO(Contract(slotBorrowerTree(s)), if (s.erg) surplus else MinBox,
-      s.market.token.map(Token(_, surplus)).toSeq, Seq(bytesValue(s.box.id.getBytes)))
-    base.setValue(math.max(base.value, minBoxValue(base)))
+  private def movedSlot(s: SeriesSlot, value: Long, tokens: Seq[Token], state: Byte, start: Long, count: Seq[Long] = Nil): UTXO = {
+    def counted(i: Int) = count.lift(i).fold(Array.emptyByteArray)(java.nio.ByteBuffer.allocate(8).putLong(_).array)
+    UTXO(Contract(s.box.input.getErgoTree), value, tokens, (0 to 2).map(i => bytesValue(counted(i))) ++
+      Seq(bytesValue(s.ids), longsValue(s.terms.updated(9, start): _*), ErgoValue.of(state)))
   }
 
-  private def movedSlot(s: SeriesSlot, value: Long, tokens: Seq[Token], state: Byte, start: Long): UTXO =
-    UTXO(Contract(s.box.input.getErgoTree), value, tokens, Seq.fill(3)(bytesValue(Array.emptyByteArray)) ++
-      Seq(bytesValue(s.ids), longsValue(s.terms.updated(9, start): _*), ErgoValue.of(state)))
-
   /**
-   * Bring a settled bond's payout into its position. Collateral that is not all lending currency goes to auction at
-   * once. A payout in the lending currency is split right here between the series and the borrower; in a SigUSD series
-   * up to 0.01 ERG beside it goes to the series.
+   * Bring a settled bond's payout into its position. A loan's own sale usually leaves the lending currency alone, which is
+   * ready to sweep at once (in a SigUSD series with up to 0.01 ERG beside it). Collateral that sale did not sell goes to the
+   * series' own auction. All of it is the series': the borrower got their part in the loan's sale.
    */
   def pullSlot(slotId: String): Prepared = {
     val s = slotOf(slotId)
     val asset = s.asset.getOrElse(fail("the position's bond is already pulled"))
     val vault = settlementsOf(asset).find(_.box.tokens.head.amount == 2L).getOrElse(fail(s"bond $asset has not settled"))
-    slotBorrowerTree(s)
-    val proceeds = vault.proceeds
-    val cash = vault.liquidated && cashLot(s.market, vault.box.value, proceeds)
-    // A cash lot is divided by the settlement rule. If this client cannot run it, the lot may wait in the auction instead.
+    val vaultIn = collecting(vault)
+    slotBorrowerTree(s) // The slot names the borrower, so this transaction discloses them again.
+    val cash = vault.liquidated && cashLot(s.market, vault.box.value, vault.proceeds)
+    // The settlement rule takes a cash lot in. If this client cannot run it, the lot may wait in the auction instead.
     val old = height.toLong - vault.box.input.getCreationHeight > LastResortBlocks
     if (cash && !knownSettlement(s) && !old)
       fail("the series settles by a rule this client does not know, and the lot has not waited long enough to go without it")
     val auction = vault.liquidated && (!cash || !knownSettlement(s))
-    val divided = cash && !auction
-    val total = if (s.erg) vault.box.value else proceeds.map(_.amount).sum
-    val (kept, surplus) = if (divided) s.split(total) else (total, 0L)
-    // A SigUSD refund's box minimum comes out of the ERG the vault brought.
-    val nano = if (s.erg) kept else vault.box.value - (if (surplus > 0L) MinBox else 0L)
-    val tokens = if (divided) s.market.token.filter(_ => kept > 0L).map(Token(_, kept)).toSeq else proceeds
-    val next = movedSlot(s, addAmount(s.box.value - s.pullFee, nano), s.marker +: tokens,
-      if (auction) Auctioning else Ready, if (auction) height.toLong else 0L)
+    val total = if (s.erg) vault.box.value else vault.proceeds.filter(t => s.market.token.contains(t.id)).map(_.amount).sum
+    val next = movedSlot(s, addAmount(s.box.value - s.pullFee, vault.box.value), s.marker +: vault.proceeds,
+      if (auction) Auctioning else Ready, if (auction) height.toLong else 0L, if (auction) Seq(SalePricing.Whole, total) else Nil)
     if (boxSize(next) > MaxBoxSize) fail(s"the position would be ${boxSize(next)} bytes with its collateral, above Ergo's $MaxBoxSize")
-    val refund = if (surplus > 0L) Seq(surplusOutput(s, surplus)) else Nil
-    val base = if (divided) underRule(s) else s.box.withCtxVar(0.toByte, intValue(0))
-    val spend = refund.foldLeft(base)((b, _) => b.withCtxVar(2.toByte, intValue(1)))
-    prepare(s"Pull position $slotId", plan(Seq(spend, vault.box), next +: refund, burn = Seq(Token(asset, 3L))),
+    val spend = if (cash && !auction) underRule(s) else s.box.withCtxVar(0.toByte, intValue(0))
+    prepare(s"Pull position $slotId", plan(Seq(spend, vaultIn), Seq(next), burn = Seq(Token(asset, 3L))),
       Seq(if (!vault.liquidated) s"the loan was repaid: ${Units.amount(s.face, s.market)} is ready to sweep (`sweep-series` does both at once)"
-        else if (auction) s"the loan was liquidated: its collateral is now for sale from ${Units.percent(s.terms(4))} of the repayment (`buy-slot`)"
-        else s"the loan was liquidated for ${Units.amount(total, s.market)}: ${Units.amount(kept, s.market)} to the series" +
-          (if (surplus > 0L) s", ${Units.amount(surplus, s.market)} back to the borrower" else ""),
+        else if (auction) s"the loan's own sale raised ${Units.amount(total, s.market)}, and the series now sells the rest of the collateral from ${Units.percent(s.terms(4))} of the repayment, that included (`buy-slot`)"
+        else s"the loan's own sale raised ${Units.amount(total, s.market)}, ready to sweep",
         s"you keep the ${Fmt.erg(s.pullFee)} pull fee, less the miner fee"))
   }
 
   /**
-   * Buy the collateral a position is auctioning, at its price now. The price only falls, so a later block still accepts it.
-   * Under a settlement rule this client does not know, only the contract's own last resort is open to it.
+   * Buy from the collateral a position is auctioning, everything left unless `take` says less, for its share of the lot's
+   * price now. The price only falls, so a later block still accepts it. Once it is nothing the lot goes whole, for free.
+   * Under a settlement rule this client does not know, only the contract's own last resort is open, for all of it.
    */
-  def buySlot(slotId: String): Prepared = {
+  def buySlot(slotId: String, take: Take = TakeNeeded): Prepared = {
     val s = slotOf(slotId)
     if (!s.auctioning) fail("the position has no open auction")
     slotBorrowerTree(s)
+    val m = s.market
     val known = knownSettlement(s)
-    val total = salePrice(s).getOrElse(fail(
+    if (known && (s.left < 1L || s.left > SalePricing.Whole)) fail("the position's count of its lot is malformed: it cannot be bought")
+    val whole = if (known) s.price(height.toLong) else s.lastResort(height.toLong).map(t => BigInt(t - s.held)).getOrElse(fail(
       s"the series settles by a rule this client does not know; anyone may buy the lot without it after height ${s.auctionEnd}"))
-    val (kept, surplus) = if (known) s.split(total) else (total, 0L)
-    val base = soldSlot(s, kept)
+    val all = take match { case TakeNeeded | TakeAll | TakePart(10000L) => true; case _ => false }
+    if (!all && !known) fail("without the settlement rule the lot sells only whole: leave out --percent and --pay")
+    if (!all && whole == 0) fail("the lot is free now, and only goes whole: leave out --percent and --pay")
+    val sold = if (all) s.left else share(take, s.left, whole, s.left)
+    if (known) smallest(sold, s.left, whole, m)
+    val after = if (all) 0L else s.left - sold
+    val cost = if (known) SalePricing.cost(whole, 0L, sold) else whole
+    if (!cost.isValidLong) fail("the auction price exceeds the supported amount range")
+    val pay = cost.toLong
+    val raised = addAmount(s.held, pay)
+    val (keptErg, kept) = if (after == 0L) (0L, Nil) else s.stays(after)
+    val base = movedSlot(s, if (s.erg) addAmount(s.box.value, pay) else MinBox + s.sweepFee + keptErg,
+      (s.marker +: kept) ++ m.token.filter(_ => raised > 0L).map(Token(_, raised)), if (after == 0L) Ready else Auctioning, s.start,
+      if (after == 0L) Nil else Seq(after, s.heldAtStart))
     val next = base.setValue(math.max(base.value, minBoxValue(base)))
-    val refund = if (surplus > 0L) Seq(surplusOutput(s, surplus)) else Nil
-    val spend = refund.foldLeft(if (known) underRule(s) else s.box.withCtxVar(0.toByte, intValue(0)))((b, _) => b.withCtxVar(2.toByte, intValue(1)))
-    val ergLot = if (s.erg) 0L else math.max(0L, s.box.value - next.value - refund.map(_.value).sum)
-    prepare(s"Buy the collateral of position $slotId", plan(Seq(spend), next +: refund),
-      Seq(s"pay ${Units.amount(math.max(0L, total - s.held), s.market)} for ${Fmt.contents(ergLot, s.lot)}",
-        s"the series keeps ${Units.amount(kept, s.market)} of the ${Units.amount(s.owed, s.market)} it is owed" +
-          (if (surplus > 0L) s"; ${Units.amount(surplus, s.market)} goes back to the borrower" else "")))
+    prepare(s"Buy the collateral of position $slotId", plan(Seq(if (known) underRule(s) else s.box.withCtxVar(0.toByte, intValue(0))), Seq(next)),
+      boughtNotes(math.max(0L, s.box.value - next.value), s.lot, kept, pay, m, after) :+
+        (s"the series then holds ${Units.amount(raised, m)} for the ${Units.amount(s.face, m)} repayment" +
+          (if (after == 0L) ", ready to sweep" else s", and ${percentOf(after)} of the original lot stays on sale")))
   }
-
-  /** The slot once its lot is sold and it holds only `kept` of the lending currency. */
-  private def soldSlot(s: SeriesSlot, kept: Long): UTXO = movedSlot(s, if (s.erg) s.base + kept else MinBox + s.sweepFee,
-    s.marker +: s.market.token.filter(_ => kept > 0L).map(Token(_, kept)).toSeq, Ready, s.start)
 
   /**
    * Return up to 12 finished positions to the pool: ones already in cash, and repaid ones straight from the bond
@@ -1023,14 +1022,14 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val pools = seriesPools().filter(p => seriesVerified(p)).sortBy(_.lpId.toString).flatMap { p =>
       val pool = p.box.id.toString
       val held = positions(p)
-      val pulls = held.collect { case SeriesPosition(s, SettledPosition(v)) if v.liquidated && alone(s.pullFee) &&
+      val pulls = held.collect { case SeriesPosition(s, SettledPosition(v)) if v.liquidated && v.collectable(now) && alone(s.pullFee) &&
         (knownSettlement(s) || Try(pullSlot(s.box.id.toString)).isSuccess) =>
         Work(s"pull the liquidated bond ${v.asset} into series ${p.lpId}", s"pull-slot ${s.box.id}", s.pullFee, Set(s.box.id.toString, v.box.id.toString))
       }
-      // A cash lot someone sent to the auction has nothing for sale. Dividing it pays nothing, but its sweep then does.
-      val divisions = held.collect { case SeriesPosition(s, AuctionPosition) if s.cashLot && knownSettlement(s) && s.sweepFee > 2L * minerFee &&
+      // A lot nobody bought is free in the end, and holds up the series until someone takes it. That pays nothing, but its sweep then does.
+      val unsold = held.collect { case SeriesPosition(s, AuctionPosition) if knownSettlement(s) && s.price(now) == 0 && s.sweepFee > 2L * minerFee &&
         (!walletAvailable || Try(buySlot(s.box.id.toString)).isSuccess) =>
-        Work(s"divide the cash of series position ${s.box.id}, so that it can be swept", s"buy-slot ${s.box.id}", 0L, Set(s.box.id.toString))
+        Work(s"take what nobody bought of series position ${s.box.id}, so that it can be swept", s"buy-slot ${s.box.id}", 0L, Set(s.box.id.toString))
       }
       val refreshes = held.filter(h => old(h.slot.box)).flatMap(h => Try(slotRefresh(h.slot)).toOption.map(h.slot -> _)).filter(_._2.reward > 0L)
         .map { case (s, piece) => packWork(s"refresh series position ${s.box.id}", s"refresh ${s.box.id}", piece.reward, s.box) }
@@ -1084,7 +1083,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       loan.foreach { case (_, id, _) => used += id }
       val renewal = if (old(p.box) && alone(p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox)))
         Seq(Work(s"refresh the pool of series ${p.lpId}", s"refresh ${p.box.id}", p.box.value - StandardProtocol.refreshedValue(p.box.value, MinBox), Set(pool))) else Nil
-      pulls ++ divisions ++ refreshes ++ sweepWork ++ fillWork ++ renew ++ refill ++ loan.map(_._3) ++ renewal
+      pulls ++ unsold ++ refreshes ++ sweepWork ++ fillWork ++ renew ++ refill ++ loan.map(_._3) ++ renewal
     }
     mints ++ expired ++ pools
   }

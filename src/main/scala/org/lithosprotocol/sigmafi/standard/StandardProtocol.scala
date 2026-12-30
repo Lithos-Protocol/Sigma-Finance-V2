@@ -13,36 +13,71 @@ sealed trait LiquidationRule {
   def expression: Contract
 }
 
-/** ZC_Standard_AuctionLiquidation: nothing before maturity, then the collateral is auctioned for the debt. */
+/** ZC_Standard_AuctionLiquidation: nothing before maturity, then the lender's vault sells the collateral for the debt. */
 case class AtMaturity(expression: Contract) extends LiquidationRule {
-  def name = "maturity auction"
+  def name = "maturity sale"
 }
 
 /**
- * ZC_Standard_ERG_SigUSD_Liquidation: before maturity, strictly below the borrower's collateral ratio at a fresh
- * USD oracle price, the collateral is split at that price; from maturity on, the same auction. One expression
- * serves every market: it reads the loan's currency from the bond.
+ * ZC_Standard_ERG_SigUSD_Liquidation: the same sale, from maturity on or as soon as a fresh USD oracle price puts the
+ * collateral strictly below the borrower's ratio. The oracle decides when, never at what price. One expression serves
+ * every market: it reads the loan's currency from the bond.
  */
 case class OracleRatio(expression: Contract) extends LiquidationRule {
   def name = "oracle ratio"
 }
 
-/** What a liquidation can do with a bond at one height. */
+/** What a liquidation does with a bond's collateral at one height. Anyone may send it, and keeps the fee reserve. */
 sealed trait Liquidation
 
 /**
- * Anyone may settle it now. The vault gets `vaultErg` and `proceeds`; `back` is what the borrower gets, None when
- * nothing is due. `whole`: all the collateral goes to the lender.
+ * No sale is needed. The lender's plain vault gets `vaultErg` and `proceeds`; `back` is what the borrower gets, None
+ * when nothing is due. `whole`: all the collateral goes to the lender.
  */
 case class SettleNow(vaultErg: Long, proceeds: Seq[Token], back: Option[(Long, Seq[Token])], whole: Boolean) extends Liquidation
 
+/** All the collateral goes to the lender's vault, which sells it from `start`, in basis points of the repayment. */
+case class StartSale(start: Long) extends Liquidation
+
 /**
- * The collateral is up for sale: `price` in the loan's currency buys all of it, of which `debt` goes to the lender
- * and the rest to the borrower. Unsold at height `ends`, all of it goes to the lender.
+ * A loan's collateral on sale from the lender's vault (ZC_Standard_VaultSale), as the vault's R7 and R8 give it. `left` is
+ * what is unsold in billionths of the original lot, `own` the loan's currency the lot held at the start.
  */
-case class OnSale(price: Long, debt: Long, ends: Long) extends Liquidation {
-  def due: Long = price - debt
+case class LoanSale(box: InputUTXO, market: Market, repayment: Long, start: Long, began: Long, left: Long, own: Long,
+                    borrowerHash: Array[Byte]) {
+  import StandardProtocol.taken
+  def erg: Boolean = market.token.isEmpty
+  val debt: Long = SalePricing.debt(repayment).toLong
+  /** What has been raised: every unit of the loan's currency in the vault, the lot's own included. */
+  def held: Long = market.token.fold(box.value)(id => box.tokens.drop(1).filter(_.id == id).map(_.amount).sum)
+  def missing: Long = debt - held
+  /** What is for sale besides the currency: the tokens, and for a token loan the ERG over the box's own minimum. */
+  def lot: Seq[Token] = box.tokens.drop(1).filterNot(t => market.token.contains(t.id))
+  def lotErg: Long = if (erg) 0L else math.max(0L, box.value - MinBox)
+  /** The whole original lot's price at `height`, the currency it held at the start included. */
+  def price(height: Long): BigInt = SalePricing.price(repayment, start, height - began)
+  /** The first height at which the price is the debt, from when on the holder may collect. */
+  def collectableFrom: Long = began + Iterator.from(0).find(t => SalePricing.atDebt(repayment, start, t)).get
+  /** The first height at which the holder collects without the sale rule, whatever it says. */
+  def lastResort: Long = box.input.getCreationHeight.toLong + SalePricing.LastResort + 1L
+  /** What going from `left` to `after` costs at `height`. */
+  def cost(height: Long, after: Long): BigInt = SalePricing.cost(price(height), own, left - after)
+  /** The most billionths of the lot `amount` pays for at `height`. */
+  def bought(height: Long, amount: BigInt): Long = taken(amount, price(height) - own, left)
+  /** What stays of the lot after a purchase, rounded against the buyer: its ERG and its tokens. */
+  def stays(after: Long): (Long, Seq[Token]) = (SalePricing.stays(lotErg, left, after),
+    if (after == 0L) Nil else lot.map(t => Token(t.id, SalePricing.stays(t.amount, left, after))))
 }
+
+/** How much of a lot on sale to buy. */
+sealed trait Take
+/** What brings a loan's sale to its end: the rest of the debt, for its share of the lot. Everything left in other sales. */
+case object TakeNeeded extends Take
+case object TakeAll extends Take
+/** Basis points of what is left now. */
+case class TakePart(bps: Long) extends Take
+/** As much as `amount` of the loan's currency buys. */
+case class TakeFor(amount: Long) extends Take
 
 /**
  * A simple block yield moving in a straight line between two heights: the start yield up to `start`, the end
@@ -207,9 +242,25 @@ case class StdBond(box: InputUTXO, market: Market, terms: Seq[Long], principalTo
   def heldRepaymentAsset: Long = market.token.fold(collateralErg)(id => collateral.filter(_.id == id).map(_.amount).sum)
 }
 
+/** What a bond vault does with its contents until the unit's holder collects them. */
+sealed trait VaultState
+/** Nothing: the holder collects at any time. */
+case object PlainVault extends VaultState
+case class SellingVault(sale: LoanSale) extends VaultState
+/** It names a sale rule, or terms for ours, that this client cannot read. Only the vault's last resort is open. */
+case object UnknownSale extends VaultState
+
 /** A settlement at the bond vault: the bond's 2-unit reserve and its proceeds. */
-case class StdSettlement(box: InputUTXO, asset: ErgoId, bondId: Array[Byte], liquidated: Boolean) {
+case class StdSettlement(box: InputUTXO, asset: ErgoId, bondId: Array[Byte], liquidated: Boolean, state: VaultState = PlainVault) {
   def proceeds: Seq[Token] = box.tokens.drop(1)
+  def sale: Option[LoanSale] = state match { case SellingVault(s) => Some(s); case _ => None }
+  /** The first height at which the unit's holder may collect it, or None when that is at once. */
+  def collectableFrom: Option[Long] = state match {
+    case PlainVault => None
+    case SellingVault(s) => Some(math.min(s.collectableFrom, s.lastResort))
+    case UnknownSale => Some(box.input.getCreationHeight.toLong + SalePricing.LastResort + 1L)
+  }
+  def collectable(height: Long): Boolean = collectableFrom.forall(height >= _)
 }
 
 /**
@@ -236,7 +287,8 @@ case class StdShareRequest(box: InputUTXO, dutch: Option[Market], ownerHash: Arr
 /**
  * A share vault: ZC_Standard_FractionalVault or ZC_Standard_DutchAuctionVault. It holds the share's
  * N+1 reserve, then the bond unit until the pull, then the settlement's proceeds. For a Dutch vault,
- * `auction` is (repayment, opening bps, floor bps, length, expiry, in-kind threshold, start height) and
+ * `auction` is (repayment, opening bps, floor bps, blocks for the price to halve, expiry, in-kind threshold, start
+ * height), and once a pull opened an auction, what is left of the lot in billionths and the currency held then.
  * `state` is 0 repaid, 1 auction open short of the floor, 2 sold or nothing to sell, 3 paid in kind after an
  * auction, 4 excess auction open (the floor already held; meaningful only after the pull).
  */
@@ -246,27 +298,37 @@ case class StdShareVault(box: InputUTXO, dutch: Boolean, bondAsset: ErgoId, n: L
   def assets: Seq[Token] = box.tokens.drop(1)
   def holding: Boolean = assets.exists(_.id == bondAsset)
   def auctionOpen: Boolean = dutch && !holding && (state.contains(1.toByte) || state.contains(4.toByte))
-  /** An excess auction: the vault held the floor at the pull, and its thin lot sells from the opening down to zero. */
+  /** An excess auction: the vault held the floor at the pull, and only its thin items sell, together, with no floor. */
   def excess: Boolean = auctionOpen && state.contains(4.toByte)
   def currencyToken: Option[ErgoId] = currency.filter(_.length == 32).map(new ErgoId(_))
-  def auctionLength: Long = auction(3)
+  def halving: Long = auction(3)
   def auctionExpiry: Long = auction(4)
   def threshold: Long = auction(5)
   def auctionStart: Long = auction(6)
+  /** What is left of an auction's lot, in billionths, and the currency the vault held when it opened. */
+  def left: Long = auction(7)
+  def heldAtStart: Long = auction(8)
+  /** The first height at which holders may claim an unsold lot in kind: the auction's expiry. */
+  def claimableFrom: Long = auctionStart + auctionExpiry
+  /** What the vault holds of its currency now. */
+  def held: Long = currencyToken.fold(box.value)(id => assets.filter(_.id == id).map(_.amount).sum)
+  /** What is not the currency: the tokens, and for a token currency the nanoERG above the box minimum. */
+  def lot: Seq[Token] = assets.filterNot(t => currencyToken.contains(t.id))
+  def lotErg: Long = if (currencyToken.isEmpty) 0L else math.max(0L, box.value - MinBox)
+  /** The price of the whole original lot at `height`; in an excess auction, of its thin items, which sell together. */
+  def price(height: Long): BigInt = {
+    val Seq(repayment, opening, floor, _, _, _, began) = auction.take(7)
+    if (excess) SalePricing.thinPrice(repayment, opening, halving, height - began)
+    else SalePricing.backupPrice(repayment, opening, floor, halving, height - began, heldAtStart)
+  }
   /**
-   * The first height at which holders may claim an unsold lot in kind: a floor auction's expiry, or the end of an
-   * excess auction's fall, where its price reaches zero.
+   * What a sale going to `after` billionths leaves in the vault: its ERG and its tokens, in the vault's order. An excess
+   * auction leaves every item at or above the in-kind threshold for pro rata claims.
    */
-  def claimableFrom: Long = auctionStart + (if (excess) auctionLength else auctionExpiry)
-  /**
-   * The lot tokens a sale leaves in the vault, in the vault's order: none in a floor auction, which sells the whole
-   * lot; in an excess auction every one at or above the in-kind threshold, which the contract keeps for pro rata
-   * claims while the thin ones are sold.
-   */
-  def keptBySale: Seq[Token] =
-    if (!excess) Seq.empty else assets.filter(t => !currencyToken.contains(t.id) && t.amount >= threshold)
-  /** Whether a sale leaves a token currency's nanoERG above the box minimum: an excess sale does, unless it is thin. */
-  def saleKeepsErg: Boolean = excess && currencyToken.isDefined && box.value - MinBox >= threshold
+  def stays(after: Long): (Long, Seq[Token]) = {
+    def kept(n: Long): Long = if (excess) (if (n >= threshold) n else 0L) else SalePricing.stays(n, left, after)
+    (kept(lotErg), lot.flatMap(t => Some(kept(t.amount)).filter(_ > 0L).map(Token(t.id, _))))
+  }
 }
 
 /** An ask: a ZC_Standard_SaleOrder, or a ZC_Standard_PricedAsk (`priced`) priced by its R6 expression. */
@@ -470,12 +532,32 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
     lender <- longsReg(box, 9) if lender.length == 3 && lender(0) >= 0L && lender(0) <= box.value - MinBox
   } yield StdBond(box, m, terms.toSeq, principal, borrower, liq, lender(0), lender(1), lender(2))
 
-  def asSettlement(box: InputUTXO): Option[StdSettlement] =
-    if (!sameTree(box.input.getErgoTree, contracts.vault.ergoTree) || box.tokens.isEmpty || box.tokens.head.amount != 2L) None
+  /** The vault before December 2026, which every loan of released Lithos Clients still settles in. It never sells anything. */
+  val earlierVault: ErgoTree = org.lithosprotocol.sigmafi.app.NodeJson.tree(StandardPins.EarlierVault)
+
+  def asSettlement(box: InputUTXO): Option[StdSettlement] = {
+    val current = sameTree(box.input.getErgoTree, contracts.vault.ergoTree)
+    if ((!current && !sameTree(box.input.getErgoTree, earlierVault)) || box.tokens.isEmpty || box.tokens.head.amount != 2L) None
     else for {
       bondId <- bytesReg(box, 4) if bondId.length == 32
       path <- byteReg(box, 5) if path == 0.toByte || path == 1.toByte
-    } yield StdSettlement(box, box.tokens.head.id, bondId, path == 1.toByte)
+    } yield {
+      // As the vault reads it: R6 means something only after a default, so a repayment is plain whatever sits there.
+      val state = if (!current || path == 0.toByte || box.registers.size < 3) PlainVault
+        else saleOf(box).fold[VaultState](UnknownSale)(SellingVault(_))
+      StdSettlement(box, box.tokens.head.id, bondId, path == 1.toByte, state)
+    }
+  }
+
+  /** The sale a liquidated vault runs, when it is by our rule and on terms our rule can price. */
+  private def saleOf(box: InputUTXO): Option[LoanSale] = for {
+    rule <- bytesReg(box, 6) if rule.sameElements(contracts.saleRule.hashedValueBytes)
+    terms <- longsReg(box, 7) if terms.length == 5
+    owner <- bytesReg(box, 8) if owner.length == 32 || owner.length == 64
+    m <- Market.of(Some(owner.drop(32)).filter(_.nonEmpty).map(new ErgoId(_)))
+    if terms(0) > 0L && SalePricing.debt(terms(0)).isValidLong && terms(1) >= 0L && terms(1) <= SalePricing.MaxStart && terms(2) >= 0L &&
+      terms(3) > 0L && terms(3) <= SalePricing.Whole && terms(4) >= 0L && terms(4) < SalePricing.debt(terms(0))
+  } yield LoanSale(box, m, terms(0), terms(1), terms(2), terms(3), terms(4), owner.take(32))
 
   val askTemplateHash: Array[Byte] = templateHash(market(Market.Erg).saleOrder.ergoTree)
   val pricedAskTemplateHash: Array[Byte] = templateHash(market(Market.Erg).pricedAsk.ergoTree)
@@ -504,7 +586,7 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
       if box.tokens.nonEmpty
       asset <- bytesReg(box, 4) if asset.length == 32
       supply <- longsReg(box, 5) if supply.length == 3 && box.tokens.head.amount == supply(0) + 1L
-      auction <- if (dutch) longsReg(box, 7).filter(_.length == 7).map(_.toSeq) else Some(Seq.empty[Long])
+      auction <- if (dutch) longsReg(box, 7).filter(a => a.length == 7 || a.length == 9).map(_.toSeq) else Some(Seq.empty[Long])
       currency <- if (dutch) bytesReg(box, 8).map(Some(_)) else Some(None)
     } yield StdShareVault(box, dutch, new ErgoId(asset), supply(0), supply(1), supply(2), byteReg(box, 6), auction, currency)
   }
@@ -603,53 +685,57 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   }
 
   /**
-   * Whether the bond's collateral is strictly below its own oracle ratio at `price`: its rule then lets anyone
-   * liquidate it as soon as an oracle that fresh is read, paying the lender 105% of the repayment at that price.
+   * Whether the bond's collateral is strictly below its own oracle ratio at `price`: its rule then lets anyone put it on
+   * sale as soon as an oracle that fresh is read.
    */
   def belowOwnRatio(bond: StdBond, price: Long): Boolean =
     ownRatio(bond).exists(r => cover(bond, price).exists { case (c, d) => c * 10000 < d * r })
 
   /**
-   * Whether a bond's fee reserve is worth more than the 5% charge its rule adds to the debt. The collateral policy
-   * refuses it: whoever liquidates keeps the reserve, so its lender would lose the difference on a default.
+   * Whether a bond's fee reserve is worth more than 5% of its repayment. The collateral policy refuses it: whoever
+   * liquidates keeps the reserve, so it comes off the 10% charge a default brings the lender.
    */
-  def reserveOverCharge(bond: StdBond, price: Long): Boolean =
+  def reserveOverLimit(bond: StdBond, price: Long): Boolean =
     coverOf(bond.market, 0L, Seq.empty, bond.repayment, price)
-      .exists { case (_, d) => BigInt(bond.feeReserve) * 100 * 10000 > d * ChargeBps }
+      .exists { case (_, d) => BigInt(bond.feeReserve) * 100 * 10000 > d * ReserveLimitBps }
 
-  /** The auction's opening price in bps of the repayment, as the bond's rule reads it: held to 300% to 1000%. */
-  def auctionOpening(bond: StdBond): Long = {
+  /** The start price of a sale at maturity in bps of the repayment, as the bond's rule reads it: held to 300% to 600%. */
+  def saleStart(bond: StdBond): Long = {
     val asked = ruleOf(bond.liqHash) match {
       case Some(OracleRatio(_)) => bond.payload.lift(3)
       case _ => bond.payload.headOption
     }
-    math.min(MaxAuctionOpening, math.max(MinAuctionOpening, asked.getOrElse(MinAuctionOpening)))
+    math.min(SalePricing.MaxStart, math.max(SalePricing.MinStart, asked.getOrElse(SalePricing.MinStart)))
   }
 
   /**
-   * What the bond's own rule allows at `height`, computed exactly as the contract does, or why it allows nothing.
-   * `price` is the oracle's nanoERG per USD, which only an early liquidation reads. Its freshness is the caller's.
+   * What the bond's own rule does with it at `height`, computed exactly as the contract does, or why it does nothing yet.
+   * `price` is the oracle's nanoERG per USD, which only opens a liquidation before maturity. Its freshness is the caller's.
    */
   def liquidationOf(bond: StdBond, height: Long, price: Option[Long]): Either[String, Liquidation] = {
-    val erg = bond.market.token.isEmpty
-    val owed = debtOf(bond.repayment)
-    val nano = BigInt(bond.collateralErg)
-    val whole = SettleNow(bond.collateralErg, bond.collateral, None, whole = true)
-    def held(id: Option[ErgoId]): BigInt = bond.collateral.filter(t => id.contains(t.id)).map(t => BigInt(t.amount)).sum
-    // The vault's share: `units` of token `id` and `ergs`. The borrower gets the rest, unless it is ERG dust.
-    def split(id: Option[ErgoId], units: BigInt, ergs: BigInt): SettleNow = {
-      val rest = bond.collateral.flatMap { t =>
-        if (!id.contains(t.id)) Some(t) else if (BigInt(t.amount) > units) Some(Token(t.id, (BigInt(t.amount) - units).toLong)) else None
+    // Every rule settles the same way: a split when the collateral holds the debt, all of it when nothing needs a buyer.
+    def settled(start: => Long): Liquidation = {
+      val owed = debtOf(bond.repayment)
+      val held = BigInt(bond.heldRepaymentAsset)
+      val nano = BigInt(bond.collateralErg)
+      if (needsBuyer(bond.market, bond.repayment, bond.collateralErg, bond.collateral)) StartSale(start)
+      else if (held < owed) SettleNow(bond.collateralErg, bond.collateral, None, whole = true)
+      else {
+        val id = bond.market.token
+        val rest = bond.collateral.flatMap(t => if (!id.contains(t.id)) Some(t)
+          else if (BigInt(t.amount) > owed) Some(Token(t.id, (BigInt(t.amount) - owed).toLong)) else None)
+        val proceeds = id.map(Token(_, owed.toLong)).toSeq
+        val ergs = if (id.isEmpty) owed else BigInt(MinBox)
+        // ERG under a box minimum and nothing else needs no output for the borrower: the vault keeps it.
+        if (rest.isEmpty && nano - ergs < MinBox) SettleNow(bond.collateralErg, proceeds, None, whole = false)
+        else SettleNow(ergs.toLong, proceeds, Some((nano - ergs).toLong -> rest), whole = false)
       }
-      val proceeds = id.filter(_ => units > 0).map(Token(_, units.toLong)).toSeq
-      if (rest.isEmpty && nano - ergs < MinBox) SettleNow(bond.collateralErg, proceeds, None, whole = false)
-      else SettleNow(ergs.toLong, proceeds, Some((nano - ergs).toLong -> rest), whole = false)
     }
     ruleOf(bond.liqHash) match {
       case None => Left("it names a liquidation expression this client does not know")
-      case Some(AtMaturity(_)) if height < bond.maturity =>
-        Left(s"it matures at height ${bond.maturity}; it can be liquidated from then on")
-      case Some(OracleRatio(_)) if height < bond.maturity => price match {
+      case Some(_) if height >= bond.maturity => Right(settled(saleStart(bond)))
+      case Some(AtMaturity(_)) => Left(s"it matures at height ${bond.maturity}; it can be liquidated from then on")
+      case Some(OracleRatio(_)) => price match {
         case _ if !bond.market.hasOracle =>
           Left(s"no oracle prices ${bond.market}, so its rule waits for maturity; it can be liquidated from height ${bond.maturity}")
         case _ if oracleTerms(bond.market, bond.payload).isEmpty =>
@@ -657,28 +743,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
         case None => Left("the oracle price is needed before maturity")
         case Some(p) if !belowOwnRatio(bond, p) => Left(s"it is at ${ratioBps(bond, p).fold("?")(Units.percent)}, not below its " +
           s"${Units.percent(bond.payload.head)}; it can be liquidated at maturity, height ${bond.maturity}")
-        case Some(p) =>
-          val usd = Some(Market.SigUsdId)
-          val have = held(usd)
-          if (nano * 100 + have * p < owed * (if (erg) BigInt(100) else BigInt(p))) Right(whole)
-          else if (erg) Right(split(usd, if (nano >= owed) 0 else ceil((owed - nano) * 100, p), nano.min(owed)))
-          else {
-            val units = have.min(owed)
-            Right(split(usd, units, ceil((owed - units) * p, 100).max(MinBox)))
-          }
+        case Some(_) => Right(settled(earlyStart(bond.market, bond.payload.head, bond.collateral)))
       }
-      case _ =>
-        val have = if (erg) nano else held(bond.market.token)
-        val elapsed = height - bond.maturity
-        if (have >= owed) Right(split(bond.market.token, if (erg) 0 else owed, if (erg) owed else MinBox))
-        else if (elapsed >= AuctionBlocks || !needsBuyer(bond.market, bond.repayment, bond.collateralErg, bond.collateral)) Right(whole)
-        else {
-          val opening = auctionOpening(bond)
-          val fallen = BigInt(opening) * AuctionBlocks - BigInt(opening - 10000L - ChargeBps) * elapsed
-          val target = ceil(BigInt(bond.repayment) * fallen, BigInt(10000L) * AuctionBlocks).max(owed)
-          if (!target.isValidLong) Left("its auction price is outside the supported amount range")
-          else Right(OnSale(target.toLong, owed.toLong, bond.maturity + AuctionBlocks))
-        }
     }
   }
 }
@@ -691,13 +757,17 @@ object StandardProtocol {
   val RecollateralizeWait: Long = 60L
   val StampSlack: Long = 15L
 
-  /** What a default adds to the repayment, in basis points: the lender is owed the repayment and this. */
-  val ChargeBps: Long = 500L
+  /**
+   * The most a bond's fee reserve may be worth, in basis points of the repayment, for a lend offer or series to buy it. Not
+   * the charge a default adds, which is `SalePricing.ChargeBps`: whoever starts the sale keeps the reserve.
+   */
+  val ReserveLimitBps: Long = 500L
 
-  /** The maturity auction: its opening price in basis points of the repayment, and how many blocks it falls for. */
-  val MinAuctionOpening: Long = 30000L
-  val MaxAuctionOpening: Long = 100000L
-  val AuctionBlocks: Long = 1440L
+  /** The highest liquidation ratio this client writes: from 500% up a sale's 600% cap leaves too little room over it. */
+  val MaxRatio: Long = 50000L
+
+  /** The least collateral that is comfortable for a loan in SigUSD, which often trades above $1. */
+  val SigUsdComfort: Long = 15000L
 
   /** The oldest price, in blocks, the oracle rule and the guards may be told to accept. */
   val MaxOracleAge: Long = 100000L
@@ -711,14 +781,20 @@ object StandardProtocol {
     case _ => None
   }
 
-  private def ceil(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
+  /** What a lender is owed after a default: the repayment and the 10% charge, rounded up. */
+  def debtOf(repayment: Long): BigInt = SalePricing.debt(repayment)
 
-  /** What a lender is owed after a default: the repayment and the charge, rounded up. */
-  def debtOf(repayment: Long): BigInt = ceil(BigInt(repayment) * (10000L + ChargeBps), 10000)
+  /** The start price of a sale before maturity, given the loan's ratio: higher when the collateral holds a token no oracle prices. */
+  def earlyStart(m: Market, ratio: Long, collateral: Seq[Token]): Long =
+    SalePricing.earlyStart(ratio, unpriced = collateral.exists(t => !m.token.contains(t.id) && t.id != Market.SigUsdId))
+
+  /** The most billionths `amount` pays for when the whole lot costs `whole`, up to the `left` there are. */
+  def taken(amount: BigInt, whole: BigInt, left: Long): Long =
+    if (whole <= 0) left else (amount * SalePricing.Whole / whole).min(BigInt(left)).toLong
 
   /**
-   * Whether a loan's collateral goes up for sale at maturity: not when it holds the debt in the loan's own currency, nor when
-   * it holds nothing else.
+   * Whether a loan's collateral goes up for sale after a default: not when it holds the debt in the loan's own currency, nor
+   * when it holds nothing else.
    */
   def needsBuyer(m: Market, repayment: Long, collateralErg: Long, collateral: Seq[Token]): Boolean = {
     val held = m.token.fold(BigInt(collateralErg))(id => collateral.filter(_.id == id).map(t => BigInt(t.amount)).sum)

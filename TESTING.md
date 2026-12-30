@@ -376,8 +376,7 @@ broadcast.
   arithmetic (`liquidationOf`) to the contracts.
 - `ZcStandardLendOfferSpec`: the policy's two new checks, each at its boundary, and a borrower who tries to take a loan and
   liquidate it in the same block.
-- `StandardLiquidationAppSpec`: the CLI end to end in both markets: sales, splits, unsold collateral, buybacks, Selective
-  and Dutch shares, lend offers and series.
+- `StandardLiquidationAppSpec`: the CLI end to end in both markets. Rewritten on 30 December 2026 for sales in parts (below).
 - Specs about the lender's side (share vaults, series slots) use a bond rule or a hand-made vault that hands over the
   whole lot, so they test only their own contracts.
 
@@ -582,7 +581,7 @@ To run suites in parallel, export the classpath once (`sbt "export Test/fullClas
 one, and ERG alone as the collateral of a SigUSD pool, which a looser cash test would have given away. Redundant conditions were dropped, except that `VaultSale` checks that what is left and
 what is sold are not negative: Ergo's arithmetic already refuses the overflow that would make them useful.
 
-**The CLI is not updated yet.** 975 tests pass in the 58 contract suites. 72 in `specs.app` fail, since the CLI builds the old liquidations and the new contracts refuse them.
+975 tests passed in the 58 contract suites that day. The CLI followed later (below).
 
 ## Audit of the new rules (2026-12-30)
 
@@ -595,3 +594,17 @@ No contract changed. Three suites from the audit:
 | `UnpaidLoanAuditSpec` | Findings F1 and F2: what a pool's creator and a large borrower can do. F1 is fixed, and its spec now holds the refusal. F2 is for clients to limit, so its spec shows what the contracts allow |
 
 **When you give a contract the limits of another's terms, try the highest value the other accepts too, not only the lowest.** F1 passed every spec, since each limit was tried from below alone.
+
+## The CLI on the new rules (2026-12-30)
+
+No contract or pin changed. Every transaction below is signed, which runs every contract in it. **1,261 tests in 82 suites pass offline.** Nothing was run on a node.
+
+| Suite | Covers |
+|---|---|
+| `StandardLiquidationAppSpec` | A default from start to claim in both markets, also with every transaction landing 7 blocks late: the batcher that starts the sale, parts by share and by amount, a vault followed after it moved, what ends a sale, buying back, collecting at 110% and a block before. NFTs, the start price of early sales, vaults with an unknown rule or junk, and the vault of earlier clients. 100 random loans with random purchases |
+| `BackupSaleAppSpec` | The CLI's price for every row of `sale-prices.tsv`, for loans, share vaults and series. Random share vaults and series selling what a loan's sale left, in parts, down to free |
+| `AuctionCheckSpec` | The warning at 110%, and a sale in parts through pools that cannot share a transaction. The SigUSD warnings, each at its boundary: the bank, the distance from $1, and a series' share of the pool |
+| `LitLivePlanSpec`, `SeriesLivePlanSpec`, `LivePricingSpec` | The three live tests as rewritten: every step of the LIT and series plans, and the main plan's sales |
+
+**Pass every suite by its class name** when running them apart. `ContinuousSeriesPoolSpec.scala` holds suites under other names, and a runner given a class that does not exist
+stops before running the rest.

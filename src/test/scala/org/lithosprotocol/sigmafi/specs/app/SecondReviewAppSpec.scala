@@ -141,7 +141,7 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
           val terms = longsReg(order, 4).get.toSeq
           val bad = forged(w, borrower(ctx), order, 4, longsValue(terms.take(7) ++ extra: _*))
           w.no(lender(ctx), s"fill-order ${bad.id}") should include("could never liquidate before maturity")
-          w.prints(lender(ctx), "orders") should include("auctioned from maturity only")
+          w.prints(lender(ctx), "orders") should include("on sale from maturity only")
 
           // Far below its ratio, with a fresh oracle: the contract refuses, so the client must not offer it as work.
           val box = w.bond(Market.Erg, ErgoId.create("e7" * 32), erg("1"), Nil, erg("6"), protocol.contracts.oracleRule,
@@ -166,7 +166,8 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
       def warned(ask: InputUTXO): Unit = {
         val said = w.notes(other(ctx), s"buy ${ask.id}").mkString("\n")
         said should include("never triggers a liquidation")
-        said should include("1440 blocks past maturity")
+        said should include("if nobody buys the collateral after a default, you get it instead of RSN")
+        said should include("if unpaid: 132 RSN")
       }
       // Paid in ERG, so the ask's own market has an oracle and the loan's does not.
       val whole = w.cli(lender(ctx), s"sell ${live.asset} --amount 1 --price 1").head

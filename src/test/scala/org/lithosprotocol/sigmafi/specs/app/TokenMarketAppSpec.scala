@@ -16,7 +16,8 @@ import scala.util.Try
  * no decimals and LIT has nine, the two ends of what a market's amounts can be; the short lifecycle runs in all ten.
  */
 class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
-  private val Auction = StandardProtocol.AuctionBlocks.toInt
+  /** Blocks until a sale from 300% is down to 110%. */
+  private val Unsold = 92
   private val markets = Market.all.filterNot(_.hasOracle)
   private val ends = Seq[Market](Market.SigRsv, Market.Lit)
 
@@ -83,7 +84,9 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
       val w = world(ctx, m)
       val said = w.notes(borrower(ctx), order(m, w)).mkString("\n")
       said should include(s"borrow: 100 $m; repay 120 $m")
-      said should include(s"126 $m (the repayment and a 5% charge)")
+      said should include(s"132 $m (the repayment and a 10% charge)")
+      said should include("raise --auction-opening")
+      w.notes(borrower(ctx), order(m, w, extra = "--auction-opening 300")).mkString should not include "raise --auction-opening"
       said should include(s"you must hold $m again before maturity")
       said should include("must release it before maturity")
       said should not include "oracle price"
@@ -99,7 +102,7 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
 
   // ═══ DEFAULT ══════════════════════════════════════════════════════════════
 
-  for (m <- ends) property(s"$m default: the collateral sells for a falling price in the token; the lender gets 105% and the borrower the rest") {
+  for (m <- ends) property(s"$m default: the collateral sells for a falling price in the token; the lender gets 110% and the borrower the rest") {
     withCtx { ctx =>
       val w = world(ctx, m)
       val (b, l, o) = (borrower(ctx), lender(ctx), other(ctx))
@@ -108,13 +111,21 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
       w.at(live.maturity.toInt - 1, price * 1000)
       w.works.exists(_.contains(live.box.id.toString)) shouldBe false
       w.no(o, s"liquidate ${live.box.id}") should include("can be liquidated from then on")
-      w.at(live.maturity.toInt + Auction / 2)
-      // Halfway from 300% to 105% of 120.
-      val (sold, debt) = (whole(m, 243), whole(m, 126))
-      val (b0, o0, l0) = (w.balance(b, m), w.balance(o, m), w.balance(l, m))
-      w.cli(o, s"buy-lot ${live.box.id}")
-      o0 - w.balance(o, m) shouldBe sold
-      w.balance(b, m) - b0 shouldBe sold - debt
+      w.at(live.maturity.toInt)
+      w.runBatch().map(_._2) shouldBe Seq(true)
+      w.at(live.maturity.toInt + 40)
+      // 300% of 120, less a third.
+      val (now, debt) = (whole(m, 240), whole(m, 132))
+      val (b0, o0, l0, e0) = (w.balance(b, m), w.balance(o, m), w.balance(l, m), w.nano(b))
+      w.cli(o, s"buy-lot ${live.asset} --percent 25")
+      o0 - w.balance(o, m) shouldBe now / 4
+      w.tokens(o)(collateralToken) shouldBe 4012L // 12 of 50, rounded for the vault
+      w.cli(o, s"buy-lot ${live.asset}")
+      o0 - w.balance(o, m) shouldBe debt
+      // 60 paid for a quarter and 72 for 30% of the lot: the borrower keeps 45% of the ERG and of the tokens.
+      w.tokens(b)(collateralToken) shouldBe 3950L + 23L
+      (w.nano(b) - e0) should (be >= erg("2.24") and be <= erg("2.26"))
+      w.balance(b, m) shouldBe b0
       w.cli(l, s"claim ${live.asset}")
       w.balance(l, m) - l0 shouldBe debt
     }
@@ -127,15 +138,16 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
       val b0 = w.balance(borrower(ctx), m)
       val covered = bond(m, w, s"--collateral-erg 1 --collateral-token ${id(m)}:${whole(m, 200)}")
       w.at(covered.maturity.toInt)
-      w.works should contain(s"liquidate ${covered.box.id}")
-      w.works.exists(_.contains(unsold.box.id.toString)) shouldBe false
-      w.cli(executor(ctx), s"liquidate ${covered.box.id}")
-      // 100 borrowed, 200 pledged, and 200 less 126 returned.
-      w.balance(borrower(ctx), m) - b0 shouldBe whole(m, 100 - 200 + 74)
-      w.as(executor(ctx)).settlementsOf(covered.asset).loneElement.proceeds shouldBe Seq(Token(id(m), whole(m, 126)))
-      w.at(unsold.maturity.toInt + Auction)
-      w.cli(executor(ctx), s"liquidate ${unsold.box.id}")
-      w.as(executor(ctx)).settlementsOf(unsold.asset).loneElement.proceeds shouldBe unsold.collateral
+      w.works should contain allOf (s"liquidate ${covered.box.id}", s"liquidate ${unsold.box.id}")
+      w.cli(executor(ctx), s"liquidate ${covered.box.id} ${unsold.box.id}")
+      // 100 borrowed, 200 pledged, and 200 less 132 returned.
+      w.balance(borrower(ctx), m) - b0 shouldBe whole(m, 100 - 200 + 68)
+      w.as(executor(ctx)).settlementsOf(covered.asset).loneElement.proceeds shouldBe Seq(Token(id(m), whole(m, 132)))
+      w.at(unsold.maturity.toInt + Unsold - 1)
+      w.no(lender(ctx), s"claim ${unsold.asset}") should include("is on sale")
+      w.at(unsold.maturity.toInt + Unsold)
+      w.cli(lender(ctx), s"claim ${unsold.asset}")
+      w.tokens(lender(ctx))(collateralToken) shouldBe 4050L
     }
   }
 
@@ -144,10 +156,11 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
       val m = Market.SigRsv
       val w = world(ctx, m)
       val line = s"create-order --market $m --principal 1 --repayment 1 --duration 100 --collateral-erg 5"
-      w.notes(borrower(ctx), line).mkString should include("2 SigRSV (the repayment and a 5% charge, rounded up)")
+      w.notes(borrower(ctx), line).mkString should include("2 SigRSV (the repayment and a 10% charge, rounded up)")
       val live = protocol.asBond(w.cli(lender(ctx), s"fill-order ${w.cli(borrower(ctx), line).head.id}")(1)).get
-      w.at(live.maturity.toInt + Auction - 1)
-      w.cli(other(ctx), s"buy-lot ${live.box.id}")
+      w.at(live.maturity.toInt)
+      w.cli(other(ctx), s"liquidate ${live.box.id}")
+      w.cli(other(ctx), s"buy-lot ${live.asset}")
       w.as(lender(ctx)).settlements().loneElement.proceeds shouldBe Seq(Token(id(m), 2L))
     }
   }
@@ -206,7 +219,7 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
 
   /** A bond's shares, minted by a batcher to the lender. */
   private def shares(w: SeriesWorld, live: StdBond, vault: String): ErgoId = {
-    val request = w.cli(lender(w.ctx), s"fractionalize ${live.asset} --vault $vault --auction-opening 120 --auction-floor 70 --auction-length 100 --auction-expiry 200").head
+    val request = w.cli(lender(w.ctx), s"fractionalize ${live.asset} --vault $vault --auction-opening 120 --auction-floor 60 --auction-length 100 --auction-expiry 200").head
     w.works should contain(s"mint-shares ${request.id}")
     w.cli(executor(w.ctx), s"mint-shares ${request.id}")
     val v = w.as(executor(w.ctx)).shareVault(request.id).get
@@ -216,30 +229,31 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
   }
 
   for (m <- ends; vault <- Seq("selective", "dutch")) property(
-    s"$m $vault vault: collateral nobody bought at 105% sells for less in the vault, and holders claim the token") {
+    s"$m $vault vault: collateral nobody bought at 110% sells for less in the vault, and holders claim the token") {
     withCtx { ctx =>
       val w = world(ctx, m)
       val (l, e, o) = (lender(ctx), executor(ctx), other(ctx))
       val live = bond(m, w)
       val id0 = shares(w, live, vault)
       def held: StdShareVault = w.as(e).shareVault(id0).get
-      w.at(live.maturity.toInt + Auction)
+      w.at(live.maturity.toInt)
       w.cli(e, s"liquidate ${live.box.id}")
+      w.at(live.maturity.toInt + Unsold)
       w.cli(e, s"pull ${held.box.id}")
       // 50 raw units of a token are under the selective threshold of 100, so both vaults auction.
       held.state shouldBe Some(1.toByte)
       w.no(l, s"claim-shares $id0 --amount 1000") should include("claims wait for it")
-      w.prints(l, "shares") should include(s"AUCTION OPEN: the lot costs 144 $m now")
+      w.prints(l, "shares") should include(s"AUCTION OPEN: 100% of the lot is left and costs 144 $m now")
       w.at(w.now + 100)
       val o0 = w.balance(o, m)
       w.cli(o, s"buy-lot ${held.box.id}")
-      o0 - w.balance(o, m) shouldBe whole(m, 84)
+      o0 - w.balance(o, m) shouldBe whole(m, 72)
       w.tokens(o)(collateralToken) shouldBe 4050L
       val l0 = w.balance(l, m)
       w.cli(l, s"claim-shares $id0 --amount 25000000")
-      w.balance(l, m) - l0 shouldBe whole(m, 21)
+      w.balance(l, m) - l0 shouldBe whole(m, 18)
       w.cli(l, s"claim-shares $id0")
-      w.balance(l, m) - l0 shouldBe whole(m, 84)
+      w.balance(l, m) - l0 shouldBe whole(m, 72)
       w.as(e).shareVaults() shouldBe empty
     }
   }
@@ -251,7 +265,11 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
         val (l, e) = (lender(ctx), executor(ctx))
         val live = bond(m, w)
         val id0 = shares(w, live, "dutch")
-        if (defaulted) { w.at(live.maturity.toInt + 1000); w.cli(other(ctx), s"buy-lot ${live.box.id}") }
+        if (defaulted) {
+          w.at(live.maturity.toInt + 1000)
+          w.cli(other(ctx), s"liquidate ${live.box.id}")
+          w.cli(other(ctx), s"buy-lot ${live.asset}")
+        }
         else w.cli(borrower(ctx), s"repay ${live.box.id}")
         val v = w.as(e).shareVault(id0).get
         w.works should contain(s"pull ${v.box.id}")
@@ -259,7 +277,7 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
         w.as(e).shareVault(id0).get.auctionOpen shouldBe false
         val l0 = w.balance(l, m)
         w.cli(l, s"claim-shares $id0")
-        w.balance(l, m) - l0 shouldBe whole(m, if (defaulted) 126 else 120)
+        w.balance(l, m) - l0 shouldBe whole(m, if (defaulted) 132 else 120)
       }
     }
   }
@@ -270,9 +288,10 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
       val (l, e) = (lender(ctx), executor(ctx))
       val live = bond(m, w)
       val request = w.cli(l, s"fractionalize ${live.asset} --dutch --auction-opening 120 --auction-floor 70 --auction-length 100 --auction-expiry 200").head
-      w.at(live.maturity.toInt + Auction)
+      w.at(live.maturity.toInt)
       w.cli(e, s"liquidate ${live.box.id}")
       w.cli(e, s"mint-shares ${request.id}")
+      w.at(live.maturity.toInt + Unsold)
       w.cli(e, s"pull ${w.as(e).shareVault(request.id).get.box.id}")
       w.at(w.now + 200)
       val t0 = w.tokens(l)(collateralToken)
@@ -330,31 +349,33 @@ class TokenMarketAppSpec extends AnyPropSpec with SeriesAppSupport {
       protocol.ratioBps(live, price) shouldBe None
       protocol.ownRatio(live) shouldBe None
       protocol.belowOwnRatio(live, price) shouldBe false
-      protocol.reserveOverCharge(live, price) shouldBe false
+      protocol.reserveOverLimit(live, price) shouldBe false
       StandardProtocol.crossingPrice(m, erg("5"), Nil, 1200000L, 15000L) shouldBe None
       w.no(executor(ctx), s"liquidate ${box.id}") should include(s"no oracle prices $m")
       w.works.exists(_.contains(box.id.toString)) shouldBe false
       val shown = w.prints(executor(ctx), "bonds")
-      shown should include("auctioned from maturity only")
+      shown should include("on sale from maturity only")
       shown should not include "ratio now"
 
       // The contract agrees: with a fresh oracle as data input, the same transaction is refused before maturity and signed after it.
       val oracle = w.as(executor(ctx)).oracle().get.box
       def taken(at: Int): Try[SignedTransaction] = {
-        val vault = UTXO(c.vault, erg("5"), box.tokens, Seq(bytesValue(box.id.getBytes), ErgoValue.of(1.toByte)))
+        // On sale from the oracle rule's own index of the start price, 400%.
+        val vault = UTXO(c.vault, erg("5"), box.tokens, Seq(bytesValue(box.id.getBytes), ErgoValue.of(1.toByte), bytesValue(c.saleRule.hashedValueBytes),
+          longsValue(1200000L, 40000L, at.toLong, SalePricing.Whole, 0L), bytesValue(live.borrowerHash ++ id(m).getBytes)), Some(at))
         val in = box.withCtxVar(0.toByte, bytesValue(c.oracleRule.valueBytes)).withCtxVar(1.toByte, intValue(0))
         val tx = TxBuilder(ctx).setInputs(in).setDataInputs(oracle).setOutputs(vault)
           .setPreHeader(ctx.createPreHeader().height(at).build()).buildTx(Parameters.MinFee, executor(ctx).getAddress, Nil)
         Try(executor(ctx).sign(tx))
       }
       taken(w.h + 1).isFailure shouldBe true
-      taken(live.maturity.toInt + Auction - 1).isFailure shouldBe true
-      taken(live.maturity.toInt + Auction).isSuccess shouldBe true
+      taken(live.maturity.toInt - 1).isFailure shouldBe true
+      taken(live.maturity.toInt).isSuccess shouldBe true
 
-      // Its opening is still the oracle rule's own, 400%.
       w.at(live.maturity.toInt)
-      protocol.liquidationOf(live, live.maturity, None) shouldBe Right(OnSale(4800000L, 1260000L, live.maturity + Auction))
-      w.cli(other(ctx), s"buy-lot ${box.id}")
+      protocol.liquidationOf(live, live.maturity, None) shouldBe Right(StartSale(40000L))
+      w.cli(other(ctx), s"liquidate ${box.id}")
+      w.cli(other(ctx), s"buy-lot ${live.asset}")
     }
   }
 

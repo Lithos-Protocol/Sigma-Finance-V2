@@ -11,24 +11,21 @@ import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 import scala.util.Try
 
 /**
- * A Dutch-pair vault's auction terms: prices in basis points of the repayment, a length and an expiry in blocks
- * from the auction's start, and the in-kind threshold: the auction opens only when some lot item holds fewer raw
- * units than it. `StandardProtocol.SelectiveThreshold` (100) is Selective, `DutchThreshold` (Long max) is Dutch.
+ * A Dutch-pair vault's auction terms: prices in basis points of the repayment, the blocks its price takes to halve, an
+ * expiry in blocks from the auction's start, and the in-kind threshold: the auction opens only when some lot item holds fewer
+ * raw units than it. `StandardProtocol.SelectiveThreshold` (100) is Selective, `DutchThreshold` (Long max) is Dutch.
  */
-case class AuctionTerms(openingBps: Long, floorBps: Long, length: Long, expiry: Long, threshold: Long) {
-  def longs: Seq[Long] = Seq(openingBps, floorBps, length, expiry, threshold)
+case class AuctionTerms(openingBps: Long, floorBps: Long, halving: Long, expiry: Long, threshold: Long) {
+  def longs: Seq[Long] = Seq(openingBps, floorBps, halving, expiry, threshold)
   def selective: Boolean = threshold != StandardProtocol.DutchThreshold
   def kind: String = if (selective) "Selective" else "Dutch"
   def describe: String =
-    (if (!selective) "after a liquidation any collateral not already in the repayment asset is auctioned"
-     else if (threshold == StandardProtocol.SelectiveThreshold) "after a liquidation the collateral is auctioned " +
-       "only if some item holds fewer than 100 raw units, otherwise holders are paid in kind"
-     else s"after a liquidation the collateral is auctioned only if some item holds fewer than $threshold raw units, " +
-       "otherwise holders are paid in kind") +
-      s"; the auction falls from ${Units.percent(openingBps)} to ${Units.percent(floorBps)} of the repayment over " +
-      s"$length blocks and holds there until $expiry blocks after it opens, when holders may take it in kind" +
-      (if (openingBps > 0L) s"; if the vault already holds the floor, thin items are sold in an excess auction falling " +
-        s"from ${Units.percent(openingBps)} of the repayment to nothing over $length blocks, then paid in kind"
+    (if (!selective) "collateral the loan's own sale left is auctioned"
+     else s"collateral the loan's own sale left is auctioned only if some item holds fewer than $threshold raw units, otherwise holders are paid in kind") +
+      s"; the auction starts at ${Units.percent(openingBps)} of the repayment, less the cash already held, halves every $halving blocks down to " +
+      s"${Units.percent(floorBps)}, and is sold in parts until $expiry blocks after it opens, when holders may take the rest in kind" +
+      (if (openingBps > 0L) s"; if the vault already holds the floor in cash, only thin items are sold, together, from " +
+        s"${Units.percent(openingBps)} with no floor"
        else "")
 }
 
@@ -61,8 +58,8 @@ case class ShareTerms(shares: Long = StandardMetadata.ShareCount, pullFee: Long,
 
 /**
  * Fractional and Dutch auction shares: depositing a bond unit into a mint request, minting (anyone, for the
- * mint fee), pulling a settled bond into the share vault (anyone, for the pull fee), buying a Dutch
- * auction's lot (anyone), and claiming with shares.
+ * mint fee), pulling a settled bond into the share vault (anyone, for the pull fee), buying from a Dutch
+ * auction (anyone), and claiming with shares.
  */
 trait StandardShares extends AppBase { self: StandardApp =>
 
@@ -161,7 +158,7 @@ trait StandardShares extends AppBase { self: StandardApp =>
 
   /**
    * The warning zcs1 requires before a bond of a market without an oracle is split into Selective or Dutch shares.
-   * Its own auction already offers the collateral down to 105% of the repayment, so the vault's may sell it for less
+   * The loan's own sale already offers the collateral down to 110% of the repayment, so the vault's may sell it for less
    * than it is worth. The words are the same for both vaults and in every client.
    */
   private[standard] def sharesWarning(m: Market, auction: Option[AuctionTerms]): Option[String] =
@@ -170,8 +167,8 @@ trait StandardShares extends AppBase { self: StandardApp =>
   /** The Dutch mint's own bounds on auction terms, checked before a request commits to them. */
   private[standard] def checkAuction(a: AuctionTerms): Unit = {
     if (a.floorBps < 0L || a.floorBps > a.openingBps || a.openingBps > 1000000L) fail("the auction needs 0 <= floor <= opening <= 10000%")
-    if (a.length < 1L || a.length > 1000000L) fail("the auction length must be 1 to 1000000 blocks")
-    if (a.expiry < a.length || a.expiry > 1000000L) fail("the auction expiry must be from its length to 1000000 blocks")
+    if (a.halving < 1L || a.halving > 1000000L) fail("the auction length, the blocks its price takes to halve, must be 1 to 1000000")
+    if (a.expiry < a.halving || a.expiry > 1000000L) fail("the auction expiry must be from its length to 1000000 blocks")
     if (a.threshold < SelectiveThreshold) fail(s"the in-kind threshold must be at least $SelectiveThreshold raw units")
   }
 
@@ -247,10 +244,10 @@ trait StandardShares extends AppBase { self: StandardApp =>
   // ═══ PULL, SALE ═══════════════════════════════════════════════════════════
 
   /**
-   * Pull a settled bond's vault into the share vault holding its unit; all 3 bond units burn. A liquidated
-   * bond's lot opens an auction when some lot item is under the vault's in-kind threshold: the floor auction
-   * (state 1) if the vault holds less currency than the floor, else an excess auction (state 4) if the opening
-   * is above zero. Earns the pull fee.
+   * Pull a settled bond's vault into the share vault holding its unit; all 3 bond units burn. A vault still selling the
+   * loan's collateral can be pulled once its price is down to the debt. What a liquidated bond's sale left opens an auction
+   * when some lot item is under the share vault's in-kind threshold: the floor auction (state 1) if the vault holds less
+   * currency than the floor, else an excess auction (state 4) if the opening is above zero. Earns the pull fee.
    */
   def pull(vaultId: String): Prepared = {
     val v = protocol.asShareVault(unspent(vaultId)).getOrElse(fail(s"$vaultId is not a share vault"))
@@ -258,9 +255,13 @@ trait StandardShares extends AppBase { self: StandardApp =>
     val source = settlementsOf(v.bondAsset).headOption
       .getOrElse(fail(s"bond ${v.bondAsset} has not been repaid or liquidated yet"))
     if (v.pullFee < 0L || v.pullFee > v.box.value) fail("the vault's pull fee is out of bounds")
-    val value = addAmount(v.box.value, source.box.value) - v.pullFee
+    val sourceIn = collecting(source)
     val tokens = Token(v.shareId, v.n + 1L) +: source.proceeds
     val supply = Seq(bytesValue(v.bondAsset.getBytes), longsValue(v.n, v.outstanding, v.pullFee))
+    // The largest registers a pull writes, so that the box minimum is known before the currency held is recorded.
+    val sized = UTXO(Contract(v.box.input.getErgoTree), MinBox, tokens, if (!v.dutch) supply :+ ErgoValue.of(1.toByte)
+      else supply ++ Seq(ErgoValue.of(1.toByte), longsValue(v.auction.take(7) ++ Seq(SalePricing.Whole, Long.MaxValue): _*), bytesValue(v.currency.get)))
+    val value = math.max(addAmount(v.box.value, source.box.value) - v.pullFee, minBoxValue(sized))
     val (regs, note) =
       if (!v.dutch) (supply :+ ErgoValue.of((if (source.liquidated) 1 else 0).toByte),
         if (source.liquidated) "liquidated: holders are paid in kind" else "repaid")
@@ -276,111 +277,65 @@ trait StandardShares extends AppBase { self: StandardApp =>
         val sells = source.liquidated && hasLot && thin
         val state: Byte =
           if (!source.liquidated) 0 else if (sells && short) 1 else if (sells && v.auction(1) > 0L) 4 else 2
-        val began = if (state == 1 || state == 4) height.toLong else 0L
-        (supply ++ Seq(ErgoValue.of(state), longsValue(v.auction.updated(6, began): _*), bytesValue(v.currency.get)),
+        val began = height.toLong
+        val auction = if (state == 1 || state == 4) v.auction.updated(6, began) ++ Seq(SalePricing.Whole, held) else v.auction
+        (supply ++ Seq(ErgoValue.of(state), longsValue(auction: _*), bytesValue(v.currency.get)),
           state match {
             case 0 => "repaid"
-            case 1 => s"liquidated: a Dutch auction of the lot opens at height $began; holders may take it in kind " +
-              s"from height ${began + v.auctionExpiry} if it is unsold"
-            case 4 => s"liquidated with the floor already held: an excess auction of the thin lot opens at height $began, " +
-              s"falling to nothing by height ${began + v.auctionLength}, after which holders take it in kind"
+            case 1 => s"liquidated: a Dutch auction of the lot opens at height $began; holders may take what is unsold in kind " +
+              s"from height ${began + v.auctionExpiry}"
+            case 4 => s"liquidated with the floor already held: an excess auction of the thin lot opens at height $began; " +
+              s"holders take it in kind from height ${began + v.auctionExpiry}"
             case _ if !hasLot => "liquidated: there is no lot to sell; holders are paid in kind"
             case _ if !thin => s"liquidated: every lot item holds at least ${v.threshold} raw units, so it splits pro rata; " +
               "holders are paid in kind (`sell-lot` auctions what you claim)"
             case _ => "liquidated: the auction's opening is 0, so nothing is auctioned; holders are paid in kind"
           })
       }
-    val nextBase = UTXO(Contract(v.box.input.getErgoTree), math.max(value, MinBox), tokens, regs)
-    val nextSize = boxSize(nextBase)
+    val next = UTXO(Contract(v.box.input.getErgoTree), value, tokens, regs)
+    val nextSize = boxSize(next)
     if (nextSize > MaxBoxSize)
       fail(s"the pulled share vault would be $nextSize bytes, above Ergo's $MaxBoxSize-byte box limit " +
         "(reassemble all shares for a final claim to take the bond unit and claim the bond vault directly)")
-    val next = nextBase.setValue(math.max(value, minBoxValue(nextBase)))
     prepare(s"Pull bond ${v.bondAsset} into $vaultId",
-      plan(Seq(v.box.withCtxVar(0.toByte, intValue(0)), source.box), Seq(next), burn = Seq(Token(v.bondAsset, 3L))),
+      plan(Seq(v.box.withCtxVar(0.toByte, intValue(0)), sourceIn), Seq(next), burn = Seq(Token(v.bondAsset, 3L))),
       Seq(note, s"you keep the ${Fmt.erg(v.pullFee)} pull fee, less the miner fee"))
   }
 
-  /** The least currency a Dutch vault must hold after a sale at `at`, in its currency's raw units. */
-  def lotTarget(v: StdShareVault, at: Long): Long = {
-    val Seq(repayment, opening, floor, length, _, _, began) = v.auction
-    if (length < 1L) fail("the auction has no length")
-    val since = math.min(math.max(at - began, 0L), length)
-    val num = BigInt(repayment) * (BigInt(opening) * length - BigInt(opening - floor) * since)
-    val den = BigInt(10000) * length
-    val target = (num + den - 1) / den
-    if (!target.isValidLong) fail("the auction target exceeds the supported amount range")
-    target.toLong
-  }
-
-  /** What a Dutch vault holds of its currency now. */
-  def currencyHeld(v: StdShareVault): Long =
-    v.currencyToken.fold(v.box.value)(id => v.assets.filter(_.id == id).map(_.amount).sum)
-
   /**
-   * What an excess auction's buyer adds at `at`: repayment * opening * (length - since) / (10000 * length), rounded
-   * up. None once the fall has ended: the price is zero and the lot goes in kind.
+   * Buy from a Dutch vault's auction, everything left unless `take` says less. A floor auction (state 1) sells the lot in
+   * parts, each for its share of the lot's price. An excess auction (state 4) sells its thin items together and keeps the
+   * rest for pro rata claims. Both prices only fall, so a purchase built now stays valid while the vault does not move.
    */
-  def excessPrice(v: StdShareVault, at: Long): Option[Long] = {
-    val Seq(repayment, opening, _, length, _, _, began) = v.auction
-    val since = math.max(at - began, 0L)
-    if (since >= length) None
-    else {
-      val num = BigInt(repayment) * opening * (length - since)
-      val den = BigInt(10000) * length
-      val price = (num + den - 1) / den
-      if (!price.isValidLong) fail("the excess auction price exceeds the supported amount range")
-      Some(price.toLong)
-    }
-  }
-
-  /**
-   * Buy a Dutch auction's lot and take everything that is not the currency. A floor auction: bring the vault's
-   * currency up to the current target. An excess auction: add its current price. Both fall with height, so a
-   * purchase priced now stays valid later, except that an excess auction ends when its price reaches zero.
-   */
-  def buyLot(boxId: String): Prepared = {
-    val box = unspent(boxId)
-    protocol.asBond(box).map(buyCollateral).getOrElse(
-      buyVaultLot(protocol.asShareVault(box).getOrElse(fail(s"$boxId is neither a share vault nor a bond"))))
-  }
-
-  private def buyVaultLot(v: StdShareVault): Prepared = {
-    val vaultId = v.box.id.toString
+  private[standard] def buyVaultLot(v: StdShareVault, take: Take): Prepared = {
+    unspent(v.box.id.toString)
+    val now = height.toLong
     if (!v.auctionOpen) fail("the vault has no open auction")
-    if (v.auction(3) < 1L) fail("the auction has no length")
-    val before = currencyHeld(v)
-    // An excess sale must land strictly before the end of the fall; both auctions fall with height, so pricing at the
-    // current height stays valid at later heights before the auction ends.
-    val after = if (v.excess) {
-      val price = excessPrice(v, height.toLong).getOrElse(fail(s"the excess auction's price reached zero at height " +
-        s"${v.auctionStart + v.auctionLength}: holders now claim the lot in kind"))
-      if (height.toLong + 1L >= v.auctionStart + v.auctionLength)
-        fail("the excess auction ends at the next block, so a purchase could not land in time")
-      addAmount(before, price)
-    } else math.max(lotTarget(v, height.toLong), before)
+    if (v.halving < 1L || v.auction.size != 9 || v.left < 1L || v.left > SalePricing.Whole) fail("the vault's auction terms are malformed: its lot cannot be bought")
+    if (v.excess && now + 1L >= v.claimableFrom) fail(s"the excess auction ends at height ${v.claimableFrom}, so a purchase could not land in time: holders then claim the lot in kind")
     val m = Market.of(v.currencyToken).getOrElse(fail("the vault's currency is not a market this client knows"))
+    val whole = v.price(now)
+    val sold = if (v.excess) take match {
+      case TakeNeeded | TakeAll | TakePart(10000L) => v.left
+      case _ => fail("an excess auction sells its items together: leave out --percent and --pay")
+    } else share(take, v.left, whole, v.left)
+    if (!v.excess) smallest(sold, v.left, whole, m)
+    val after = v.left - sold
+    val cost = if (v.excess) whole else SalePricing.cost(whole, 0L, sold)
+    if (!cost.isValidLong) fail("the auction price exceeds the supported amount range")
+    val pay = cost.toLong
+    val raised = addAmount(v.held, pay)
+    val (keptErg, kept) = v.stays(after)
     // Keep only the five protocol registers (R4-R8), stripping any unknown trailing R9.
-    val regs = v.box.registers.take(5).updated(2, ErgoValue.of(2.toByte))
-    // A floor auction sells the whole lot. An excess auction sells only the items under the in-kind threshold; the
-    // contract keeps the rest in the vault, after the reserve and any token currency, for pro rata claims.
-    val kept = v.keptBySale
-    val sold = v.currencyToken match {
-      case None =>
-        val base = UTXO(Contract(v.box.input.getErgoTree), math.max(after, MinBox), v.box.tokens.head +: kept, regs)
-        base.setValue(math.max(after, minBoxValue(base)))
-      case Some(id) =>
-        val base = UTXO(Contract(v.box.input.getErgoTree), MinBox, Seq(v.box.tokens.head, Token(id, after)) ++ kept, regs)
-        val minErg = minBoxValue(base)
-        base.setValue(if (v.saleKeepsErg) math.max(v.box.value, minErg) else minErg)
-    }
-    val lot = v.currencyToken.fold(v.assets)(id => v.assets.filterNot(_.id == id)).filterNot(kept.contains)
-    val lotErg = if (v.currencyToken.isEmpty || v.saleKeepsErg) 0L else math.max(0L, v.box.value - sold.value)
-    prepare(s"Buy the lot of $vaultId", plan(Seq(v.box.withCtxVar(0.toByte, intValue(0))), Seq(sold)),
-      Seq(s"pay ${Units.amount(after - before, m)} into the vault (it then holds ${Units.amount(after, m)})",
-        s"receive the lot: ${Fmt.contents(lotErg, lot)}") ++
-        (if (kept.isEmpty && !v.saleKeepsErg) Seq.empty
-         else Seq(s"stays in the vault for pro rata claims: ${Fmt.contents(if (v.saleKeepsErg) v.box.value - MinBox else 0L, kept)}")))
+    val regs = v.box.registers.take(5).updated(2, ErgoValue.of((if (after == 0L) 2 else 1).toByte))
+      .updated(3, longsValue(v.auction.updated(7, after): _*))
+    val base = UTXO(Contract(v.box.input.getErgoTree), if (v.currencyToken.isEmpty) math.max(raised, MinBox) else MinBox + keptErg,
+      (v.box.tokens.head +: v.currencyToken.map(Token(_, raised)).filter(_.amount > 0L).toSeq) ++ kept, regs)
+    val next = base.setValue(math.max(base.value, minBoxValue(base)))
+    prepare(s"Buy from the auction of ${v.box.id}", plan(Seq(v.box.withCtxVar(0.toByte, intValue(0))), Seq(next)),
+      boughtNotes(math.max(0L, v.lotErg - keptErg), v.lot, kept, pay, m, if (v.excess) 0L else after) ++
+        Seq(s"the vault then holds ${Units.amount(raised, m)}" + (if (after > 0L) s", and ${percentOf(after)} of the original lot stays on sale" else "")) ++
+        (if (!v.excess || (kept.isEmpty && keptErg == 0L)) Nil else Seq(s"stays in the vault for pro rata claims: ${Fmt.contents(keptErg, kept)}")))
   }
 
   // ═══ CLAIMS ═══════════════════════════════════════════════════════════════
@@ -410,8 +365,7 @@ trait StandardShares extends AppBase { self: StandardApp =>
       if (burned >= v.outstanding) fail(s"$burned is every outstanding share: that is a final claim, which needs them all")
       if (v.holding) fail("the bond has not settled into the vault yet: pull it first, or make a final claim with every share")
       if (v.auctionOpen && height.toLong < v.claimableFrom)
-        fail(if (v.excess) s"the excess auction runs until height ${v.claimableFrom}, when its price reaches zero; claims wait for it"
-          else s"the auction holds until its expiry at height ${v.claimableFrom}; claims wait for it")
+        fail(s"the ${if (v.excess) "excess " else ""}auction runs until its expiry at height ${v.claimableFrom}; claims wait for it")
       def part(n: Long): Long = (BigInt(n) * burned / v.outstanding).toLong
       val paidErg = part(v.box.value)
       // A token's part can round to zero, and a token box cannot hold zero of one: drop it before building.

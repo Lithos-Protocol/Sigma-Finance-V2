@@ -5,16 +5,16 @@ client writes into the boxes it creates, how a batcher finds and serves work, an
 shows bonds and shares. This document is that off-chain part of the ZC Standard, versioned as profile
 `zcs1`. [SigmaBonds.MD](../SigmaBonds.MD) describes the contracts.
 
-Status: **draft**. The CLI follows all of it, specced offline in `StandardOffchainSpec`. On mainnet, the
-LIT market passed its live test on 27 December 2026 on the current contracts. The full ZC Standard test
-(`sbt livetest`) last ran in November, before they changed, and is to be repeated. A paid refresh needs a two-year-old
+Status: **draft**. The CLI follows all of it, specced offline in `StandardOffchainSpec`. The rules for unpaid
+loans are those of 30 December 2026. **Nothing has run on mainnet with the contracts of that day:** all three
+live tests are to be run again. A paid refresh needs a two-year-old
 box, so it is verified offline only. See "Open items" at the end.
 
 Four principles:
 
 - **Off-chain rules serve user experience and batching.** They decide how boxes are written, found,
   grouped and displayed. They never decide a price or a risk. Yield, collateral floor, liquidation
-  ratio, principal, repayment, an ask's price, a yield's two points, an offer's curve, the prices of a Dutch auction or a lot are always the
+  ratio, principal, repayment, an ask's price, a yield's two points, an offer's curve and the prices of a lot are always the
   user's own input. No client should default them.
 - **Required rules** are the ones a batcher cannot work without. A batcher following this profile
   skips boxes that break one. The owner can still act on such a box with their own client.
@@ -69,6 +69,7 @@ cannot look a script up by its hash, so every box must lead to its scripts in on
 |---|---|---|
 | Order, PricedOrder | R6 | Borrower |
 | Bond | R5 | Borrower (copied from the order) |
+| Bond vault on sale | R8, its first 32 bytes | Borrower. The bond's fill paid them too, so a vault that does not disclose is still found |
 | Lend offer | R4 | Owner |
 | Sale order, PricedAsk | R4 | Seller |
 | Lot auction | R4 | Seller |
@@ -191,9 +192,9 @@ description.
 | `principal`, `repayment` | amounts in the market's unit | bond units, shares whose bond is known |
 | `start`, `maturity` | heights | the same |
 | `rule` | `"maturity"`; `"oracle"`; or `"other"` | the same |
-| `ratio` | the oracle rule's ratio in percent (borrower value 7): the collateral is split below it, or auctioned from maturity if unpaid | with `"rule":"oracle"` |
+| `ratio` | the oracle rule's ratio in percent (borrower value 7): the collateral is sold below it, or from maturity if unpaid | with `"rule":"oracle"` |
 | `ruleHash` | the first 8 lowercase hexadecimal characters of the rule's hash | with `"rule":"other"` |
-| `auction` | `{"from":opening,"to":floor,"blocks":length,"expiry":expiry}`, and for Selective shares `"threshold":units` last: if liquidated, the collateral is auctioned for `from`% falling to `to`% of the repayment over `length` blocks and held at `to`% until `expiry` blocks after it opens; Selective shares auction only when some collateral item holds fewer than `threshold` raw units, and are otherwise paid in kind | selective and auction shares |
+| `auction` | `{"from":opening,"to":floor,"blocks":length,"expiry":expiry}`, and for Selective shares `"threshold":units` last: what the loan's own sale leaves is auctioned for `from`% of the repayment, halving every `length` blocks down to `to`%, until `expiry` blocks after it opens; Selective shares auction only when some collateral item holds fewer than `threshold` raw units, and are otherwise paid in kind | selective and auction shares |
 | `note` | `"Verify on chain."` | every description |
 
 | Token | Description |
@@ -201,14 +202,14 @@ description.
 | Bond unit, oracle rule (169 bytes) | `{"zcs":1,"type":"bond unit","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"note":"Verify on chain."}` |
 | Bond unit, maturity rule | `{"zcs":1,"type":"bond unit","market":"ERG","principal":0.1,"repayment":0.11,"start":1915530,"maturity":1922400,"rule":"maturity","note":"Verify on chain."}` |
 | Shares, bond known | `{"zcs":1,"type":"shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"note":"Verify on chain."}` |
-| Auction shares, bond known | `{"zcs":1,"type":"auction shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160},"note":"Verify on chain."}` |
-| Selective shares, bond known (279 bytes, the longest) | `{"zcs":1,"type":"selective shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}` |
+| Auction shares, bond known | `{"zcs":1,"type":"auction shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":110,"to":80,"blocks":60,"expiry":180},"note":"Verify on chain."}` |
+| Selective shares, bond known (277 bytes, the longest) | `{"zcs":1,"type":"selective shares","shares":100,"bond":"3fa2c1","market":"SigUSD","principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150,"auction":{"from":110,"to":80,"blocks":60,"expiry":180,"threshold":100},"note":"Verify on chain."}` |
 | Series unit (`lendFrom` only when lending waits) | `{"zcs":1,"type":"series unit","market":"ERG","maturity":1944900,"cutoff":1944865,"lendFrom":1944840,"note":"Verify on chain."}` |
 | Series slot token | `{"zcs":1,"type":"series slot","market":"ERG","maturity":1944900,"note":"Verify on chain."}` |
 | Unit of a series that renews: its cycle in blocks, and no dates | `{"zcs":1,"type":"series unit","market":"ERG","renews":21600,"note":"Verify on chain."}` |
 | Slot token of a series that renews | `{"zcs":1,"type":"series slot","market":"ERG","renews":21600,"note":"Verify on chain."}` |
 | Shares, bond unknown | `{"zcs":1,"type":"shares","shares":100,"market":"SigUSD","via":"lend offer","note":"Verify on chain."}` |
-| Selective shares, bond unknown | `{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}` |
+| Selective shares, bond unknown | `{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":110,"to":80,"blocks":60,"expiry":180,"threshold":100},"note":"Verify on chain."}` |
 
 A share's bond terms are the same fields as its bond unit's, so a holder reads the whole bond from the
 share token. An offer's metadata is fixed before it buys anything, so shares it delivers name only the
@@ -337,7 +338,7 @@ trades on its own, as every bond does today, and stays outside series.
 
 Without a guard, no contract stops a fill from starting a bond that can be liquidated at once. The
 order checks nothing about the collateral's value. The lend offer's policy refuses a bond under its own
-oracle ratio, but a wallet can still fill one. A liquidation then costs the borrower the loan and a 5%
+oracle ratio, but a wallet can still fill one. A liquidation then costs the borrower the loan and a 10%
 charge, and the bond's 60-block recollateralize wait counts from its start, so the borrower
 cannot top up in time. An order left open while the price moves is a free option for lenders: the
 longer it rests and the nearer its cover sits to its ratio, the more it is worth. An ask on a bond
@@ -357,8 +358,8 @@ profile:
 
 - **Never fills an order, by hand or from a lend offer, whose bond would start under its own oracle
   ratio** at the confirmed oracle price. Nor does it buy, from any ask, a claim on a bond under its
-  own ratio: it liquidates that bond instead, which pays the bond's holder, often the seller, 105%
-  of the repayment.
+  own ratio: it liquidates that bond instead, which puts the collateral on sale for the bond's holder, often
+  the seller.
 - **Never posts an unguarded oracle order already under its own ratio**, and tells the borrower the
   ERG price at which a fill would start a bond liquidatable at once, or for a guarded order, the
   price at which the guard stops fills. It warns when a guarded order cannot be filled now.
@@ -372,6 +373,8 @@ profile:
   until the borrower cancels or it expires.
 - **Lists each collateral token once, and does not fill an order or buy a claim on a bond that repeats one.** The contracts
   allow it outside a lend offer or series, but common wallet software cannot sign for such a box.
+- **Refuses a liquidation ratio over 500%** when it posts an order. An early sale starts at 1.2 times the ratio and never
+  above 600%, so a higher ratio would sell the collateral for less than it is worth.
 - **Checks a guard before building**, so a fill or sale the guard would refuse is never sent.
 - **Gives a fixed-maturity order an expiry within half its term** by default (and at most a week),
   so a fill leaves the borrower at least half the term. It warns when a chosen expiry leaves less.
@@ -381,8 +384,8 @@ The user can override the off-chain refusals for their own transaction; the CLI'
 
 ## Collateral that may not sell (required)
 
-From maturity a defaulted loan's collateral is auctioned, down to 105% of the repayment. Batchers buy it in one transaction that
-sells it to DEX pools and pays the auction from the proceeds. If nobody buys, the lender gets all the collateral and the borrower
+An unpaid loan's collateral is sold until 110% of the repayment is raised. Batchers buy it, in one transaction or in parts, with
+what DEX pools pay them for it. If too little is raised, the lender gets that and all the collateral that is left, and the borrower
 loses any excess. So in every market, ERG and SigUSD included, a client tells the borrower before they post an order, and the
 lender before they fill one or buy a bond unit or its shares:
 
@@ -398,21 +401,34 @@ an action.
 **No check and no warning** when the collateral already holds the debt in the loan's own currency, or holds nothing but that
 currency: it then needs no buyer.
 
+**Changed on 30 December 2026** with the new rules: 110% instead of 105%, the loan's own currency in the collateral counts, the fee
+reserve does not, and a sale in parts counts too.
+
 **Amounts**
 
-- **Debt:** the repayment and 5%, rounded up.
-- **ERG on hand:** the collateral's ERG and the fee reserve (0.05 ERG when posting an order, the real one otherwise), less
-  0.002 ERG for the outputs of a token loan.
-- **Margin:** 0.011 ERG has to be left for the buyer at the end.
+- **Missing:** the repayment and 10%, rounded up, less the loan's own currency in the collateral. That counts as raised.
+- **ERG on hand,** for a token loan: the collateral's ERG less 0.002 for the outputs. For an ERG loan nothing, since its ERG is
+  already counted. The fee reserve is not part of it: it pays whoever starts the sale.
+- **Margin:** 0.011 ERG has to be left for the buyer of one transaction, and 0.055 for a sale in parts.
 
-**It sells when any one of these leaves the margin.** Try each collateral token alone, selling all of it, and also the ERG alone.
-Other tokens count for nothing.
+**It sells when one of the two ways below raises what is missing.** Try each collateral token alone, and for a token loan also the ERG
+alone. Other tokens count for nothing.
 
-1. **ERG loan:** the token to ERG in one or two swaps. That and the ERG on hand cover the debt.
-2. **Token loan, through ERG:** the token to ERG in one or two swaps, or only the ERG on hand, then ERG to the debt in the loan's
-   token in one or two swaps.
-3. **Token loan, directly:** one pool of the two tokens sells the debt for no more than the collateral token held, and the ERG on
-   hand covers the margin.
+**At once.** One transaction sells all of it, and any one of these leaves the margin:
+
+1. **ERG loan:** the token to ERG in one or two swaps.
+2. **Token loan, through ERG:** the token to ERG in one or two swaps, or only the ERG on hand, then ERG to what is missing in the
+   loan's token in one or two swaps.
+3. **Token loan, directly:** one pool of the two tokens sells what is missing for no more than the collateral token held. The margin
+   is the ERG on hand, and what the rest of the token brings in one or two swaps beside that pool.
+
+**In parts.** Divide the token, and the ERG on hand less 0.055, into 20 equal parts, rounded down. One after another, each goes through
+the route of the three above that pays most for it, at the pools as the parts before it left them. Each part is a transaction of its own, so
+different parts may use pools that cannot share one. The sum of what they pay is what is missing, or for an ERG loan 0.055 ERG
+more. A token of under 20 raw units is not tried this way. In a pool, count what is paid in less its side fee, and what is paid out.
+
+Selling everything at the lowest price is the test, although buyers may come earlier at a higher one: whatever raises
+the debt from a part of the lot also raises it from all of it.
 
 **A route** takes at most 4 swaps, uses no pool twice, and has at most one pool that can only stand first. Compute each swap in
 exact integers with the pool's own fee, not from spot prices.
@@ -456,7 +472,7 @@ A client:
 2. **Does not fill an order that names the oracle rule or a guard** in one of these markets. The contracts allow the oracle
    rule, but it never reads a price there, so its ratio promises a protection that does not exist.
 3. **Shows no collateral ratio, cover or crossing price**, and does not say that a loan is safe or liquidatable before
-   maturity. It shows what the collateral is. It cannot tell whether a fee reserve is over the 5% charge, and says so.
+   maturity. It shows what the collateral is. It cannot tell whether a fee reserve takes much of the 10% charge, and says so.
 4. **Serves these boxes like any other when no price is needed**: maturity liquidations, auctions, expiry refunds,
    refreshes, share mints, pulls and vault auctions. A bond on the oracle rule is served from maturity too.
 5. **Shows a price as a share of face, or as a yield, only when the ask is paid in the currency the bond repays.**
@@ -464,13 +480,15 @@ A client:
 It tells the borrower, before they post:
 
 - They must hold the same token again before maturity. It may be costly or impossible to find.
-- If they do not repay, they get back only what a buyer pays above the debt, and nothing if no buyer comes.
+- If they do not repay, they get back only what the sale of their collateral leaves, and nothing if no buyer comes.
+- If the collateral is worth over 150% of the repayment, they should raise the start price of its sale (below, "Where a sale starts").
+  No client estimates that worth for them.
 - A use that locks the borrowed token, such as a permit, must release it before maturity.
 
 It tells the lender, before they fill or buy:
 
 - A fall in the collateral's price never triggers a liquidation. The collateral agreed at the start is the protection.
-- After a default they may wait 1,440 blocks past maturity, and get the collateral if nobody buys it. Shares can auction it
+- If nobody buys the collateral after a default, they get it instead of the token. Shares can auction it
   again at a lower price, but their holders wait for that too, and still get the collateral if nobody buys.
 
 It tells a bond's owner, before they split it into Selective or Dutch shares:
@@ -481,7 +499,7 @@ It tells a bond's owner, before they split it into Selective or Dutch shares:
 - It is only a warning. Both vaults stay allowed, and Selective stays the default.
 - Plain shares do not get it, nor does any bond in ERG or SigUSD.
 
-The reason: the bond's own auction already offers the collateral down to 105% of the repayment. A Dutch vault then auctions
+The reason: the loan's own sale already offers the collateral down to 110% of the repayment. A Dutch vault then auctions
 it again, and a Selective vault does so when an item holds under 100 raw units. Either may sell it for less than it is worth.
 
 ## Batching
@@ -514,13 +532,13 @@ A batcher following this profile:
   confirms.
 - **Checks heights where the signer runs scripts.** The node wallet signs at the current height h and a
   transaction lands at h + 1 or later. A path open only before height X needs h + 1 < X; a path open
-  from X on (an expiry refund, a maturity liquidation, the end of a wait) needs h ≥ X. Planning the
+  from X on (an expiry refund, a maturity liquidation, a sale's price reaching 110%, the end of a wait) needs h ≥ X. Planning the
   latter for h + 1 makes the signer refuse at X − 1 (seen live, on every kind of refund).
 - **Uses a fixed matching order.** Offers are taken by maximum remaining batcher reward, highest first. Each takes the order
   or ask that gives it the highest yield, `(R / P − 1) × 262800 / D`. Ties go to the lower box id. No
   contract enforces this, but every batcher following the profile behaves the same way.
 - **Prices ahead.** A transaction lands at the next height or later. A purchase from a yield ask or a
-  priced order's fill pays the most its price asks from now to 3 blocks ahead, since a two-point yield can move it either way. A Dutch lot or a lot auction is bought at the
+  priced order's fill pays the most its price asks from now to 3 blocks ahead, since a two-point yield can move it either way. A loan's sale, a Dutch lot or a lot auction is bought at the
   current height's price, because that price only falls.
 - **Skips** boxes that break script disclosure and boxes that name an expression missing from the
   reference (it cannot supply the bytes). That includes an offer's collateral policy and the mint it delivers into. An offer whose unit
@@ -582,16 +600,72 @@ are the same in every market, since they read the loan's currency from the bond.
 ## Liquidating
 
 What a rule allows depends on the height and, before maturity, on the oracle ([SigmaBonds.MD](../SigmaBonds.MD),
-"Liquidation rules"). A client or batcher:
+"Liquidation rules"). A liquidation is a job for a fee: whoever sends it keeps the bond's fee reserve. It does one of three things:
 
-- **Works out the outputs from the bond itself**: the vault at the index in variable 1 and, when anything is due to the
-  borrower, their output at the index in variable 2, tagged R4 = bond id. It needs the borrower's script, found as for
-  any box that names one. A bond that does not disclose it can only go whole to the lender.
+| The collateral | The liquidation |
+|---|---|
+| Holds 110% of the repayment in the loan's currency | Divides it: 110% to a plain vault, the rest to the borrower at the index in variable 2, tagged R4 = bond id |
+| Holds less than that and nothing else (0.001 ERG may sit beside a token) | Sends all of it to a plain vault |
+| Anything else | Moves all of it into a vault that **sells** it |
+
+A client or batcher:
+
+- **Works out the vault from the bond itself**, at the index in variable 1, and stamps it with the current height.
 - **Raises an output under its box minimum** out of the fee reserve it keeps.
-- **Treats a sale as a trade, not a job.** Buying a matured bond's collateral takes the buyer's own money, so `batch`
-  leaves it out. The price only falls, so one worked out now stays valid later.
-- **Sends the whole collateral to the lender only once 1,440 blocks have passed** with no buyer, or at once when the
-  collateral is too little currency and nothing else.
+- **Discloses the borrower's script** when it starts a sale, since the vault names it.
+
+### Three states of a vault
+
+A liquidated vault no longer means "ready to collect". Read R5 first and R6 only when R5 is 1, since a repayment may carry anything there.
+
+| State | How to tell | The unit's holder |
+|---|---|---|
+| Plain | Repaid, or R6 absent | Collects now |
+| On sale | R6 is the hash of `VaultSale` | Waits until 110% is raised, or the price is down to it |
+| Down to 110% | The same, from that height on | Collects what is raised and all that is left, or leaves it on sale |
+
+- **Collecting from a vault on sale** takes the sale rule's bytes in the vault's own variable 8, for a claim, a share vault's pull and a
+  series position's pull alike.
+- **An unknown rule in R6,** or terms that make no sense, leave only the last resort: from 21,601 blocks after the vault was made, without the
+  rule. Never offer such collateral for sale.
+- **Loans of Lithos Clients up to 1.1.1** settle in the vault from before December 2026. It is always plain. Read and claim both.
+
+### Buying
+
+- **It is a trade, not a job.** It takes the buyer's own money, so `batch` leaves it out. The price only falls, so a purchase worked out now
+  stays valid while the vault does not move, for 15 blocks at most.
+- **Every purchase moves the vault.** Name a sale by its bond asset or share token, which stay the same, and follow the vault from there.
+- **By default buy what ends the sale:** pay exactly what is missing to 110% and take that share. A borrower buys everything back the same way.
+- **Say what a part does not include.** What cannot be divided stays, and an NFT comes only with everything left.
+- **Check your prices** against `src/main/resources/zc-standard/sale-prices.tsv`, to one raw unit.
+
+### Where a sale starts
+
+One buyer may take everything at the start price, so a borrower loses what their collateral is worth above it.
+
+- **At maturity** a client writes a start price of twice the collateral's worth at the oracle's price, between 300% and 600% of the repayment. It leaves the
+  value out when that is 300%.
+- **Without an oracle,** or when it cannot be read, it leaves the 300% and warns: if your collateral is worth over 150% of the repayment, raise it.
+- **It warns when the collateral is worth more than the start price,** also when the borrower chose it.
+
+### What is left after a sale
+
+- **Share vaults and series** pull a vault once it is down to 110% and sell the rest themselves, in parts, from 110% to 80%. Each stores what is left of
+  the lot in billionths. Never derive it from the cash.
+- **A lot nobody bought in a series** is free once its auction and fallback are over, and holds up the series until someone takes it. A batcher
+  does that, since the sweep it opens pays.
+
+## SigUSD
+
+Every contract counts SigUSD as $1. It is often worth more, and could be worth less. A client:
+
+- **Says how far it is from $1** when that is over 5%, to anyone who borrows it, lends it, or takes it as collateral. The price is that of the ERG/SigUSD pool with
+  the most in it, against the oracle.
+- **Suggests at least 150%** as the ratio of a loan and the collateral floor of a series in SigUSD, and warns under it.
+- **Warns about ERG loans on SigUSD** when the SigmaUSD bank holds under 120% of what its SigUSD claims, and posts none under 100%.
+- **Warns about a series that lends more SigUSD than its market can bring in.** A series is only ever paid in SigUSD, and in a large default much of what is for sale is the
+  borrower's own. The limit is the repayments it is owed over **30% of the SigUSD in that pool, or 45% when its collateral floor is 150% or more.** Warn whoever lends from it or
+  deposits. It is a warning, never a refusal (Kirat, 30 December 2026).
 
 ## Defaults
 
@@ -611,7 +685,7 @@ when the order's oracle age is at least the offer's. The values are the CLI's cu
 | Token offer minimum fill, percentage of original capital | 1% | 1% |
 | Token offer batcher reward budget | 0.2 ERG at a 1% minimum fill | Calculated reward per fill must reach 0.002 ERG |
 | Liquidation fee reserve | 0.05 ERG; the CLI takes 0.005 or more | 0; a lend offer's or series' policy takes at most 5% of the repayment |
-| Maturity auction's opening price | 300% of the repayment | 300% to 1,000% |
+| Start price of a sale at maturity | Twice what the collateral is worth, between the limits; 300% without an oracle | 300% to 600% of the repayment |
 | Share mint fee, pull fee | 0.005 ERG each | 0.002 ERG |
 | Ask refund / closing fee | 0.002 ERG (0.003 ERG box ERG is not returned separately on full fill) | none |
 | ERG carried by a SigUSD offer for fees | 0.5 ERG | — |
@@ -620,7 +694,9 @@ when the order's oracle age is at least the offer's. The values are the CLI's cu
 | Sale guard | off; its oracle age 30 blocks when set | 1 to 100,000 blocks |
 | Share count, decimals | 100,000,000 (100 shares), 6 | 1 to 1,000,000,000 |
 | Share vault | Selective (in-kind threshold 100); `--vault dutch` always auctions | threshold at least 100 |
-| Auction length, expiry | 720 and 2,160 blocks | length 1 to 1,000,000; expiry from the length to 1,000,000 |
+| Share vault's auction: opening, floor | 110% and 80% of the repayment | floor at most the opening, up to 10,000% |
+| Share vault's auction: blocks to halve, expiry | 60 and 180 blocks | 1 to 1,000,000; expiry from the first to 1,000,000 |
+| Series' own auction: opening, floor, blocks to halve, floor held until, fallback | 110%, 80%, 60, 90 and 90 | expiry and fallback at most 180 together |
 | Offer: units of series pools | on: names `ZC_Series_UnitClaim`; `--no-pooled-units` writes zeros | — |
 | Offer: most auction expiry it buys | 0: buys no shares | — |
 | Yield end point | the order's or ask's expiry | after the start |
@@ -636,8 +712,8 @@ most 100 fills, while splitting cannot increase total batcher reward. Fixed box/
 a larger fill. See `contracts/bonds/P2P/ZC_Standard_LendOffer.ergo` and `SigmaBonds.MD` for the exact formulas and CLI options.
 
 No defaults, ever: principal, repayment, collateral, maturity, liquidation ratio, yield, collateral
-floor, a yield curve, an ask's price, the opening and floor of a Dutch or Selective auction, and the
-opening and floor of a lot.
+floor, a yield curve, an ask's price, and the opening and floor of a lot. The auction of a share vault or series has
+defaults since 30 December 2026: the loan's own sale already offered its collateral down to 110%, so there is one sensible place to start.
 
 ## Display
 
@@ -687,12 +763,14 @@ opening and floor of a lot.
 | Share count | 100,000,000 (100 shares) by default (`--shares` overrides, flagged). `create-offer --deliver-shares` is a flag. `asks` quotes a percentage of face; a share ask's `--min-fill` defaults to the least lot; a partial claim warns when an asset rounds to nothing. |
 | Maturity grid | `create-order --maturity` and `--term` at least 21,600 blocks out snap to the grid, and the summary says when the height moved; nearer ones and `--exact-maturity` keep the height. `create-order` does not look at open offers, so aiming at an offer's window takes `--exact-maturity` or a grid height chosen by hand. `match-offer`, `batch` and the listings ignore the grid. |
 | Cover at the fill | `create-order` gives an oracle order the fill guard at its `--ratio`, or at `--fill-ratio`; `--no-fill-guard` leaves it out. It notes the cover now and the ERG price at which the guard stops fills, and warns when it would refuse one now; an unguarded order already under its own ratio is refused. `fill-order`, `match-offer` and `batch` supply the guard and the oracle and check the guard first. `sell --min-cover <percent> [--oracle-age <blocks>]` adds the sale guard at a yield or a fixed price; `buy`, `match-offer` and `batch` check it. `fill-order` and `buy` refuse a bond under its own ratio, and `buy` names the `liquidate` command instead; `--allow-liquidatable` overrides those and the unguarded create-order refusal, never a guard. A fixed-maturity order's default expiry is half its term at most, and a later `--expires-in` warns. Without a readable oracle, unguarded boxes are not checked and a note says so. |
-| Liquidation | `liquidate` splits a bond or sends it whole, and refuses one whose collateral is for sale; `buy-lot <bond box id>` buys that; `bonds` shows the price now and when it ends. `pack` and `batch` include what needs no buyer. `create-order --auction-opening` raises the opening. `fill-order` warns of a fee reserve worth over 5% of the repayment. |
+| Liquidation | `liquidate` starts a sale, or settles a bond that needs none; `pack` and `batch` include it. `sales` lists everything on sale, loans, share vaults and series alike. `buy-lot <bond asset, share token or vault>` buys what ends a loan's sale, or all a share vault has left; `--percent`, `--pay` and `--all` say otherwise, and it follows a vault that moved. `claims` and `claim` tell the three states apart. `create-order --auction-opening` sets the start price. `fill-order` warns of a fee reserve worth over 5% of the repayment. |
+| SigUSD | All of "SigUSD" above, in `create-order`, `fill-order`, `buy`, `create-series`, `lend-series`, `deposit-series` and `series <id>`. A pool, bank or oracle that cannot be read is not mentioned, except for a series' depth. |
+| A borrower's reminders | `bonds` tells a borrower when their loan is due within 2,160 blocks or past due, and when its collateral is within 10 points of its ratio. |
 | Collateral that may not sell | `create-order`, `fill-order` and `buy` print either text as a `WARNING:` note before signing, dry runs included. Pools are read confirmed, from the node's index, and the three deepest of each pair and place are tried. A node that lists no pool at all counts as a failed read. LithosDex V2 pools and the SigmaUSD bank are left out. |
-| Shares | `fractionalize` and `create-offer --deliver-shares` make only Selective (default) or Dutch (`--vault dutch`) requests, and need `--auction-opening` and `--auction-floor`. Plain fractional vaults made earlier stay listable, pullable and claimable. `match-offer` buys shares only from the Dutch-pair mint, within the offer's floor and expiry bounds, and the batch scan pairs an offer with a share ask only under the same terms, so an offer that buys no shares never claims one. |
+| Shares | `fractionalize` and `create-offer --deliver-shares` make only Selective (default) or Dutch (`--vault dutch`) requests, with `--auction-opening` and `--auction-floor`. Without them they take the defaults above. Plain fractional vaults on the current contracts stay listable, pullable and claimable. `match-offer` buys shares only from the Dutch-pair mint, within the offer's floor and expiry bounds, and the batch scan pairs an offer with a share ask only under the same terms, so an offer that buys no shares never claims one. |
 | Lots | `sell-lot`, `lots`, `take-lot`, `cancel-lot`, `refund-lot`; `pack` and `batch` include expired lots. |
 | Window orders | `create-order --window <min>:<max> [--yield <cap>] [--curve ...]`; `fill-order --maturity`, defaulting to the earliest grid height; `match-offer --maturity`, defaulting to the zcs1 rule, which `batch` uses and names in each match command. `orders` shows the window and curve. |
-| Dutch excess auctions | `pull` opens state 4 when the floor is held; `buy-lot` pays its falling price, takes only the items under the threshold and leaves the rest for claims, and refuses once the price reaches zero; `claim-shares` waits for the end of its fall; `shares` shows it. |
+| Dutch excess auctions | `pull` opens state 4 when the floor is held; `buy-lot` pays its falling price, takes only the items under the threshold, all together, and leaves the rest for claims; `claim-shares` waits for its expiry; `shares` shows it. |
 | Refresh | `refresh <box id ...>` (bonds, bond vaults and share vaults pack; a wrap vault alone); `pack` refreshes old bonds that are not due and old vaults; `batch` lists every refresh that pays. Bonds are stamped 60 back and disclose their borrower; a borrower is also found through the fill. A transaction with a bond refresh spends only boxes made by its stamp (EIP-39): wallet boxes are picked by age, `pack` refuses younger boxes beside it, and `batch --run` packs bond refreshes apart. |
 | Share verification | `asks`, `buy`, `sell`, `match-offer` and the batch scan treat a token as shares of a bond only when the box whose id it is was spent as a standard share mint request holding that bond's unit, with the vault's share count, and the bond asset is genuine. `buy` and `match-offer` refuse a token whose share vault fails that; `asks` and `shares` flag it. |
 | Wraps | `wrap`, `mint-wrap` (the request as the only input), `cancel-wrap`, `unwrap`, `wraps` (with receipt verification and refresh height); `batch` lists mints. Raw capability tokens are not yet recognized and refused. |

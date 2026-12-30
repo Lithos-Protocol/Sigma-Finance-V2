@@ -1,22 +1,22 @@
 package org.lithosprotocol.sigmafi
 package livetest
 
-import org.lithosprotocol.sigmafi.standard.{Market, StandardProtocol}
+import org.lithosprotocol.sigmafi.standard.Market
 
 /**
  * The live test of a market without a price oracle, in LIT, which has nine decimals. This wallet is borrower, lender,
  * seller, buyer and batcher. Tracks run side by side:
  *
  *  - N: a loan resold in LIT, split into Selective shares, sold in part, then repaid and claimed
- *  - T: a loan that defaults, whose collateral is bought from the bond's own auction
+ *  - T: a loan that defaults, whose collateral is bought in parts until its sale ends
  *  - C: a loan that defaults with LIT enough in its collateral to be split at once, in a pack with an expired order
- *  - D: a loan that defaults and that nobody buys. All its collateral reaches a Dutch vault, which auctions it for LIT
+ *  - D: a loan that defaults and that nobody buys. Once its price is down to 110%, all its collateral reaches a Dutch vault, which auctions it for LIT
  *  - X: what such a market refuses, and a cancelled order
  *
- * Track D cannot be shortened: the bond's auction runs 1,440 blocks from maturity, so its last steps come about two days
- * after the rest. Only the sweep of listings waits for it.
+ * Track D cannot be shortened: the price of bond D's collateral takes 92 blocks to fall from 300% to 110%, so its last steps
+ * come about three hours after the rest. Only the sweep of listings waits for it.
  *
- * The setup binds `token`, `T0`, `M` (every fixed maturity) and `W` (when bond D's auction ends unsold).
+ * The setup binds `token`, `T0` and `M` (every fixed maturity).
  */
 object LitLivePlan extends LiveScript {
   import Gate._
@@ -29,16 +29,15 @@ object LitLivePlan extends LiveScript {
   val leastMaturityBlocks = 30
   val splitBoxes = 8
   val minimumBalance = "3"
-  /** 6 LIT: bond C holds 2 while the purchase of bond T's collateral brings up to 3.3. */
-  override val minimumToken: Option[(Market, Long)] = Some(market -> 6000000000L)
-  def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)] = Seq("T0" -> setup, "M" -> (setup + maturityBlocks),
-    "W" -> (setup + maturityBlocks + StandardProtocol.AuctionBlocks.toInt))
+  /** 4 LIT: bond C holds 2, and bond T's sale raises 1.21 beside it. */
+  override val minimumToken: Option[(Market, Long)] = Some(market -> 4000000000L)
+  def heights(setup: Int, maturityBlocks: Int): Seq[(String, Int)] = Seq("T0" -> setup, "M" -> (setup + maturityBlocks))
   def briefing(transactions: Int, maturityBlocks: Int): String =
-    s"""Loans are 1 LIT. At most about 0.3 ERG and 3.2 LIT sit in contracts at once, and buying collateral
-       |at maturity needs up to 3.3 LIT more for a moment. All of it comes back to this wallet; the cost is the miner fees, about ${transactions + 5} x 0.001 ERG.
+    s"""Loans are 1 LIT. At most about 0.3 ERG and 3.3 LIT sit in contracts at once. All of it comes back to this wallet;
+       |the cost is the miner fees, about ${transactions + 5} x 0.001 ERG.
        |
        |The bonds mature $maturityBlocks blocks after the setup, so most of the run takes about ${(maturityBlocks + 15) * 2 / 60} hours. The rest of
-       |track D waits for an auction of ${StandardProtocol.AuctionBlocks} blocks to end with no buyer, about two days later. You can `exit` until
+       |track D waits until the price of its collateral is down to 110%, about 3 hours later. You can `exit` until
        |then and start again to finish. `skip D7` gives that part up; `cleanup` later returns its collateral.""".stripMargin
 
   private def tx(id: String, track: String, title: String, command: String, about: String, after: Seq[String] = Nil,
@@ -55,7 +54,7 @@ object LitLivePlan extends LiveScript {
   private def out(name: String, i: Int) = Bind(name, i)
 
   private val N = "N resale, shares"
-  private val T = "T own auction"
+  private val T = "T own sale"
   private val C = "C split"
   private val D = "D vault auction"
   private val X = "X refusals"
@@ -79,18 +78,24 @@ object LitLivePlan extends LiveScript {
       after = Seq("T1", "T1l"), binds = Seq(out("bondT", 1))),
     refusal("T2x", T, "Bond T cannot be liquidated before maturity", "liquidate {bondT}", "No oracle prices LIT, so nothing before maturity can trigger a liquidation.",
       "it can be liquidated from then on", after = Seq("T2"), gate = Before("M")),
-    refusal("T3x", T, "From maturity its collateral is for sale, not free to take", "liquidate {bondT}", "The bond's own auction must run first.",
-      "up for sale", after = Seq("T2", "T2x"), gate = Reached("M")),
-    tx("T3", T, "Buy bond T's collateral for LIT at its current price", "buy-lot {bondT}",
-      "The price falls from 300% of the repayment to 105%. The lender gets 1.155 LIT and the borrower the rest.", after = Seq("T3x")),
-    tx("T4", T, "Claim bond T: 1.155 LIT", "claim {orderT}", "Burns all three bond units and takes the vault.", after = Seq("T3"), check = Check.TokenGone("orderT")),
+    refusal("T3x", T, "Nothing is for sale until someone starts the sale", "buy-lot {bondT}", "From maturity anyone may start it, and is paid for that.",
+      "starts the sale", after = Seq("T2", "T2x"), gate = Reached("M")),
+    tx("T3", T, "Put bond T's collateral on sale", "liquidate {bondT}", "It moves into the lender's vault, which sells it in parts from 300% of the repayment, for LIT.",
+      after = Seq("T3x"), binds = Seq(out("saleT", 0)), check = Check.BondVault("saleT", selling = true)),
+    read("T3l", T, "The sale lists with its price in LIT", "sales --mine", "All that is left, what ends the sale, and what is raised.",
+      Seq("{orderT}", "1.21 LIT ends the sale", "0 LIT of the 1.21 LIT owed"), after = Seq("T3")),
+    tx("T4", T, "Buy a tenth of it", "buy-lot {orderT} --percent 10", "Pays about 0.33 LIT for a tenth of the ERG and of the test tokens.", after = Seq("T3l"),
+      binds = Seq(out("saleT", 0)), check = Check.BondVault("saleT", selling = true)),
+    tx("T5", T, "Buy what ends the sale", "buy-lot {orderT}", "Pays what is missing to 1.21 LIT and takes that share. The borrower gets all the rest back at once.",
+      after = Seq("T4"), binds = Seq(out("saleT", 0)), check = Check.BondVault("saleT", selling = false)),
+    tx("T6", T, "Claim bond T: 1.21 LIT", "claim {orderT}", "Burns all three bond units and takes the vault.", after = Seq("T5"), check = Check.TokenGone("orderT")),
 
     tx("D1", D, "Order D: the same loan on 0.05 ERG and 50 test tokens", s"$loan --collateral-erg 0.05 --collateral-token {token}:50 $atM",
-      "Its collateral will find no buyer in the bond's own auction.", after = Seq("S1"), binds = Seq(out("orderD", 0))),
+      "Its collateral will find no buyer in the loan's own sale.", after = Seq("S1"), binds = Seq(out("orderD", 0))),
     tx("D2", D, "Fill order D from the wallet", "fill-order {orderD} --fee-reserve 0.005", "An ordinary fill.", after = Seq("D1"), binds = Seq(out("bondD", 1))),
-    tx("D3", D, "Fractionalize bond D's unit into Dutch shares: 90% down to 70% over 10 blocks, held 20",
+    tx("D3", D, "Fractionalize bond D's unit into Dutch shares: from 90% to 70%, halving every 10 blocks, for 20",
       "fractionalize {orderD} --dutch --auction-opening 90 --auction-floor 70 --auction-length 10 --auction-expiry 20",
-      "The request sits under LIT's own share mint. The bond's auction stops at 105%, so this one can go lower.", settled = Seq("D2"), binds = Seq(out("reqD", 0))),
+      "The request sits under LIT's own share mint. The loan's own sale stops at 110%, so this one can go lower.", settled = Seq("D2"), binds = Seq(out("reqD", 0))),
     tx("D4", D, "Mint bond D's shares (this wallet as batcher)", "mint-shares {reqD}", "The vault is the one every market shares, set to auction for LIT.",
       after = Seq("D3"), binds = Seq(out("vaultD", 1))),
 
@@ -101,9 +106,9 @@ object LitLivePlan extends LiveScript {
     tx("K1", C, "Order K, expiring in 10 blocks", s"$loan --collateral-erg 0.01 --duration 400 --expires-in 10", "Set up to be refunded in a pack.",
       after = Seq("S1"), binds = Seq(out("orderK", 0))),
     tx("C3", C, "One transaction: split bond C's collateral at maturity and refund expired order K", "pack {bondC} {orderK}",
-      "The bond holds its debt in LIT, so no buyer is needed: 1.155 LIT to the lender, everything else to the borrower.",
+      "The bond holds its debt in LIT, so no buyer is needed: 1.21 LIT to the lender, everything else to the borrower.",
       after = Seq("C2", "K1"), gate = Reached("M")),
-    tx("C4", C, "Claim bond C: 1.155 LIT", "claim {orderC}", "The lender's part of the split.", after = Seq("C3"), check = Check.TokenGone("orderC")),
+    tx("C4", C, "Claim bond C: 1.21 LIT", "claim {orderC}", "The lender's part of the split.", after = Seq("C3"), check = Check.TokenGone("orderC")),
 
     // A repaid loan: no height to meet.
     tx("N1", N, "Order N: on-close, 400 blocks after the fill", s"$loan --collateral-erg 0.05 --duration 400 --expires-in 200",
@@ -144,15 +149,19 @@ object LitLivePlan extends LiveScript {
     tx("X5", X, "An order to cancel", s"$loan --collateral-erg 0.01 --duration 400", "Set up to be cancelled.", after = Seq("S1"), binds = Seq(out("orderX", 0))),
     tx("X6", X, "Cancel it", "cancel-order {orderX}", "The borrower takes the collateral back at any time before a fill.", after = Seq("X5")),
 
-    // Two days later.
-    tx("D7", D, "Liquidate bond D: nobody bought it in 1,440 blocks", "liquidate {bondD}", "All the collateral goes to the lender's side, the bond vault.",
-      after = Seq("D2"), gate = Reached("W")),
+    tx("D7", D, "Put bond D's collateral on sale", "liquidate {bondD}", "As T3. This time nobody buys.",
+      after = Seq("D2"), gate = Reached("M"), binds = Seq(out("saleD", 0)), check = Check.BondVault("saleD", selling = true)),
+    refusal("D7x", D, "The share vault cannot pull it yet", "pull {vaultD}", "The price must be down to 110% first, so that buyers and the borrower had their turn.",
+      "is on sale", after = Seq("D7", "D4")),
+    // About three hours later.
     tx("D8", D, "Pull the collateral into the share vault: its auction opens", "pull {vaultD}", "The vault holds no LIT, so it offers everything it has for LIT.",
-      after = Seq("D7", "D4"), binds = Seq(out("vaultD", 0)), check = Check.VaultState("vaultD", 1)),
+      after = Seq("D7", "D7x", "D4"), gate = Collectable("saleD"), binds = Seq(out("vaultD", 0)), check = Check.VaultState("vaultD", 1)),
     read("D9", D, "The auction lists with its price in LIT", "shares --mine", "The price falls from 90% of the repayment to 70%.", Seq("AUCTION OPEN", "LIT now"), after = Seq("D8")),
     refusal("D9x", D, "Claims wait for the auction", s"claim-shares {reqD} --amount ${pct(10)}", "Holders get LIT if it sells, so nobody may take the collateral first.",
       "claims wait for it", after = Seq("D8")),
-    tx("D10", D, "Buy the vault's lot for LIT", "buy-lot {vaultD}", "This wallet, as buyer, takes the ERG and the test tokens.", after = Seq("D9", "D9x"),
+    tx("D9b", D, "Buy half of the vault's lot for LIT", "buy-lot {reqD} --percent 50", "This auction sells in parts too. The shares' token id names it, whatever box it is in.",
+      after = Seq("D9", "D9x"), binds = Seq(out("vaultD", 0)), check = Check.VaultState("vaultD", 1)),
+    tx("D10", D, "Buy the rest", "buy-lot {reqD}", "This wallet, as buyer, takes the other ERG and test tokens.", after = Seq("D9b"),
       binds = Seq(out("vaultD", 0)), check = Check.VaultState("vaultD", 2)),
     tx("D11", D, "Final claim on bond D's shares, in LIT", "claim-shares {reqD}", "Holders are paid in the loan's currency after all.", after = Seq("D10"),
       check = Check.TokenGone("reqD")),
