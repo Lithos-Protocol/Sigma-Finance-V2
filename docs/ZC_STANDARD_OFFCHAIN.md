@@ -5,10 +5,10 @@ client writes into the boxes it creates, how a batcher finds and serves work, an
 shows bonds and shares. This document is that off-chain part of the ZC Standard, versioned as profile
 `zcs1`. [SigmaBonds.MD](../SigmaBonds.MD) describes the contracts.
 
-Status: **draft**. The CLI follows all of it, specced offline in `StandardOffchainSpec`; the core
-and exchange lifecycle ran on mainnet via `sbt livetest` on 2026-11-12, while post-Nov-12 additions
-(`PricedOrder`, window mode, paid refresh, `LotAuction`, wraps, `Extinguish`) are verified offline
-and pending a fresh live run. See "Open items" at the end.
+Status: **draft**. The CLI follows all of it, specced offline in `StandardOffchainSpec`. On mainnet, the
+LIT market passed its live test on 27 December 2026 on the current contracts. The full ZC Standard test
+(`sbt livetest`) last ran in November, before they changed, and is to be repeated. A paid refresh needs a two-year-old
+box, so it is verified offline only. See "Open items" at the end.
 
 Four principles:
 
@@ -651,10 +651,9 @@ opening and floor of a lot.
 
 ## Open items
 
-1. Confirm on a live indexed node that `/blockchain/transaction/byId` returns each input's
-   `spendingProof.extension`. The node renders inputs as indexed boxes with their `spendingProof`, and
-   sigma's JSON codecs write `proofBytes` and `extension`, but neither has been checked against a live
-   node. The offline specs render it with the same codec.
+1. Done: a live indexed node (6.1.7) returns each input's `spendingProof.extension` from
+   `/blockchain/transaction/byId`. Checked on 30 December 2026 on a pool transaction,
+   `d42e561338f7cab7240a80a219782bb5900082cfe1f7a7f3a1c822937384f215`.
 2. Confirm that browser wallets (EIP-12) keep context extensions on the user's own inputs when they
    sign, so a dApp can write variable 64. The node wallet's `/wallet/transaction/sign` takes them.
 3. Confirm the mempool lookups on a live node. The parameter names come from the node's source

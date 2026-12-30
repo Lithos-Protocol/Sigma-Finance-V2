@@ -29,10 +29,10 @@ shared with c-bonds; anything in this file or the repository takes precedence ov
 
 ## Series pools
 
-The `ZC_Series_*` contracts and their client have fifteen suites, signed offline in both markets:
+The `ZC_Series_*` contracts and their client have eighteen suites, signed offline in both markets:
 
 ```text
-sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesRenewAppSpec *SeriesLivePlanSpec"
+sbt "testOnly *specs.series.* *specs.app.Series*"
 ```
 
 | Suite | Covers |
@@ -44,6 +44,8 @@ sbt "testOnly *specs.series.* *SeriesAppSpec *SeriesRenewAppSpec *SeriesLivePlan
 | `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own loan through its real rule |
 | `SeriesUnitOfferSpec` | Lend offers buying units: the genuine pool, the claim, every slot shown, each loan's cover, the dates, cost with 200 loans, and that no pool operation lowers what a unit repays |
 | `SeriesUnitAppSpec` | Units from the CLI: sold to an offer by the batch and redeemed, bought by a person, left out by an offer, and fakes refused |
+| `SeriesChecksSpec`, `SeriesShellSpec` | Each contract alone, with one thing wrong at a time, so that no other script refuses in its place |
+| `SeriesBatchStallSpec` | A box nobody can serve does not stop a batcher |
 | `SeriesRulesSpec` | A second pricing and settlement rule from loan to sweep, rules that allow or refuse everything, and the slot's last resort |
 | `SeriesRefreshSpec` | Pool and slot refresh |
 | `StorageRentAgeSpec` | Every ZC and series owner check, and series purchases, one block under the storage-rent age and at it. It also covers a pool that old beside an intent or a sweep, and searches the sources for an owner check with no age limit |
@@ -315,7 +317,7 @@ D's Dutch request offline. All 524 tests passed. Nothing was broadcast.
 
 ## Audit fixes (2026-11-17)
 
-The fixes from `docs/ZC_STANDARD_AUDIT_2026-11-17.md` changed the fractional and Dutch mints, the Dutch vault
+The fixes from an audit that day, whose report is not in the repository, changed the fractional and Dutch mints, the Dutch vault
 and the lot auction (and so the lend offer's tree); pins and the reference were regenerated. The existing 524
 tests pass unchanged. Each fix was also checked by throwaway probes, not kept in the suite: both mints refuse a
 vault R6 of the wrong type or value; a Selective excess sale must leave its fat token (ERG currency) and its
@@ -550,6 +552,14 @@ in `SeriesUnitOfferSpec` or `ZcOfferShellSpec`, after three of them got a sharpe
 **A second audit (same day)** added a least hold, a highest oracle age and room for one more cycle. Removing any fails that spec too. `SeriesBatchStallSpec` holds
 that a box nobody can serve does not stop a batcher: it runs a batch as a node would see it, since `FakeChain` drops the inputs of a transaction it refuses.
 All 1,163 tests pass.
+
+## Warnings, names and deposit limits (2026-12-29)
+
+No contract changed, only the CLI. `AuctionCheckSpec` holds the warning for collateral that may not sell: which pools can share a transaction, each swap's exact cost, the
+buyer's margin, and that a failed read of the pools never blocks an action. `SecondReviewAppSpec` has the warning for shares of token loans. `SeriesAppSpec` and `SeriesRenewAppSpec`
+have the pool units' names, the expiry of queued deposits and the 105% opening. **On 2026-12-30 all 1,175 tests across 75 suites passed,** and both sets of pins match the compiler.
+
+## Running suites in parallel
 
 To run suites in parallel, export the classpath once (`sbt "export Test/fullClasspath"`) and give each JVM a part of the suites through
 `org.scalatest.tools.Runner -s`. The whole suite takes under two minutes that way with five JVMs.

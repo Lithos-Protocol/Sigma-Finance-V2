@@ -8,7 +8,8 @@ and shares at a fixed price or a moving yield, a lot auction for selling collate
 a lend offer that buys on a yield curve, window orders whose lender picks the maturity, custody wraps
 for capability tokens, and a paid refresh that keeps long-held boxes ahead of storage rent.
 
-Status: the set is **not deployed**. Every contract has offline specs (see [TESTING.md](./TESTING.md)),
+Status: the set is **not released**. An outside review is under way, so its pins may still change. Test loans have run on mainnet
+(see "Limits and assumptions"). Every contract has offline specs (see [TESTING.md](./TESTING.md)),
 and its compiled trees are pinned in [docs/ZC_STANDARD_REFERENCE.md](./docs/ZC_STANDARD_REFERENCE.md).
 The CLI builds every contract from those pinned trees: the bond lifecycle (orders, fills, repayment
 also from collateral, recollateralization, liquidation, expiry refunds, claims), fractional and Dutch
@@ -68,7 +69,7 @@ state box*: the live bond before settlement, the vault after. That is one lookup
 off-chain and one data-input check on-chain, with no ancestry walk. Because a live bond can also
 burn all 3 units on extinguish, **burning all 3 units no longer proves `BondVault` was spent**: any
 contract holding `(X, 1)` with a permissionless pull or sweep path (such as `FractionalVault`,
-`DutchAuctionVault`, or an experimental [series pool](./docs/SERIES_POOLS.md)) must explicitly pin `CONST_VAULT_HASH`.
+`DutchAuctionVault`, or the loan slot of a [series pool](./docs/ZC_SERIES_POOLS.md)) must explicitly pin `CONST_VAULT_HASH`.
 
 **One asset per loan.** A standard loan is lent and repaid in the same single asset, the bond's
 repayment asset. Every bond therefore has its principal P and repayment R in one unit, so simple
@@ -781,9 +782,11 @@ A token with few or no decimals rounds coarsely. The debt after a default is rou
   if someone sends it within two years of its opening; a box at its floor is renewed for nothing.
 - A capability token put raw into an order, bond or ask lends its authority to whoever spends that box;
   wrap it first. Clients cannot yet tell a LithosDex owner NFT from any other token by themselves.
-- The core/exchange lifecycle ran on mainnet via `sbt livetest` on 2026-11-12; post-Nov-12 additions
-  (`PricedOrder`, window mode, paid refresh, `LotAuction`, wraps, `Extinguish`, and the `WrapMint`
-  reserve pin) have been verified offline in the real interpreter and remain to be re-run live.
+- **Live runs.** The LIT market passed its live test on 27 December 2026 on the current contracts: orders, resale, Selective
+  and Dutch shares, and a default that was sold, split or left unsold. ERG orders, priced orders and bonds ran
+  inside a series on 25 December. The full ERG test, `sbt livetest`, last ran in November 2026 on earlier contracts and is to be repeated. It covers
+  lend offers, priced asks, lots, wraps, extinguishing and an early oracle liquidation. A paid refresh needs a two-year-old box, so it is
+  checked offline only.
 
 ### Extension and composition rules for Extinguish
 
@@ -828,8 +831,8 @@ loan.
 ## Liquidations that return excess collateral (2026-12-24)
 
 `AuctionLiquidation` replaces `MaturityLiquidation`, and `ERG_SigUSD_Liquidation` and `ERG_SigUSD_CollateralPolicy` were
-rewritten. No order, bond, vault, share, offer, ask or series tree changed. Checked offline only, in the real
-interpreter; not yet run against a node.
+rewritten. No order, bond, vault, share, offer, ask or series tree changed. The maturity auction has since run on mainnet: a
+sale, a split and an unsold auction in LIT, on 25 to 27 December 2026. An early oracle split has not.
 
 ## Audit of the changed contracts (2026-12-24)
 
@@ -889,7 +892,7 @@ the Dutch mint and both share mints. Existing boxes keep their old scripts. Vali
 
 ## Audit fixes (2026-11-17)
 
-From [the audit](./docs/ZC_STANDARD_AUDIT_2026-11-17.md):
+From an audit on 2026-11-17, whose report is not in the repository:
 
 - **Share mints pin the vault's R6.** `FractionalMint` gives its vault no R6; `DutchAuctionMint` pins it to
   the byte 0. Before, a minter could put a register of another type there, which made the holding vault's

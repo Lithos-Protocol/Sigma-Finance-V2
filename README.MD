@@ -8,7 +8,8 @@ Sigma Finance V2 is an open standard for decentralized P2P contracts on Ergo.
 with a tradeable bond asset, pluggable liquidation, fractional shares with a Selective or Dutch auction
 for liquidated collateral, a lot auction for selling collateral paid in kind, an exchange where a
 lender's yield-curve bid buys new and existing bonds, window orders whose lender picks the maturity,
-custody wraps for capability tokens, and a paid refresh against storage rent. It is not deployed. Every
+custody wraps for capability tokens, and a paid refresh against storage rent. It is not released: an
+outside review is under way, and the pinned contracts may still change. Every
 contract has offline specs, and the CLI below builds all of it: the bond lifecycle, Selective and Dutch
 shares, asks, lots, lend offers, wraps and refreshes, plus a batch scan for the work that pays whoever
 runs it. [docs/ZC_STANDARD_OFFCHAIN.md](./docs/ZC_STANDARD_OFFCHAIN.md) sets the off-chain rules
@@ -49,7 +50,8 @@ the pool fills standard orders and buys bonds from asks, and holders share what 
 [The guide](./docs/ZC_SERIES_POOLS.md) covers the `ZC_Series_*` contracts, prices, commands and limits, and
 [the reference](./docs/ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The CLI operates them, and
 [a live test](#series-pool-live-test) walks through them. An ERG series has run live, before the
-series contracts last changed; SigUSD series are tested offline only.
+series contracts last changed. On the current ones, ERG pools have been opened and closed live, without a loan.
+SigUSD series are tested offline only.
 
 Each series has its own rate curve, set by `create-series --rates`. A loan pays the average of the curve over the part
 of the pool it uses, so `4:10:50` earns about 7% with 80% lent, not 10%. See
@@ -261,6 +263,8 @@ sbt "livetest-series --node http://127.0.0.1:9053 --api-key <key> --wallet-pass 
   sweeps, fills a resting redemption and closes.
 - **Track Q** collects deposits before its first lending height. **Track X** cancels a request. **Track C** closes a series before
   its maturity.
+- **Track O** sells a series' units to a lend offer. The match has to land between the deposit cutoff and maturity, so use `auto`
+  or stay at the keyboard.
 - **Track N** is a series that renews: it opens its withdrawal window, starts a second cycle and takes a deposit in it. Add
   `--renew` to run it. It takes about three days, and you can `exit` in between.
 - **Track U** is a SigUSD series with one repaid and one defaulted loan, and a refill of its ERG. Add `--sigusd` to run it; it locks up to 4 ERG and needs

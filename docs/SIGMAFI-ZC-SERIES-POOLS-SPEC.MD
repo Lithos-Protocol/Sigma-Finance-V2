@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 15 · 29 December 2026 · How long a queued deposit should rest, and where a pool's auction should open (§8.13)**
+**Revision 16 · 30 December 2026 · What has run live on the current contracts, and what the Lithos Client built (§8.14)**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -16,8 +16,9 @@ the discounted model.
 support and a live test plan. §8.7 describes them and records where they
 differ from the design in §4 and §6. Each series also chooses its pricing and
 settlement rules at the mint (§8.8). All are signed offline in both markets.
-An ERG series has run from mint to close on mainnet. The mint contract changed
-after that run (§8.7), and no audit is claimed.
+ERG series ran from mint to close on mainnet on 23 and 25 December 2026. Eight of
+the scripts they used changed on 27 December, and no pool has lent on the current ones
+(§8.14). Audits so far are internal. An outside review is under way.
 
 The `series-pools` branch of `Sigma-Finance-V2` starts at `master` `17b7079`.
 The two committed `EXP_*` families are engineering baselines and neither is
@@ -29,9 +30,9 @@ Repository links resolve from the `docs` directory of that branch.
 | Fundraising with cash-only reopening | Implemented in `d0e7385` | [Guide](SERIES_POOLS.md) · [Pins](SERIES_POOLS_REFERENCE.md) |
 | Continuous deposits | Implemented in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
-| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD, ERG run live | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
+| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD. ERG ran live before the last contract change (§8.14) | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
 | Protected Lithos order | Contract implemented and signed. Only a Lithos miner's block can fill it | §6.7–6.10, §8.7, §8.11 |
-| Client batching and auction routing | Proposed integration with `Lithos-Client` at `dc3961771` | §6.1–6.6 |
+| Client batching and auction routing | Built in Lithos Client 1.1.2, not released. §6 is the earlier proposal | §8.14, §6.1–6.6 |
 | Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
 | 30-block cycle on ordinary Ergo blocks | Deferred research, isolated live-position check signed | §6.11–6.13, §8.4 |
 
@@ -1276,7 +1277,10 @@ the other side below `2^203`. Both fit a signed 256-bit integer.
 
 ## 6. Proposed Lithos Client integration
 
-**Design only, except the order prototype in §6.7–6.10.** The pool scripts in §3 do not depend on Lithos. A wallet
+**The proposal of December 2026, kept for its reasons.** Lithos Client 1.1.2 has since built §6.1 to §6.6 for the `ZC_Series_*` contracts, with other
+names and limits. §8.14 lists what differs. The protected order's contract exists (§8.7, §8.11), and no client fills it.
+
+The pool scripts in §3 do not depend on Lithos. A wallet
 or an independent batcher can submit their ordinary transactions. This
 section describes work for `Lithos-Client`, based on its existing ZC and
 LithosDex V2 paths at `dc3961771`. The cited modules exist, while the pool
@@ -2310,8 +2314,8 @@ asset lists, metadata, scripts and transaction combinations.
 
 **Product 1.** Items 1, 2 and 5 are done offline in §8.7 and §8.8. In item 3 the bounds
 and early redemption are done. §8.7 shows how to choose a curve for average
-pricing, and each creator picks their own. An ERG series has run live (§8.7).
-Item 4 and a live SigUSD series are open. No integrated market, hard recovery cap or
+pricing, and each creator picks their own. An ERG series ran live on earlier contracts (§8.7).
+Left: a live run with loans on the current contracts, in ERG and SigUSD (§8.14), and item 4 on a node. No integrated market, hard recovery cap or
 periodic cycle is needed for this release.
 
 1. **Contracts.** Move the prototype into a full family with mint, secondary
@@ -2606,7 +2610,7 @@ each, the liquidation reserve is 0.005 to 1 ERG (Kirat, 24 December 2026), and t
 kink, a 95% cap, a cutoff halfway to `M`, a 5% liquidation charge, a 1 ERG
 target with a 2% refill premium, and an
 auction that falls over 720 blocks, holds to 2,160 and then falls to nothing
-over 5,040. The client has no default for rates, the collateral floor or the
+over 5,040 (360, 1,080 and 360 since §8.12). The client has no default for rates, the collateral floor or the
 auction's floor. It opens at 105% (§8.13).
 
 **Consequences found while building**
@@ -2667,8 +2671,8 @@ keeps those three registers for the name:
 | R8 `Coll[Long]` | Mint fee, initial ERG reserve, then the 27 to 35 terms |
 | R9 `Coll[Coll[Byte]]` | The series unit's name, description and decimals |
 
-Only the two `ZC_Series_PoolMint` trees changed for this. The new ones are signed offline
-and have not run on a node. No request in the old layout was open when they
+Only the two `ZC_Series_PoolMint` trees changed for this. The new ones ran on a node
+on 25 December 2026. No request in the old layout was open when they
 changed.
 
 **Storage-rent age.** From 1,051,200 blocks of age the node may let anyone spend a box without
@@ -2701,8 +2705,8 @@ every place that relies on another input's script. Four things changed:
 The slot, intent, protected order, default settlement rule and secondary purchase changed, and with them the
 guard and the mint. The other five operations kept their trees.
 
-**Not shown.** A SigUSD series, a filled protected order and a refresh have not run
-on a node. The Lithos IDs compiled into the
+**Not shown.** A SigUSD series, a renewal, a filled protected order and a refresh have not run
+on a node (§8.14). The Lithos IDs compiled into the
 protected order come from a local export of the mainnet contracts and should
 be checked against the release configuration before use.
 
@@ -2811,13 +2815,13 @@ resort opens and ends. `SeriesAppSpec` covers the client's refusals and its use 
 the last resort. The protected order, the live plan and the pins pass on the new
 layout.
 
-**Next.** Repeat the live test with the new mint contract and `--sigusd`. It exercises
+**Next.** Repeat the live test on the current contracts, with `--sigusd` (§8.14). It exercises
 the default rules only. The experimental rules need their own review before
 anyone uses them.
 
 ### 8.9 Renewal, early closing and shorter auctions
 
-**Implemented on 27 December 2026, tested offline only.** This section replaces what §8.7 and §8.8 say about the
+**Implemented on 27 December 2026.** Closing early has run live since. A renewal is tested offline only. This section replaces what §8.7 and §8.8 say about the
 number of terms and the auction limits. [The guide](ZC_SERIES_POOLS.md#series-that-renew) has the rules for clients.
 
 | Item | Now |
@@ -2923,3 +2927,32 @@ the bond's own auction has offered the collateral down to 105% already. A higher
 watched the bond's auction, the first buyer of a lot worth more keeps the difference. 105% is also the least `UnitClaim` accepts (§8.12).
 
 **Length.** Unchanged. The hold gives rival buyers a day. After an early liquidation the series' auction is the only one there is.
+
+### 8.14 What has run live, and what the client built
+
+**State on 30 December 2026,** read from a mainnet node at height 1,949,295. No contract has changed since 27 December.
+
+| On the current contracts | State |
+|---|---|
+| Opening a pool | 12 ERG pools, 4 of them opened by a test build of Lithos Client 1.1.2 |
+| Direct deposit | One |
+| Redemption after maturity | Two direct, and one resting one filled by the client |
+| Closing early | 10 pools, by the holder of every unit |
+| Lending, sweeping, defaults, auctions, the settlement rules | **Not yet.** Last run on 25 December, on scripts that have since changed |
+| Resting deposits | Not yet. Last run on 25 December |
+| Renewal, refills, units sold to a lend offer | Never run, on any version |
+| Anything in SigUSD | Never run, on any version |
+
+`sbt "livetest-series --sigusd"` covers all but renewal, which `--renew` adds. A protected fill, a refresh and an early oracle liquidation stay offline only.
+
+**The Lithos Client.** Version 1.1.2 reads, checks and works these pools: mints, loans, pulls, sweeps, lots, resting orders, renewals, refills, refreshes and refunds. Where it
+differs from §6:
+
+| §6 proposed | Built |
+|---|---|
+| Readers for both `EXP_*` families | `ZC_Series_*` only |
+| Offers and pools ranked together | Lend offers choose first. A pool takes the source paying most over its own minimum |
+| Routes under `/sigmafi/zc/pools`, with pool creation | `/sigmafi/zc/series`. No creation |
+| `poolsEnabled`, `maxPoolFillsPerPass` and others | `seriesEnabled`, `maxSeriesTxsPerPass` (10), `maxSeriesTracked` (50) |
+| A lot bought on the arb stake | One transaction pays for the lot with what it sells for. The stake is only for lots that need more |
+| Protected orders filled | Only refunded, once expired |
