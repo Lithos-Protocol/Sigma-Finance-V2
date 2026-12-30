@@ -2907,7 +2907,7 @@ the worst terms, with every loan repaid.
 **Agreed with Kirat on 29 December 2026.** No contract changes. SigmaFi.app, the CLI and the Lithos Client have the deposit rules. The site and the
 CLI open auctions at 105% by default. The Lithos Client creates no pools.
 
-**Names.** Units are named `ZC Pool Series: 3FA2C1` (Kirat, 29 December 2026), after the start of the slot token's id. The unit's own id cannot be used:
+**Names.** Units are named `ZC Pool Series #3FA2C1` (Kirat, 30 December 2026, with a colon for a day before), after the start of the slot token's id. The unit's own id cannot be used:
 it is the hash of the mint request, whose R9 holds the name. [Names](ZC_STANDARD_OFFCHAIN.md#names) has the rule.
 
 **Queued deposits.** An unswept loss still counts in full (§4.8), and any batcher may fill a `PoolIntent`. One who holds units can fill deposits

@@ -135,7 +135,7 @@ time, a cycle can be skipped. The longest lock is then `L + (M - K) + W`.
 - A resting deposit must expire at or before the current `K`. A later one could fill in a cycle its owner did not choose.
 - Keep a resting deposit short: 30 blocks, and 60 at most. A batcher who holds units can fill it before sweeping a loss, and its
   minimum does not catch that. SigmaFi.app, the CLI and the Lithos Client all do this. A protected deposit may rest until the cutoff.
-- The units are named `ZC Pool Series: 3FA2C1`, with the start of the slot token's id
+- The units are named `ZC Pool Series #3FA2C1`, with the start of the slot token's id
   ([Names](ZC_STANDARD_OFFCHAIN.md#names)). Show that code wherever a pool is named.
 - To check a renewed pool against its mint request, compare every term except 2, 6, 22 and 29. The pool contract vouches
   for those. A series with no cycle length must match in full.

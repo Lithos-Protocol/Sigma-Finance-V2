@@ -473,7 +473,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       // The code is the start of the slot token's id, which the pool holds: the unit's own id depends on its name.
       val code = w.pool(id).slotToken.toString.take(6).toUpperCase
       code should not be id.toString.take(6).toUpperCase
-      named(minted, id).head shouldBe s"ZC Pool Series: $code"
+      named(minted, id).head shouldBe s"ZC Pool Series #$code"
       w.prints(lender(ctx), s"series $id") should include(s"pool code $code")
 
       val back = Units.amount(s.raw(5) * 103 / 100, m).split(" ").head

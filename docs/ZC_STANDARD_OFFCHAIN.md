@@ -149,7 +149,7 @@ them apart.
 |---|---|
 | Bond unit | `ZC Bond Unit` |
 | Shares of a bond, plain, Selective or Dutch, however they were made | `ZC Bond Shares` |
-| Units of a series pool | `ZC Pool Series: <CODE>`, such as `ZC Pool Series: 3FA2C1` |
+| Units of a series pool | `ZC Pool Series #<CODE>`, such as `ZC Pool Series #3FA2C1` |
 | A series' slot token, which marks its loans | `ZC Pooled Bond Series Slot` |
 | Wrap receipt | `SigmaFi Wrap Receipt` |
 
@@ -161,7 +161,7 @@ them apart.
   id tell them apart.
 - **A name proves nothing.** Anyone can mint a "ZC Bond Unit". Check where a token came from (see "Displaying a token").
 
-**Names before 27 December 2026.** Tokens made until then keep the name they have. A reader accepts these as well as the new
+**Older names.** Most were written until 27 December 2026. Tokens keep the name they were made with. A reader accepts these as well as the new
 ones, with the same descriptions, and flags any other name. New tokens never get them. `id6` is the first 6 lowercase
 hexadecimal characters of the bond's asset id, or of the wrapped token's id for a receipt.
 
@@ -171,6 +171,7 @@ hexadecimal characters of the bond's asset id, or of the wrapped token's id for 
 | Shares, bond known; through an offer | `ZCS-Bond-Shares-<id6>`; `ZCS-Bond-Shares` |
 | Series unit; slot token | `ZCS-Series-<market>-<maturity>`; `ZCS-Series-Slot-<market>-<maturity>` |
 | Series unit, from 27 to 29 December 2026 | `ZC Pooled Bond Series` |
+| Series unit, on 29 and 30 December 2026 | `ZC Pool Series: <CODE>`, with the same code. The colon broke how some sites show it |
 | Wrap receipt | `ZCS-Wrap-<id6>` |
 
 ### Descriptions

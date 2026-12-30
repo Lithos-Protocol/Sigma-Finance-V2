@@ -43,7 +43,7 @@ object StandardMetadata {
    * serve, since it is the hash of the mint request that holds the name.
    */
   def seriesCode(slotToken: ErgoId): String = id6(slotToken).toUpperCase
-  def seriesName(slotToken: ErgoId): String = s"$SeriesName: ${seriesCode(slotToken)}"
+  def seriesName(slotToken: ErgoId): String = s"$SeriesName #${seriesCode(slotToken)}"
 
   /** Names zcs1 wrote until December 2026, which tokens made then keep. Readers accept them; nothing writes them. */
   def oldBond(f: BondFacts): Seq[String] = s"ZCS-Bond-Unit-${id6(f.asset)}" +: bond(f).tail
