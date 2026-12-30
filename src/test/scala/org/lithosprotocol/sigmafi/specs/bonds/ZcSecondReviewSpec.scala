@@ -11,7 +11,7 @@ import sigma.ast.{BoolToSigmaProp, ByteArrayConstant, EQ, ErgoTree}
 import scala.util.Try
 
 /** Regressions from the second review (2026-12-25): loans a borrower could make that nobody can liquidate. */
-class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
+class ZcSecondReviewSpec extends AnyPropSpec with VaultSaleSupport {
   import BondSpecBase._
   import ZcStandardSpecBase._
 
@@ -88,18 +88,20 @@ class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
           def bondWith(script: Contract, n: Int): (Flow, InputUTXO, UTXO, UTXO) = {
             val f = borrowedBy(flow(ctx, kind, collateral = tokens(n) ++ own, liq = rule, extra = payload), script)
             val bond = inputAt(f.bond, ctx, 31)
-            val s = ruleAt(f, bond, f.maturity.toInt).asInstanceOf[org.lithosprotocol.sigmafi.standard.SettleNow]
-            (f, bond, vaultBox(f, bond.id, s.vaultErg, s.proceeds, 1.toByte), tagged(script, s.back.get._1, bond.id, s.back.get._2))
+            val Split(ergs, proceeds, Some((nano, rest))) = settledBy(f, bond, 30000L)
+            (f, bond, vaultBox(f, bond.id, ergs, proceeds, 1.toByte), tagged(script, nano, bond.id, rest))
           }
           // 3,600 bytes: the loan can be paid out, and the bond made, but nothing can give the collateral back.
           val (f, bond, vault, back) = bondWith(scriptOf(3600), 15)
           bytesOf(f.principal, ctx) should be <= MaxBox
           bytesOf(f.bond, ctx) should be <= MaxBox
           val late = f.maturity.toInt + 100000
-          accepts(executor(ctx), settleTx(f, bond, late, vault, Some(back)))
+          val stamped = vault.setCreationHeight(late)
+          accepts(executor(ctx), settleTx(f, bond, late, stamped, Some(back)))
           bytesOf(back, ctx) should be > MaxBox // a node refuses that output
-          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, proceedsBox(f, bond), None))
-          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, vault, None))
+          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, proceedsBox(f, bond).setCreationHeight(late), None))
+          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, sellingBox(f, bond, 30000L, late), None))
+          rejectsAtSigning(executor(ctx), settleTx(f, bond, late, stamped, None))
           // At the limit: the most tokens a bond can hold, and the borrower's box is still smaller than the bond.
           val script = scriptOf(bondOf(ctx, kind).propBytes.length)
           val most = (1 to 100).takeWhile(n => bytesOf(bondWith(script, n)._1.bond, ctx) <= MaxBox).last
@@ -109,10 +111,40 @@ class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
           val valued = largest.setValue(math.max(largest.value, 360L * MaxBox))
           bytesOf(valued, ctx) should be < bytesOf(g.bond, ctx)
           valued.value should be >= 360L * bytesOf(valued, ctx)
-          accepts(executor(ctx), settleTx(g, held, g.maturity.toInt, paid, Some(valued)))
+          accepts(executor(ctx), settleTx(g, held, g.maturity.toInt, paid.setCreationHeight(g.maturity.toInt), Some(valued)))
           // The order that carries this much fits its own box too.
           bytesOf(g.order, ctx) should be <= MaxBox
         }
+    }
+  }
+
+  for (kind <- kinds) property(s"$kind: at the longest script and with the most tokens a bond holds, every box of a sale fits too") {
+    withCtx { ctx =>
+      val script = scriptOf(bondOf(ctx, kind).propBytes.length)
+      // None of it is the loan's currency, so the vault and the borrower's box each gain an entry for it on the way.
+      def bondWith(n: Int): (Flow, InputUTXO) = {
+        val f = borrowedBy(flow(ctx, kind, collateralValue = if (kind == ErgBond) minBox else 14L * Parameters.OneErg,
+          collateral = (1 to n).map(i => Token(ErgoId.create(f"$i%02x" * 32), Long.MaxValue)), liq = scripts(ctx).auction, extra = Nil), script)
+        (f, inputAt(f.bond, ctx, 31))
+      }
+      val most = (1 to 100).takeWhile(n => bytesOf(bondWith(n)._1.bond, ctx) <= MaxBox).last
+      for (n <- Seq(30, most)) withClue(s"$n tokens: ") {
+        val (f, bond) = bondWith(n)
+        val at = f.maturity.toInt
+        val made = accepts(executor(ctx), settleTx(f, bond, at, sellingBox(f, bond, 60000L, at).setRegs(
+          proceedsBox(f, bond).registers ++ saleRegs(ctx, f.data.head, 30000L, at.toLong, if (kind == ErgBond) minBox else 0L,
+            f.principalToken.fold(Array.emptyByteArray)(_.getBytes), borrower = script): _*), None))
+        val vault = spendOutput(made, 0)
+        val sale = onSale(f, vault, 30000L, at, bond.id).copy(borrower = script)
+        val next = sale.next(at + 30, Whole * 7 / 10)
+        val part = sale.ok(at + 30, Whole * 7 / 10, next.setValue(math.max(next.value, 360L * MaxBox)))
+        val later = sale.copy(raised = 0L, real = null)
+        val back = later.back(at + 60, 1L)
+        val end = later.ok(at + 60, 1L, later.sold(at + 60), Some(back.setValue(math.max(back.value, 360L * MaxBox))))
+        val sizes = Seq(bond, vault, spendOutput(part, 0), spendOutput(end, 0), spendOutput(end, 1)).map(_.bytes.length)
+        info(s"$n tokens, bytes: bond ${sizes.head}, on sale ${sizes(1)}, after a part ${sizes(2)}, sold ${sizes(3)}, borrower's ${sizes(4)}")
+        sizes.tail.foreach(_ should be <= sizes.head)
+      }
     }
   }
 
@@ -133,10 +165,10 @@ class ZcSecondReviewSpec extends AnyPropSpec with ZcStandardSpecBase {
         judged(twice) shouldBe false
         judged(Seq(Token(stableToken, 5L), Token(SigUSD, 120L), Token(stableToken, 5L))) shouldBe false
       }
-      // Why: the rule lets anyone send such a bond whole to the lender, but the SDK refuses to sign it.
+      // Why: the rule lets anyone put such a bond's collateral on sale, but the SDK refuses to sign it.
       val f = flow(ctx, ErgBond, collateralValue = minBox, collateral = twice, liq = scripts(ctx).auction, extra = Nil)
       val bond = inputAt(f.bond, ctx, 31)
-      val tx = settleTx(f, bond, f.maturity.toInt + 1440, proceedsBox(f, bond), None)
+      val tx = settleTx(f, bond, f.maturity.toInt, sellingBox(f, bond, 30000L, f.maturity.toInt), None)
       scriptAllows(tx, 0) shouldBe true
       Try(executor(ctx).sign(tx)).isFailure shouldBe true
     }

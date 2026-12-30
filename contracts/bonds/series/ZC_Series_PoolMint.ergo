@@ -11,10 +11,11 @@
     //  0 base bps, 1 minimum blocks, 2 maturity, 3 fill fee, 4 liquidation reserve,
     //  5 collateral floor bps, 6 deposit cutoff, 7 min fill, 8 max oracle age,
     //  9 kink bps, 10 kink rate, 11 full rate, 12 utilization cap, 13 min deposit,
-    //  14 pull fee, 15 sweep fee, 16 opening bps, 17 floor bps, 18 fall duration,
+    //  14 pull fee, 15 sweep fee, 16 opening bps, 17 floor bps, 18 blocks for the auction's price to halve,
     //  19 floor expiry, 20 fallback duration, 21 maximum collateral token count,
     //  22 first lending height (0 lends at once), 23 fixed charge per loan in the lending
-    //  currency, 24 liquidation charge in bps of face, kept before a borrower's refund,
+    //  currency, 24 liquidation charge in bps of face, which the collateral of every loan must cover and which a
+    //  settlement rule that refunds the borrower may keep,
     //  25 ERG up to which a token pool buys ERG with its currency, 26 the premium it pays in bps.
     //  25 and 26 are zero in an ERG pool, which has nothing to refill.
     //  27 cycle length in blocks (0 for a pool that closes after maturity), 28 withdrawal window between cycles,
@@ -37,10 +38,11 @@
     // later moving to each genuine slot and returning at sweep. LP issuance is 2N+1.
     // ERG seed excludes BOTH box floors so the initial LP price is one nanoERG.
     // Deposits stop with at least a quarter of the life still to run: late money shares the losses
-    // with little time to earn. An auction and its fallback last at most 2160 blocks together, about
-    // three days, so a slow default holds everyone's money for days.
+    // with little time to earn. An auction and its fallback last at most 180 blocks together, about six
+    // hours. A loan's own sale before it takes at most 152 blocks to reach 110%, so no creator can make a default
+    // hold everyone's money for more than 12 hours, as long as someone sends each step.
     // A cycle is at most four times the gap from cutoff to maturity, which keeps that quarter in later cycles. It also
-    // fits that gap, a bond's own 1440-block auction, this pool's auction, a window, 720 blocks to spare, and another
+    // fits that gap, 180 blocks for a loan's own sale, this pool's auction, a window, 720 blocks to spare, and another
     // window of deposits. So a default settled on time never makes a renewal skip a cycle.
 
     val hashes = SELF.R7[Coll[Byte]].get
@@ -90,11 +92,11 @@
              else terms(25) >= 0L && terms(25) <= 100000000000L && terms(26) >= 0L && terms(26) <= 1000L)
         val auction = terms(17) >= 0L && terms(17) <= terms(16) && terms(16) <= 1000000L &&
             terms(18) >= 1L && terms(18) <= terms(19) &&
-            terms(20) >= 1L && terms(19) + terms(20) <= 2160L
+            terms(20) >= 1L && terms(19) + terms(20) <= 180L
         val gap = terms(2) - terms(6)
         val cycle = terms(29) == 0L && (if (terms(27) == 0L) terms(28) == 0L
             else terms(28) >= 720L && terms(27) <= gap * 4L &&
-                terms(27) >= gap + terms(28) * 2L + 1440L + terms(19) + terms(20) + 720L)
+                terms(27) >= gap + terms(28) * 2L + 180L + terms(19) + terms(20) + 720L)
         val capital = if (paysERG) {
             SELF.tokens.size == 1 && ergReserve == 0L && seed >= 100000000L &&
             pool.tokens.size == 2 && pool.value == seed + 1000000L

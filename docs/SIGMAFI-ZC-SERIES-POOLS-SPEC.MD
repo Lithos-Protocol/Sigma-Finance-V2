@@ -2956,3 +2956,18 @@ differs from §6:
 | `poolsEnabled`, `maxPoolFillsPerPass` and others | `seriesEnabled`, `maxSeriesTxsPerPass` (10), `maxSeriesTracked` (50) |
 | A lot bought on the arb stake | One transaction pays for the lot with what it sells for. The stake is only for lots that need more |
 | Protected orders filled | Only refunded, once expired |
+
+### 8.15 New rules for unpaid loans
+
+**Built on 30 December 2026, offline only.** They replace what §8.7, §8.8, §8.12 and §8.13 say about liquidation, auctions, the borrower's surplus and the auction's terms. The reasons are in the update plan, section 17.
+
+- **The loan's own sale comes first,** the same for every lender: the bond's vault sells the collateral in parts until 110% of the repayment is raised, and the borrower gets the rest.
+- **A pool sells only what nobody bought at 110%,** and keeps all of it. The default settlement rule returns nothing to the borrower. The interface still allows a rule that does.
+- **In parts:** a lot can stay on sale after a purchase. The slot writes what is left (R4, in billionths) and the currency held at the pull (R5), each as 8 bytes. The rule checks each new count.
+- **Price:** what is missing to the opening, halving every term 18 blocks to its share of the floor, held until term 19, then to nothing over term 20.
+- **Limits at the mint:** terms 19 and 20 together at most 180 blocks. A cycle keeps 180 for the loan's own sale instead of 1,440, so the shortest one falls from 22 days to 15 at a window of 2,160.
+- **Offers buy units** only from pools that open at 110%, take 60 blocks to halve, hold 80% for 90 blocks and take 90 more to reach nothing.
+- **The longest a default can hold a pool's money** is 332 blocks, 11.1 hours, if someone sends each step.
+- **Term 24,** the liquidation charge, no longer decides what a pool keeps. It is part of the least collateral a loan must have.
+
+The CLI's limits and defaults for new pools follow. Its commands for liquidations and lots do not yet.

@@ -1,9 +1,11 @@
 {
     // Custody of one whole bond for a verified series pool. R9 Byte = holding 0, auction 1, cash 2.
-    // R4..R6 Coll[Byte] EIP-4 on primary issuance, empty on secondary and after pull.
+    // R4..R6 Coll[Byte] EIP-4 on primary issuance, empty on secondary and in the cash state. In the auction state
+    //   R4 = what is left of the lot, in billionths of what was pulled, and R5 = the lending currency it held then, each
+    //   a Long as 8 bytes, and R6 is empty.
     // R7 Coll[Byte] LP id ++ borrower script hash ++ settlement rule hash.
     // R8 Coll[Long] = 0 face, 1 principal, 2 pull fee, 3 sweep fee, 4 opening bps, 5 floor bps,
-    //   6 fall length, 7 expiry, 8 fallback length, 9 start (0 until auction), 10 slope,
+    //   6 blocks for the price to halve, 7 expiry, 8 fallback length, 9 start (0 until auction), 10 slope,
     //   11 counted reserve, 12 owed: face, the liquidation charge and the reserve a liquidation spends,
     //   13 the loan's costs, then up to 8 parameters for the series' rules, copied from pool R5(30) on.
     // A holding slot contains (bond,1) then (slot token,1). After pull that token is
@@ -16,11 +18,15 @@
     // Var 8 Coll[Byte] the settlement rule, beside var 0 only. The rule may read other vars.
     //
     // SETTLEMENT RULE
-    // The series chose an expression that prices a liquidated lot and splits it with the borrower. It runs
+    // The series chose an expression that prices a liquidated lot. It runs
     // here with this slot as SELF, and only its hash in R7 admits it. This contract keeps custody around it:
-    // without the rule a lot can only move, whole, from the vault into the auction state. With it the lot
-    // leaves, and the successor holds the slot token and the lending currency alone, bound for a sweep.
+    // without the rule a lot can only move, whole, from the vault into the auction state, where this contract
+    // writes the count a rule may sell by. With the rule all that is left leaves, and the successor holds the slot token
+    // and the lending currency alone, bound for a sweep. Or a part leaves, and the successor stays in the auction
+    // state with the same slot token, terms, start and R5. What that part is, and the new R4, are the rule's to check.
     // Nothing here checks a price or a refund, so a bad rule can lose this one lot and nothing else.
+    // A loan's own sale (ZC_Standard_VaultSale) usually comes first and pays the borrower. A vault still on sale lets
+    // its units burn once its price is at 110%, and needs its own rule in its context var 8 for that.
     //
     // LAST RESORT
     // A rule that never passes would trap the lot and with it the series' final sweep. Once the auction's
@@ -29,8 +35,7 @@
     // A cash lot, already in the lending currency, settles with the rule at the pull: all ERG in an ERG series, or
     // in a token series only its token, beside at most 10000000 nanoERG (0.01 ERG) that is not worth selling.
     // Once its vault is 2160 blocks old it may enter the auction state instead, so a failing rule cannot hold
-    // it either. Whoever settles a bond chooses its vault's stamp, so an older loan's lot can enter at once. The default
-    // rule still only divides it, at any height.
+    // it either.
     //
     // ASSUMPTIONS: the issuing purchase initialized and funded this slot. The bond's own fill paid
     // the borrower's script, so its bytes are on chain. Only the guard's sweep operation admits slot
@@ -97,8 +102,9 @@
         val floor = 1000000L + terms(3)
         val base = 2000000L + terms(3)
         val empty = SELF.id.slice(0, 0)
-        val stripped = next.R4[Coll[Byte]].get == empty && next.R5[Coll[Byte]].get == empty &&
-            next.R6[Coll[Byte]].get == empty
+        val left = next.R4[Coll[Byte]].get
+        val initial = next.R5[Coll[Byte]].get
+        val bare = next.R6[Coll[Byte]].get == empty
 
         if (refresh.isDefined) {
             val stamp = next.creationInfo._1
@@ -120,12 +126,15 @@
             // A sweep trusts tokens(1) of a cash slot to be the lending currency.
             val pure = next.tokens(0) == marker && (next.tokens.size == 1 ||
                 (!erg && next.tokens.size == 2 && next.tokens(1)._1 == CONST_REPAYMENT_TOKEN))
-            val cashed = carried && stripped && nextTerms == terms && next.value >= floor &&
-                next.R9[Byte].get == 2.toByte && pure
+            val settles = carried && bare && nextTerms == terms && next.value >= floor
+            val cashed = settles && left == empty && initial == empty && next.R9[Byte].get == 2.toByte && pure
             val liquidated = !holding || source.R5[Byte].get == 1.toByte
 
             if (rule.isDefined) {
-                sigmaProp(cashed && liquidated && blake2b256(rule.get) == ids.slice(64, 96)) &&
+                // A part sold: the slot stays on sale, with what the lot held at the start as it was.
+                val open = settles && !holding && next.R9[Byte].get == 1.toByte && next.tokens(0) == marker &&
+                    initial == SELF.R5[Coll[Byte]].get
+                sigmaProp((cashed || open) && liquidated && blake2b256(rule.get) == ids.slice(64, 96)) &&
                     executeFromVar[SigmaProp](8)
             } else if (holding) {
                 // A repayment turns to cash and a lot to auction, both whole and credited in full.
@@ -134,11 +143,15 @@
                     proceeds.forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN }
                 val auction = liquidated && (!cash || HEIGHT - source.creationInfo._1 > 2160)
                 val start = nextTerms(9)
-                val clock = if (auction) {
-                    start > 0L && start >= HEIGHT.toLong - 8L && start <= HEIGHT.toLong
-                } else start == 0L
+                val had = if (erg) source.value else proceeds.fold(0L, {
+                    (a: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_REPAYMENT_TOKEN) a + t._2 else a
+                })
+                val opened = if (auction) {
+                    start >= HEIGHT.toLong - 8L && start <= HEIGHT.toLong &&
+                    left == longToByteArray(1000000000L) && initial == longToByteArray(had)
+                } else start == 0L && left == empty && initial == empty
                 sigmaProp(
-                    carried && stripped && clock && auction == liquidated && next.value >= floor &&
+                    carried && bare && opened && auction == liquidated && next.value >= floor &&
                     next.value - source.value >= SELF.value - terms(2) &&
                     next.tokens == Coll(marker).append(proceeds) &&
                     next.R9[Byte].get == (if (auction) 1.toByte else 2.toByte)

@@ -35,8 +35,8 @@
     //   6 maturity mode: 0 fixed height, 1 on-close (start height + duration)
     //   7.. opaque borrower payload, interpreted only by the agreed liquidation expression.
     //     ZC_Standard_ERG_SigUSD_Liquidation reads 7: minimum ratio in basis points, 8: maximum oracle age,
-    //     10: the maturity auction's opening price (9 is the fill guard's minimum).
-    //     ZC_Standard_AuctionLiquidation reads 7: that opening price. Both may be left out.
+    //     10: the start price of a sale at maturity (9 is the fill guard's minimum).
+    //     ZC_Standard_AuctionLiquidation reads 7: that start price. Both may be left out.
     // R5: Coll[(Coll[Byte], Long)] -> bond R7: exact principal tokens: empty for ERG, or exactly
     //   one entry, the repayment token and the principal amount
     // R6: Coll[Byte] -> bond R5: blake2b256 of the borrower script

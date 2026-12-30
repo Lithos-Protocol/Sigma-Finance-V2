@@ -108,7 +108,7 @@ class SeriesRefillSpec extends SeriesSuite {
         val f = w.order(price = 1000L, face = face, collateral = Seq(Token(SigUSD, 9000L)))
         // The debt the slot records prices the liquidation reserve the same way.
         w.fill(f, in, data = Seq(oracleBox(f, rate)), editSlot = s => s.withRegNum(8, longsValue(
-          s.parseCollReg[Long](4).toArray.toSeq.updated(12, face + face / 20 + cents(w.terms(4)) + owedMore)
+          s.parseCollReg[Long](4).toArray.toSeq.updated(12, face + face / 10 + cents(w.terms(4)) + owedMore)
             .updated(13, w.terms(23) + cents(1005000000L)): _*)))
       }
       Seq(500000000L, 200000000L, 5000000000L).foreach { rate =>
@@ -139,7 +139,7 @@ class SeriesRefillSpec extends SeriesSuite {
             repayment = face, liq = w.oracleRule, extra = Seq(ratio, 60L, 0L), fee = w.terms(4))
           (face, w.fill(f, in), f)
         }
-        // Whoever liquidates keeps the reserve, so it may be worth at most the 5% charge the lender gets.
+        // Whoever liquidates keeps the reserve, so it may be worth at most 5%, half of the charge the lender gets.
         def fits(price: Long): Boolean = {
           val face = w.minimumFace(in, price)
           if (w.erg) w.terms(4) * 20 <= face else BigInt(w.terms(4)) * 100 * 20 <= BigInt(w.rate) * face
@@ -154,22 +154,24 @@ class SeriesRefillSpec extends SeriesSuite {
         val (face, tx, f) = attempt(smallest)
         val made = accepts(w.runner, tx)
         val (bond, pool) = (output(made, 1), output(made, 3))
-        // The collateral loses 1%: the bond is under its ratio, and the borrower liquidates it to keep the reserve.
+        // The collateral loses 1%: the bond is under its ratio, and the borrower puts it on sale to keep the reserve.
         val moved = if (w.erg) w.rate * 99 / 100 else w.rate * 101 / 100
-        val split = ruleAt(f, bond, w.h, Some(moved)).asInstanceOf[org.lithosprotocol.sigmafi.standard.SettleNow]
-        split.whole shouldBe false
-        val (nano, tokens) = split.back.get
-        val vault = output(accepts(w.runner, settleTx(f, bond, w.h, vaultBox(f, bond.id, split.vaultErg, split.proceeds, 1.toByte),
-          Some(borrowerPart(f, bond, math.max(nano, minBox), tokens)), Seq(oracleBox(f, moved)))), 0)
-        val dollars = BigInt(vault.tokens.filter(_.id == SigUSD).map(_.amount).sum)
+        val sale = onSale(f, output(accepts(w.runner, settleTx(f, bond, w.h, sellingBox(f, bond, 18000L, w.h), None, Seq(oracleBox(f, moved)))), 0),
+          18000L, w.h, bond.id)
+        // They buy it back for 110%, which is the least that lets the collateral out before the series may take it all.
+        val vault = output(accepts(w.runner, sale.tx(w.h, Whole, sale.sold(w.h), Some(sale.back(w.h, Whole, 0L)))), 0)
+        val all = BigInt(sale.value) * 100 / moved + sale.tokens.map(t => BigInt(t.amount)).sum
         if (w.erg) {
           // Everything the loan took from the pool, but the two boxes that return with the slot.
-          BigInt(vault.value) + dollars * moved / 100 should be >= BigInt(in.value - pool.value - 2 * minBox)
+          val spent = BigInt(in.value - pool.value - 2 * minBox)
+          BigInt(vault.value) should be >= spent
+          all * moved / 100 should be >= spent
         } else {
-          val spent = w.inCurrency(in.value - pool.value - 3 * minBox) // two boxes return with the slot, one with the bond
-          BigInt(vault.value) * 100 / moved + dollars should be >= BigInt(smallest + spent)
+          val spent = BigInt(smallest + w.inCurrency(in.value - pool.value - 3 * minBox)) // two boxes return with the slot, one with the bond
+          BigInt(vault.tokens(1).amount) should be >= spent
+          all should be >= spent
         }
-        w.owed(face) should be >= face + face / 20
+        w.owed(face) should be >= face + face / 10
       }
     }
   }

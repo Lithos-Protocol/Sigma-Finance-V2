@@ -4,9 +4,9 @@ package specs.series
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
-import org.lithosprotocol.sigmafi.specs.bonds.{BondSpecBase, ZcStandardSpecBase}
+import org.lithosprotocol.sigmafi.specs.bonds.{BondSpecBase, VaultSaleSupport, ZcStandardSpecBase}
 import org.lithosprotocol.sigmafi.specs.harness.ContractSpecBase
-import org.lithosprotocol.sigmafi.standard.{Market, SeriesContracts, SeriesRules}
+import org.lithosprotocol.sigmafi.standard.{Market, SalePricing, SeriesContracts, SeriesRules}
 import org.scalatest.propspec.AnyPropSpec
 
 /**
@@ -14,7 +14,7 @@ import org.scalatest.propspec.AnyPropSpec
  * Standard's own. Every expected price comes from the BigInt model here, written from the documented rules and
  * not from the contract text.
  */
-abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
+abstract class SeriesSuite extends AnyPropSpec with VaultSaleSupport {
   import BondSpecBase._
   import ZcStandardSpecBase.SigUSD
 
@@ -62,7 +62,7 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     val charge: Long = if (erg) 100000L else 3L
     val terms: Vector[Long] = edit(Vector(400L, 30L, maturity.toLong, batchingFee, batchingFee, 13000L,
       cutoff.toLong, 1L, 30L, 8000L, 1000L, 5000L, 9800L, 1L, minFee, minFee,
-      12000L, 9000L, 100L, 200L, 100L, 30L, 0L, charge, 500L) ++ (if (erg) Vector(0L, 0L) else Vector(1000000000L, 200L)) ++ Vector(0L, 0L, 0L))
+      11000L, 8000L, 60L, 90L, 90L, 30L, 0L, charge, 1000L) ++ (if (erg) Vector(0L, 0L) else Vector(1000000000L, 200L)) ++ Vector(0L, 0L, 0L))
     val seed: Long = if (erg) 20000000000L else 2000L
     val units: Long = if (erg) 1L else 1000000L
     val buffer = 500000000L
@@ -193,18 +193,23 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
     def repay(p: Position, height: Int): InputUTXO = output(accepts(p.f.owner, standardRepayTx(p.f, repayInput(p.bond),
       repaidBox(p.f, p.bond).setCreationHeight(height), returnedBox(p.f, p.bond).setCreationHeight(height), height)), 0)
     /**
-     * A liquidated bond's vault holding all the collateral: what either rule leaves when the collateral covers too
-     * little early on, or finds no buyer after maturity. Built by hand, so a slot can be given any lot at any height.
-     * StandardLiquidationAppSpec and SeriesRefillSpec take bonds through their real rule.
+     * A liquidated bond's vault holding all the collateral, plain: what another liquidation rule might hand over. Built by
+     * hand, so a slot can be given any lot at any height. SeriesSaleSpec takes bonds through their real rule and sale.
      */
     def liquidate(p: Position, height: Int = maturity): InputUTXO =
       inputAt(proceedsBox(p.f, p.bond).setCreationHeight(height), ctx, 40)
 
-    /** The slot after a pull. `kept` is what an all-currency settlement leaves with the series. */
+    /** A count as a slot's R4 and R5 hold it: a Long in 8 bytes. */
+    def count(n: Long): ErgoValue[_] = bytesValue(java.nio.ByteBuffer.allocate(8).putLong(n).array())
+    def countOf(slot: InputUTXO, reg: Int = 4): Long = java.nio.ByteBuffer.wrap(slot.parseCollReg[Byte](reg - 4).toArray).getLong
+    private def onSaleRegs(held: Long): Seq[ErgoValue[_]] = Seq(count(Whole), count(held), emptyBytes)
+
+    /** The slot after a pull. `less` is ERG kept back from it. */
     def pulled(slot: InputUTXO, vault: InputUTXO, auction: Boolean, height: Int, less: Long = 0L): UTXO = {
       val t = slot.parseCollReg[Long](4).toArray.toSeq
+      val held = if (erg) vault.value else vault.tokens.filter(_.id == SigUSD).map(_.amount).sum
       UTXO(c.slot, slot.value + vault.value - terms(14) - less, slot.tokens.last +: vault.tokens.tail,
-        Seq(emptyBytes, emptyBytes, emptyBytes, slot.registers(3),
+        (if (auction) onSaleRegs(held) else Seq.fill(3)(emptyBytes)) ++ Seq(slot.registers(3),
           longsValue(t.updated(9, if (auction) height.toLong else 0L): _*), byteValue(if (auction) Auction else Cash)),
         Some(height))
     }
@@ -228,20 +233,40 @@ abstract class SeriesSuite extends AnyPropSpec with ZcStandardSpecBase {
         Seq(next, tagged(borrowerTree(ctx), minBox, slot.id, currency(total - debt))), runner.getAddress, burn = Seq(Token(slot.tokens.head.id, 3L)))
     }
 
-    /** A slot past its pull. `held` is currency already in the box beyond the slot's own funding. */
+    /** A slot past its pull. `held` is currency already in the box beyond the slot's own funding, there since the pull. */
     def settled(state: Byte, face: Long, held: Long, clock: Long = 0L, tail: Seq[Token] = Nil, price: Long = -1L,
                 nano: Long = 2 * minBox, marker: ErgoId = markerId): UTXO = {
       UTXO(c.slot, terms(15) + (if (erg) 2 * minBox + held else nano), Seq(Token(marker, 1L)) ++ currency(held) ++ tail,
-        Seq(emptyBytes, emptyBytes, emptyBytes, slotIds(),
+        (if (state == Auction) onSaleRegs(held) else Seq.fill(3)(emptyBytes)) ++ Seq(slotIds(),
           slotTerms(face, if (price < 0) face / 2 else price, h, clock), byteValue(state)))
     }
+
+    /** Currency a slot past its pull holds beyond its own funding. */
+    def proceeds(slot: InputUTXO): Long = if (erg) slot.value - terms(15) - 2 * minBox else slot.tokens.filter(_.id == SigUSD).map(_.amount).sum
+    /** What all that is left of a lot costs at `height`, or a part of it that leaves `after` billionths, by the default rule. */
+    def lotCost(lot: InputUTXO, height: Int, after: Long = 0L): Long = {
+      val t = lot.parseCollReg[Long](4).toArray.toSeq
+      SalePricing.cost(SalePricing.backupPrice(t.head, t(4), t(5), t(6), height - t(9), countOf(lot, 5), t(7), t(8)), 0L, countOf(lot) - after).toLong
+    }
+    /** The slot still on sale after a part of its lot went for `paid`, by default the least the price asks. */
+    def parted(lot: InputUTXO, height: Int, after: Long, paid: Long = -1L): UTXO = {
+      val left = countOf(lot)
+      val got = if (paid < 0L) lotCost(lot, height, after) else paid
+      val own = terms(15) + minBox
+      val stay = lot.tokens.tail.filterNot(_.id == SigUSD && !erg).map(t => Token(t.id, SalePricing.stays(t.amount, left, after)))
+      UTXO(c.slot, if (erg) lot.value + got else own + SalePricing.stays(lot.value - own, left, after),
+        lot.tokens.head +: (currency(proceeds(lot) + got).filter(_ => !erg) ++ stay), count(after) +: lot.registers.tail, Some(height))
+    }
+    def buyPart(lot: InputUTXO, height: Int, next: UTXO, rule: Option[Contract] = Some(settlement)): UnsignedTransaction =
+      buildAt(ctx, height, Seq(rule.foldLeft(at(lot, 0, 0))((b, r) => b.withCtxVar(8, liqVar(r))),
+        funding(ctx, runner, 6, 3 * slack, currency(20 * seed))), Seq(next), runner.getAddress)
 
     /** A sale of `lot` at `height`: `kept` for the series, `refund` for the borrower. No `rule` is the slot's last resort. */
     def sale(lot: InputUTXO, height: Int, kept: Long, refund: Option[Long] = None, editNext: UTXO => UTXO = identity,
              editRefund: UTXO => UTXO = identity, point: Boolean = true, rule: Option[Contract] = Some(settlement),
              data: Seq[InputUTXO] = Nil): UnsignedTransaction = {
       val next = editNext(UTXO(c.slot, terms(15) + (if (erg) 2 * minBox + kept else minBox),
-        lot.tokens.head +: currency(kept), lot.registers.take(5) :+ byteValue(Cash)))
+        lot.tokens.head +: currency(kept), Seq.fill(3)(emptyBytes) ++ lot.registers.slice(3, 5) :+ byteValue(Cash)))
       val returned = refund.map(v => editRefund(tagged(borrowerTree(ctx), if (erg) v else minBox, lot.id, currency(v))))
       val base = rule.foldLeft(at(lot, 0, 0))((b, r) => b.withCtxVar(8, liqVar(r)))
       buildAt(ctx, height, Seq(if (refund.isDefined && point) at(base, 2, 1) else base,

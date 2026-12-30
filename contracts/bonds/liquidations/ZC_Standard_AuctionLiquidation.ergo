@@ -1,123 +1,111 @@
 {
-    // Standard maturity liquidation expression: a falling auction that returns the borrower's excess.
+    // Standard maturity liquidation expression: from maturity, the lender's vault sells the collateral for the debt, and
+    // what is not sold goes back to the borrower.
     // For ZC_Standard_Bond only, executed through the bond's context var 0 with the bond as SELF.
-    // It has no constants and reads no oracle. One expression, and one hash, serves every market: the loan's
-    // currency is read from the bond's R7, which the issuing order pins to its one repayment asset.
-    // ZC_Standard_ERG_SigUSD_Liquidation runs these same maturity paths; change both together.
+    // It reads no oracle. One expression, and one hash, serves every market: the loan's currency is read from the
+    // bond's R7, which the issuing order pins to its one repayment asset.
+    // ZC_Standard_ERG_SigUSD_Liquidation settles from maturity exactly as this does; change both together.
+    //
+    // CONSTANT
+    // CONST_SALE_HASH: Coll[Byte] - blake2b256 of the serialized ZC_Standard_VaultSale expression, which holds the auction.
     //
     // WHAT IT READS
-    // Bond R6(0): the repayment R. R6(7), optional: the auction's opening price in basis points of R.
-    //   It is held between 30000 (300%) and 100000 (1000%), and is 30000 when absent, so no value a
-    //   borrower writes can start the auction low or stop a liquidation. Further borrower data are ignored.
+    // Bond R6(0): the repayment R. R6(7), optional: the sale's start price in basis points of R.
+    //   It is held between 30000 (300%) and 60000 (600%), and is 30000 when absent, so no value a
+    //   borrower writes can start the sale low or stop a liquidation. Further borrower data are ignored.
     // Bond R7: the principal tokens, empty for ERG, else exactly the loan's token.
     // Bond R9 = (lender liquidation fee reserve, start height, maturity height).
     //   Value minus R9(0) is the collateral nanoERG, E. tokens(1..) are the collateral tokens.
-    // THE DEBT D is R and a 5% charge, rounded up: what the lender is owed after a default.
+    // THE DEBT D is R and a 10% charge, rounded up: what the lender is owed after a default.
     //
-    // PATHS, all from maturity on, by anyone. Whoever sends one keeps the fee reserve R9(0).
-    // The host bond pins the vault script, the reserve at tokens(0), the R4 tag and the path marker of the
-    // vault output, named by context var 1. Context var 2: Int index of the borrower's output, absent
-    // when nothing is due to the borrower. That output is at the borrower's script (bond R5) with R4 = SELF.id.
-    // SPLIT, when the collateral already holds D of the loan's currency: the vault gets D and the borrower
-    //   everything else, tokens included. No buyer is needed, and it is then the only path, so the lender
-    //   cannot wait for more. For a token loan the vault also keeps 1000000 nanoERG for its box.
-    // SALE, otherwise: a buyer takes the whole collateral. The price T falls in a straight line from the
-    //   opening to D over 1440 blocks (about two days) from maturity, and stays at D. The vault gets at least D,
-    //   the borrower at least T - D, both in the loan's currency and nothing else in the vault. The buyer has all
-    //   the collateral to pay from, so currency the bond already holds counts towards T.
-    // WHOLE, otherwise, once 1440 blocks have passed with no buyer: all the collateral goes to the vault.
-    //   At once when the collateral holds nothing to sell: only currency, and for a token loan at most
-    //   1000000 nanoERG beside it.
-    // T only falls, so a sale built at one height stays valid later.
+    // PATHS, all from maturity on, by anyone, with no buyer. Whoever sends one keeps the fee reserve R9(0).
+    // The host bond pins the vault's script, the reserve at tokens(0), the R4 tag and the path marker. Context var 1
+    // names the vault output. This expression pins the vault's R6, which the bond does not check: an open R6 would let
+    // the sender name a sale rule of their own. It also wants the vault stamped within 15 blocks of HEIGHT, since a
+    // selling vault's last resort counts from its stamp.
+    // SPLIT, when the collateral already holds D of the loan's currency: a plain vault gets D and the borrower
+    //   everything else, tokens included. It is then the only path. For a token loan the vault also keeps
+    //   1000000 nanoERG for its box. Context var 2: Int index of the borrower's output, at the borrower's script
+    //   (bond R5) with R4 = SELF.id. Absent when nothing is due to the borrower.
+    // WHOLE, otherwise, when there is nothing to sell: only currency, and for a token loan at most 1000000
+    //   nanoERG beside it. All of it goes to a plain vault.
+    // SALE, otherwise: all the collateral goes to a vault that sells it by CONST_SALE_HASH, with
+    //   R7 = (R, start price, start height, 1000000000, the loan's currency in the collateral) and
+    //   R8 = the borrower's script hash ++ the loan's token id. The start height is within 8 blocks of HEIGHT,
+    //   since a script cannot pin HEIGHT exactly.
     //
-    // The currency is one entry of the vault's tokens, never split over several.
+    // The currency is one entry of a split vault's tokens, never divided over several.
     //
     // DUST: when under 1000000 nanoERG, and no token, is due to the borrower it needs no output. The vault then
     // gets it. One raw unit of a token always needs its output; the sender funds the box minimum.
     //
     // ASSUMPTIONS AND LIMITS
     // - The bond came from a standard order. For a hand-made bond R7 may name another asset; it proves nothing.
-    // - Nothing here knows what the collateral is worth. If it is worth more than the opening, the first
-    //   buyer keeps the difference. If nobody buys, the lender takes it all, whatever it is worth.
-    // - The borrower may buy too, at the same price as anyone. Their own output returns T - D to them, so
-    //   the net cost is D, but they must bring T.
-    // - The fee reserve is not part of D. A lender who funds a reserve above 5% of R loses the
-    //   difference on a default. ZC_Standard_ERG_SigUSD_CollateralPolicy refuses such a bond.
+    // - Nothing here knows what the collateral is worth. The sale rule describes who bears that.
+    // - The fee reserve is not part of D. A lender who funds a reserve above 10% of R loses the
+    //   difference on a default. ZC_Standard_ERG_SigUSD_CollateralPolicy refuses one above 5%.
     // - Outputs other than the vault and the borrower's are the sender's.
 
     val borrower = SELF.R6[Coll[Long]].get
     val lender = SELF.R9[Coll[Long]].get
     val settlementIndex = getVar[Int](1).get
     val refundIndex = getVar[Int](2)
-    val hasRefund = refundIndex.isDefined
     val matured = lender.size == 3 && HEIGHT.toLong >= lender(2)
 
-    if (!matured || borrower.size < 7 || settlementIndex < 0 || settlementIndex >= OUTPUTS.size) {
+    if (!matured || borrower.size < 7) {
         sigmaProp(false)
     } else {
         val vault = OUTPUTS(settlementIndex)
-        // Without an output for the borrower this is the bond itself, and nothing below reads it.
-        val refund = if (hasRefund) OUTPUTS(refundIndex.get) else SELF
-        val toBorrower = !hasRefund || (
-            refundIndex.get != settlementIndex &&
-            blake2b256(refund.propositionBytes) == SELF.R5[Coll[Byte]].get &&
-            refund.R4[Coll[Byte]].get == SELF.id
-        )
-
+        val borrowerHash = SELF.R5[Coll[Byte]].get
         val principalTokens = SELF.R7[Coll[(Coll[Byte], Long)]].get
         val erg = principalTokens.size == 0
         val currency = if (erg) SELF.id.slice(0, 0) else principalTokens(0)._1
         val collateral = SELF.tokens.slice(1, SELF.tokens.size)
         val others = collateral.filter { (t: (Coll[Byte], Long)) => t._1 != currency }
-        val held = collateral.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a })
         val nano = SELF.value - lender(0)
-
-        val repayment = borrower(0).toBigInt
-        val debt = (repayment * 10500L.toBigInt + 9999L.toBigInt) / 10000L.toBigInt
-
-        val vaultTokens = vault.tokens.slice(1, vault.tokens.size)
-        val vaultUnits = vaultTokens.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a })
-        // One entry at most: a box may list one token many times, and a vault that did could be too large to pull.
-        val vaultPure = vaultTokens.size <= 1 && vaultTokens.forall { (t: (Coll[Byte], Long)) => t._1 == currency }
-        val refundUnits = if (hasRefund) refund.tokens.fold(0L, {
+        val held = if (erg) nano else collateral.fold(0L, {
             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a
-        }) else 0L
+        })
+        val debt = (borrower(0).toBigInt * 11000L.toBigInt + 9999L.toBigInt) / 10000L.toBigInt
 
-        val covered = (if (erg) nano else held).toBigInt >= debt
+        val asked = if (borrower.size > 7) borrower(7) else 30000L
+        val start = if (asked < 30000L) 30000L else if (asked > 60000L) 60000L else asked
 
-        val settled = if (covered) {
+        val plain = vault.R6[Coll[Byte]].isDefined == false
+        val settled = if (held.toBigInt >= debt) {
             // SPLIT
-            val units = if (erg) 0L else debt.toLong
-            val ergs = if (erg) debt.toLong else 1000000L
-            val restErg = nano - ergs
-            val restUnits = held - units
-            val returned = if (hasRefund) {
-                refund.value >= restErg && refundUnits >= restUnits &&
+            val vaultTokens = vault.tokens.slice(1, vault.tokens.size)
+            val vaultPaid = if (erg) vaultTokens.size == 0 && vault.value.toBigInt >= debt
+                else vaultTokens.size == 1 && vaultTokens(0)._1 == currency && vaultTokens(0)._2.toBigInt >= debt &&
+                    vault.value >= 1000000L
+            val restErg = if (erg) nano - debt.toLong else nano - 1000000L
+            val restUnits = if (erg) 0L else held - debt.toLong
+            val returned = if (refundIndex.isDefined) {
+                val refund = OUTPUTS(refundIndex.get)
+                val refundUnits = refund.tokens.fold(0L, {
+                    (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a
+                })
+                // Not the vault's own output again: that one holds the bond's reserve, which `others` does not.
+                blake2b256(refund.propositionBytes) == borrowerHash &&
+                refund.R4[Coll[Byte]].get == SELF.id && refund.value >= restErg && refundUnits >= restUnits &&
                 refund.tokens.filter { (t: (Coll[Byte], Long)) => t._1 != currency } == others
             } else {
                 others.size == 0 && restUnits == 0L && restErg < 1000000L && vault.value >= nano
             }
-            vaultPure && vaultUnits >= units && vault.value >= ergs && returned
+            plain && vaultPaid && returned
         } else {
-            val elapsed = HEIGHT.toLong - lender(2)
-            val nothingToSell = others.size == 0 && (erg || nano <= 1000000L)
-            // WHOLE
-            val whole = (elapsed >= 1440L || nothingToSell) && !hasRefund &&
-                vault.value >= nano && vault.tokens == SELF.tokens
-            // SALE
-            val asked = if (borrower.size > 7) borrower(7) else 30000L
-            val opening = if (asked < 30000L) 30000L else if (asked > 100000L) 100000L else asked
-            val since = if (elapsed > 1440L) 1440L else elapsed
-            val falling = (repayment * (opening * 1440L - (opening - 10500L) * since).toBigInt + 14399999L.toBigInt) /
-                14400000L.toBigInt
-            val target = if (falling > debt) falling else debt
-            val due = target - debt
-            val paid = (if (erg) vault.value else vaultUnits).toBigInt
-            val back = (if (!hasRefund) 0L else if (erg) refund.value else refundUnits).toBigInt
-            val divided = if (hasRefund) paid >= debt && back >= due
-                else paid >= target && due < (if (erg) 1000000L else 1L).toBigInt
-            whole || (vaultPure && (erg || vault.value >= 1000000L) && divided)
+            vault.value >= nano && vault.tokens == SELF.tokens && (
+                if (others.size == 0 && (erg || nano <= 1000000L)) plain
+                else {
+                    val terms = vault.R7[Coll[Long]].get
+                    val began = terms(2)
+                    vault.R6[Coll[Byte]].get == CONST_SALE_HASH &&
+                    terms == Coll(borrower(0), start, began, 1000000000L, held) &&
+                    began >= HEIGHT.toLong - 8L && began <= HEIGHT.toLong &&
+                    vault.R8[Coll[Byte]].get == borrowerHash.append(currency)
+                }
+            )
         }
-        sigmaProp(toBorrower && settled)
+        sigmaProp(vault.creationInfo._1 >= HEIGHT - 15 && settled)
     }
 }

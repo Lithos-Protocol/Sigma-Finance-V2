@@ -36,14 +36,14 @@ object SeriesCommands {
        |      stays is in for the next. Without it the series ends after its maturity. The cutoff's distance to maturity stays
        |      the same in every cycle; by default it is half a cycle, or halfway to the first maturity if that is nearer.
        |      Prices are yours to choose; everything else has a default, and none of it can change after the mint.
-       |      A liquidated loan's collateral is auctioned from --auction-opening percent of its repayment (default 105);
-       |      the borrower gets back what is over the repayment, --liquidation-charge (default 5%) and --fee-reserve (default 0.05
-       |      ERG, at least 0.005), which pays whoever liquidates a loan. A bond pays the series 105% and returns the
-       |      rest, so a lot is rarely worth more: opening higher mostly adds time, and --auction-floor belongs under
-       |      105%. If nobody watched the bond's own auction, the first buyer keeps what is over it. A default already
+       |      An unpaid loan's own sale raises 110% of its repayment and returns the rest to the borrower. Collateral nobody
+       |      bought at that price is sold by the series, in parts, from --auction-opening percent (default 110), and the
+       |      series keeps all of it. The collateral of every loan must cover the repayment, --liquidation-charge (default 10%)
+       |      and --fee-reserve (default 0.05 ERG, at least 0.005), which pays whoever starts a sale. A default already
        |      in the lending currency (with at most 0.01 ERG beside SigUSD) is not auctioned.
-       |      The auction falls to its floor over --auction-length (default 360), holds until --auction-expiry (default 720
-       |      later), then falls to nothing over --auction-fallback (default 360). It lasts at most 2160 blocks in all.
+       |      The auction's price halves every --auction-length blocks (default 60) down to --auction-floor, stays there until
+       |      --auction-expiry (default 90), then falls to nothing over --auction-fallback (default 90). It lasts at most 180
+       |      blocks in all.
        |      --erg-reserve (default 1 ERG) is what a SigUSD series pays its loans' boxes, reserves and fees from.
        |      It buys more from anyone while it holds under --erg-target (default the same), at the oracle price plus
        |      --refill-premium (default 2%); --erg-target 0 turns that off.
@@ -133,10 +133,9 @@ object SeriesCommands {
     if (rates.size != 3) throw CliError("--rates takes three yields: nothing lent, at the kink, and all lent, such as 4:10:50")
     val fees = Seq("fill-fee", "pull-fee", "sweep-fee").map(erg(a, _, "0.005"))
     def amount(key: String, default: Long): Long = a.opt(key).map(Units.parse(_, m, s"--$key")).getOrElse(default)
-    val fall = blocks(a, "auction-length", 360L)
-    val fallback = blocks(a, "auction-fallback", 360L)
-    // The hold offers ask for, as far as the longest auction allows.
-    val hold = math.max(fall, math.min(fall + SeriesProtocol.ClaimHold, SeriesProtocol.MaxAuction - fallback))
+    val fall = blocks(a, "auction-length", SalePricing.Halving)
+    val fallback = blocks(a, "auction-fallback", SeriesProtocol.ClaimPhase)
+    val hold = SeriesProtocol.ClaimPhase
     val cycle = a.opt("renews").map(parseLong(_, "--renews")).getOrElse(0L)
     if (cycle == 0L && a.opt("window").isDefined) throw CliError("--window is for a series that renews: add --renews <blocks>")
     val life = if (cycle > 0L) math.min(cycle, maturity - now) else maturity - now
@@ -152,7 +151,7 @@ object SeriesCommands {
       a.opt("lend-from").map(parseLong(_, "--lend-from")).getOrElse(0L),
       a.opt("loan-charge").map(s => if (Try(BigDecimal(s)).toOption.exists(_.signum == 0)) 0L else Units.parse(s, m, "--loan-charge"))
         .getOrElse(0L),
-      bps(a, "liquidation-charge").getOrElse(500L),
+      bps(a, "liquidation-charge").getOrElse(SalePricing.ChargeBps),
       if (m.token.isEmpty) 0L else a.opt("erg-target").map(s => if (Try(BigDecimal(s)).toOption.exists(_.signum == 0)) 0L else parseErg(s))
         .getOrElse(erg(a, "erg-reserve", "1")),
       if (m.token.isEmpty) 0L else bps(a, "refill-premium").getOrElse(200L),

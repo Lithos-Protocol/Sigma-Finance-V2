@@ -5,12 +5,13 @@ import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.scalatest.propspec.AnyPropSpec
 import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
+import org.lithosprotocol.sigmafi.standard.SalePricing
 
 /**
  * ZC_Standard_DutchAuctionMint and ZC_Standard_DutchAuctionVault, layered on a standard bond. The lender
  * owns the request and the shares; the executor batches mints, pulls and auction purchases.
  */
-class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
+class ZcStandardDutchAuctionSpec extends AnyPropSpec with VaultSaleSupport {
   import BondSpecBase._
   import ZcStandardSpecBase._
 
@@ -20,7 +21,7 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
   private val shares: Long = 1000L
   private val metadata: Seq[String] = Seq("Auction shares", "Shares of one bond", "0")
 
-  /** Auction terms; the expiry defaults to the length, and the threshold to Dutch's (always auction). */
+  /** Auction terms: `length` is the blocks the price takes to halve. The expiry defaults to it, the threshold to Dutch's (always auction). */
   private case class Auction(opening: Long, floor: Long, length: Long, expiry: Long = -1L, threshold: Long = Long.MaxValue) {
     def until: Long = if (expiry < 0L) length else expiry
     def longs: Seq[Long] = Seq(opening, floor, length, until, threshold)
@@ -220,11 +221,15 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
     Minted(w, accepts(executor(ctx), mintTx(w)))
   }
 
-  private def pulledBox(m: Minted, source: InputUTXO, state: Byte, start: Long, value: Long = -1L): UTXO =
-    UTXO(exchange(m.w.ctx).dutchVault, if (value < 0L) m.vault.value + source.value - pullFee else value,
-      Token(m.w.shareId, shares + 1L) +: source.tokens.drop(1),
+  /** An auction that opens also records a whole lot and the currency held. */
+  private def pulledBox(m: Minted, source: InputUTXO, state: Byte, start: Long, value: Long = -1L): UTXO = {
+    val nano = if (value < 0L) m.vault.value + source.value - pullFee else value
+    val held = if (m.w.kind == ErgBond) nano else source.tokens.filter(_.id == SigUSD).map(_.amount).sum
+    val opens = state == 1.toByte || state == 4.toByte
+    UTXO(exchange(m.w.ctx).dutchVault, nano, Token(m.w.shareId, shares + 1L) +: source.tokens.drop(1),
       Seq(bytesValue(m.w.f.asset.getBytes), longsValue(shares, shares, pullFee), ErgoValue.of(state),
-        auctionLongs(m.w, start), bytesValue(currency(m.w.kind))))
+        longsValue(((m.w.f.data(0) +: m.w.a.longs) :+ start) ++ (if (opens) Seq(Whole, held) else Nil): _*), bytesValue(currency(m.w.kind))))
+  }
 
   /** The executor spends the two vaults, burns all 3 bond units and keeps the pull fee. */
   private def pullTx(m: Minted, source: InputUTXO, out: UTXO, height: Int = -1, funded: Boolean = false): UnsignedTransaction =
@@ -254,7 +259,15 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
         // The auction terms ride along unchanged.
         rejectsAtSigning(executor(ctx), pullTx(l, proceeds,
           pulledBox(l, proceeds, 1.toByte, l.height).withRegNum(7, longsValue(l.w.f.data(0), 20000L, 1L, 500L, 500L,
-            Long.MaxValue, l.height))))
+            Long.MaxValue, l.height, Whole, if (kind == ErgBond) pulledBox(l, proceeds, 1.toByte, 0L).value else 0L))))
+        // The count starts at a whole lot, and the currency held is written as it is. A repaid vault gains no count.
+        val opened = pulledBox(l, proceeds, 1.toByte, l.height)
+        val terms = opened.parseCollReg[Long](3).toArray.toSeq
+        accepts(executor(ctx), pullTx(l, proceeds, opened))
+        for (i <- Seq(7, 8); by <- Seq(-1L, 1L)) rejectsAtSigning(executor(ctx), pullTx(l, proceeds, opened.withRegNum(7, longsValue(terms.updated(i, terms(i) + by): _*))))
+        Seq(terms.take(7), terms.take(8), terms :+ 0L).foreach(t => rejectsAtSigning(executor(ctx), pullTx(l, proceeds, opened.withRegNum(7, longsValue(t: _*)))))
+        val plain = pulledBox(m, paid, 0.toByte, 0L)
+        rejectsAtSigning(executor(ctx), pullTx(m, paid, plain.withRegNum(7, longsValue(plain.parseCollReg[Long](3).toArray.toSeq ++ Seq(Whole, 0L): _*))))
       }
     }
   }
@@ -372,69 +385,169 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   // ═══ SALE ═════════════════════════════════════════════════════════════════
 
-  private case class Open(m: Minted, vault: InputUTXO, start: Int) {
+  /** An open auction: a floor auction, which sells in parts, or an excess one, which sells only what is thin. */
+  private case class Open(m: Minted, vault: InputUTXO, start: Int, excess: Boolean = false) {
     def ctx: BlockchainContext = m.w.ctx
     def kind: Kind = m.w.kind
+    def isErg: Boolean = kind == ErgBond
+    val terms: Seq[Long] = vault.parseCollReg[Long](3).toArray.toSeq
+    def left: Long = terms(7)
+    def cash(b: InputUTXO): Long = if (isErg) b.value else b.tokens.filter(_.id == SigUSD).map(_.amount).sum
+    def held: Long = cash(vault)
+
+    /** The price of the whole lot, and of going from what is left to `after` billionths of it. */
+    def price(since: Long): Long = {
+      val a = m.w.a
+      (if (excess) SalePricing.thinPrice(m.w.f.data(0), a.opening, a.length, since)
+       else SalePricing.backupPrice(m.w.f.data(0), a.opening, a.floor, a.length, since, terms(8))).toLong
+    }
+    def cost(since: Long, after: Long = 0L): Long = SalePricing.cost(price(since), 0L, if (excess) Whole else left - after).toLong
+
+    /** The vault after a purchase that adds `paid`, by default the least the price asks. */
+    def sold(since: Long, after: Long = 0L, paid: Long = -1L): UTXO = {
+      val got = held + (if (paid < 0L) cost(since, after) else paid)
+      val stays = if (after == 0L) Nil else vault.tokens.drop(1).filterNot(_.id == SigUSD && !isErg).map(t => Token(t.id, SalePricing.stays(t.amount, left, after)))
+      val nano = if (isErg) got else if (after == 0L) minBox else minBox + SalePricing.stays(vault.value - minBox, left, after)
+      vault.toUTXO.copy(value = nano, tokens = vault.tokens.head +: ((if (isErg) Nil else Seq(Token(SigUSD, got))) ++ stays),
+        registers = vault.registers.updated(2, ErgoValue.of((if (after == 0L) 2 else 1).toByte)).updated(3, longsValue(terms.updated(7, after): _*)))
+    }
+    def then(tx: SignedTransaction): Open = copy(vault = spendOutput(tx, 0))
   }
 
-  private def open(ctx: BlockchainContext, kind: Kind, a: Auction = null): Open = {
-    val m = minted(ctx, kind, a)
+  private def open(ctx: BlockchainContext, kind: Kind, a: Auction = null, collateral: Seq[Token] = defaultCollateral, nano: Long = collateralErg): Open = {
+    val m = minted(ctx, kind, a, collateral, nano)
     val src = liquidated(m.w)
     val tx = accepts(executor(ctx), pullTx(m, src, pulledBox(m, src, 1.toByte, m.height.toLong)))
     Open(m, spendOutput(tx, 0), m.height)
   }
 
-  /** The least currency the vault must hold after a sale `since` blocks into the auction. */
-  private def target(o: Open, since: Long): Long = {
-    val a = o.m.w.a
-    val s = math.min(since, a.length)
-    ceilDiv(BigInt(o.m.w.f.data(0)) * (BigInt(a.opening) * a.length - BigInt(a.opening - a.floor) * s),
-      BigInt(10000L) * a.length)
-  }
-
-  /** The buyer brings the vault's currency up to `after` and takes the lot as change. */
-  private def soldBox(o: Open, after: Long): UTXO = {
-    val v = o.vault.toUTXO
-    val regs = v.registers.updated(2, ErgoValue.of(2.toByte))
-    if (o.kind == ErgBond) v.copy(value = after, tokens = Seq(v.tokens.head), registers = regs)
-    else v.copy(value = minBox, tokens = Seq(v.tokens.head, Token(SigUSD, after)), registers = regs)
-  }
-
   private def saleTx(o: Open, out: UTXO, since: Long, vault: InputUTXO = null): UnsignedTransaction =
     buildAt(o.ctx, o.start + since.toInt,
       Seq((if (vault == null) o.vault else vault).withCtxVar(0.toByte, ErgoValue.of(0)),
-        funding(o.ctx, executor(o.ctx), 9, slack, if (o.kind == ErgBond) Seq.empty[Token] else Seq(Token(SigUSD, 100000L)))),
+        funding(o.ctx, executor(o.ctx), 9, 5 * slack, if (o.isErg) Seq.empty[Token] else Seq(Token(SigUSD, 100000L)))),
       Seq(out), executor(o.ctx).getAddress)
+  private def ok(o: Open, out: UTXO, since: Long): SignedTransaction = accepts(executor(o.ctx), saleTx(o, out, since))
+  private def no(o: Open, out: UTXO, since: Long): Unit = rejectsAtSigning(executor(o.ctx), saleTx(o, out, since))
 
   for (kind <- kinds) {
-    property(s"$kind sale: the vault's currency must reach the falling target, to one raw unit, and then stays at the floor") {
+    property(s"$kind sale: what is missing to the opening halves every length, down to the floor, to one raw unit") {
       withCtx { ctx =>
-        val o = open(ctx, kind)
-        Seq(0L, 250L, 500L, 800L).foreach { since =>
-          accepts(executor(ctx), saleTx(o, soldBox(o, target(o, since)), since))
-          rejectsAtSigning(executor(ctx), saleTx(o, soldBox(o, target(o, since) - 1L), since))
+        // 7 repaid, 110% to 80%, halving every 60 blocks, held until 180: the client's defaults.
+        val a = Auction(11000L, 8000L, 60L, expiry = 180L)
+        // No currency in the lot but the 0.001 ERG a vault needs, so ERG and SigUSD read alike.
+        val o = open(ctx, kind, a, Seq(Token(collateralToken, 1000L)), nano = minBox)
+        val unit = if (kind == ErgBond) 10000000L else 1L
+        val c = o.terms(8)
+        // 770 falls to 385 over 60 blocks and is at 560 from block 33 on.
+        Seq(0L -> 77000L, 1L -> 76358L, 32L -> 56467L, 33L -> 56000L, 60L -> 56000L, 179L -> 56000L, 180L -> 56000L, 5000L -> 56000L).foreach { case (since, hundredths) =>
+          withClue(s"$since blocks: ") {
+            val whole = BigDecimal(hundredths) * unit / 100
+            // An ERG vault's own ERG counts as already paid, in the same proportion as the price.
+            (BigDecimal(o.price(since)) - whole * (BigDecimal(1) - BigDecimal(c) / (BigDecimal(770) * unit))).abs should be <= BigDecimal(if (kind == ErgBond) 100000 else 1)
+            ok(o, o.sold(since), since)
+            no(o, o.sold(since, paid = o.cost(since) - 1L), since)
+          }
         }
-        target(o, 800L) shouldBe target(o, 500L)
+        // A purchase priced early holds later, never sooner.
+        ok(o, o.sold(10L), 11L)
+        no(o, o.sold(10L), 9L)
+      }
+    }
+
+    property(s"$kind sale: cash already held comes off the opening, and what is left keeps its share of the floor") {
+      withCtx { ctx =>
+        // The loan's own sale raised 77% of the repayment and left collateral. 33% is missing to 110%.
+        val a = Auction(11000L, 8000L, 60L, expiry = 180L)
+        val o = if (kind == ErgBond) open(ctx, kind, a, Seq(Token(collateralToken, 1000L)), nano = 5390000000L - minBox)
+          else open(ctx, kind, a, Seq(Token(collateralToken, 1000L), Token(SigUSD, 539L)), nano = minBox)
+        val (start, floor) = if (kind == ErgBond) (7700000000L - o.terms(8), 1680000000L) else (231L, 168L)
+        o.price(0L) shouldBe start
+        // 24% at the floor, not the 3% by which the cash is short of it.
+        o.price(100L) shouldBe floor
+        ok(o, o.sold(100L), 100L)
+        no(o, o.sold(100L, paid = o.cost(100L) - 1L), 100L)
+      }
+    }
+
+    property(s"$kind sale: parts are counted, so the last one costs its full share and the whole never raises less than the floor") {
+      withCtx { ctx =>
+        val a = Auction(11000L, 8000L, 60L, expiry = 180L)
+        val random = new scala.util.Random(20261230L)
+        for (i <- 1 to 6) withClue(s"case $i: ") {
+          val first = open(ctx, kind, a, Seq(Token(collateralToken, 1000L + random.nextInt(1000)), Token(stableToken, 1L + random.nextInt(4))),
+            nano = minBox + random.nextInt(1000000000))
+          var o = first
+          var at = 0L
+          for (_ <- 1 to 3) {
+            at += random.nextInt(60)
+            val after = o.left - 10000000L - random.nextInt((o.left / 2).toInt)
+            val next = o.sold(at, after)
+            no(o, o.sold(at, after, o.cost(at, after) - 1L), at)
+            no(o, next.setTokens(next.tokens.map(t => if (t.id == collateralToken) t - 1L else t): _*), at)
+            if (!o.isErg) no(o, next.subValue(1L), at)
+            o = o.then(ok(o, next, at))
+            // The price of the whole has not moved for having sold a part.
+            o.price(at) shouldBe first.price(at)
+            BigInt(o.held) should be >= BigInt(first.held) + SalePricing.cost(first.price(at), 0L, Whole - after)
+          }
+          at += random.nextInt(60)
+          val last = o.then(ok(o, o.sold(at), at))
+          BigInt(last.held) should be >= SalePricing.ceil(BigInt(first.terms.head) * a.floor, 10000)
+          // What is left at the end costs its share of the floor, however much came in before.
+          BigInt(o.cost(5000L)) * Whole should be >= BigInt(first.price(5000L)) * o.left
+        }
       }
     }
   }
 
-  property("sale: the lot leaves whole, the auction closes, and its terms stay") {
+  property("sale: a part of 0.01% or more leaves the auction open, all of the lot closes it, and nothing else moves the vault") {
     withCtx { ctx =>
-      val o = open(ctx, ErgBond)
-      val sold = soldBox(o, target(o, 100L))
-      accepts(executor(ctx), saleTx(o, sold, 100L))
-      Seq(sold.setTokens(sold.tokens.head, Token(collateralToken, 1L)),
-        sold.withRegNum(6, ErgoValue.of(1.toByte)),
-        sold.withRegNum(7, auctionLongs(o.m.w, o.start + 1L)),
-        sold.setContract(otherTree(ctx))).foreach { bad =>
-        rejectsAtSigning(executor(ctx), saleTx(o, bad, 100L))
+      for (kind <- kinds) withClue(s"$kind: ") {
+        val o = open(ctx, kind, collateral = Seq(Token(collateralToken, 100000L), Token(secondCollateral, 1L)))
+        val half = o.sold(100L, Whole / 2)
+        half.tokens.last shouldBe Token(secondCollateral, 1L)
+        ok(o, half, 100L)
+        ok(o, o.sold(100L, Whole - 100000L), 100L)
+        no(o, o.sold(100L, Whole - 99999L), 100L)
+        no(o, o.sold(100L, Whole, 1000L), 100L)
+        // Less than nothing left, however it is paid for and whatever state it claims.
+        for (count <- Seq(-1L, Long.MinValue); state <- Seq(1, 2)) no(o, o.sold(100L, paid = o.cost(100L) * 2)
+          .withRegNum(7, longsValue(o.terms.updated(7, count): _*)).withRegNum(6, ErgoValue.of(state.toByte)), 100L)
+        // The state says whether anything is left.
+        no(o, half.withRegNum(6, ErgoValue.of(2.toByte)), 100L)
+        no(o, o.sold(100L).withRegNum(6, ErgoValue.of(1.toByte)), 100L)
+        // An NFT leaves only with everything.
+        no(o, half.setTokens(half.tokens.init: _*), 100L)
+        // Whatever is left out of the count, and every term, stays as it was.
+        val t = half.parseCollReg[Long](3).toArray.toSeq
+        for (i <- t.indices) no(o, half.withRegNum(7, longsValue(t.updated(i, t(i) + (if (i == 7) -Whole / 100 else 1L)): _*)), 100L)
+        no(o, half.withRegNum(7, longsValue(t.take(7): _*)), 100L)
+        no(o, half.setContract(otherTree(ctx)), 100L)
+        // A buyer may leave more behind, but add nothing new.
+        ok(o, half.setTokens(half.tokens.map(x => if (x.id == collateralToken) x + 1000L else x): _*), 100L)
+        val end = o.sold(100L)
+        no(o, end.setTokens(end.tokens :+ Token(collateralToken, 1L): _*), 100L)
+        // A vault with nothing to sell (state 2) has no auction to buy into.
+        val closed = o.then(ok(o, end, 100L))
+        no(closed, end.addValue(1000000000L), 101L)
       }
-      // A vault with nothing to sell (state 2) has no auction to buy into.
-      val bare = minted(ctx, collateral = Seq.empty)
-      val src = liquidated(bare.w)
-      val closed = spendOutput(accepts(executor(ctx), pullTx(bare, src, pulledBox(bare, src, 2.toByte, 0L))), 0)
-      rejectsAtSigning(executor(ctx), saleTx(o, soldBox(o.copy(vault = closed), 20000000000L), 100L, vault = closed))
+    }
+  }
+
+  property("sale: thirty collateral tokens and the currency still fit the vault, whatever is sold") {
+    withCtx { ctx =>
+      for (kind <- kinds) {
+        val many = (1 to 30).map(i => Token(ErgoId.create(f"$i%02x" * 32), Long.MaxValue / 2))
+        val o = open(ctx, kind, Auction(11000L, 8000L, 60L, expiry = 180L), many, nano = minBox * 2)
+        val next = o.sold(20L, Whole / 2)
+        val part = o.then(ok(o, next.setValue(math.max(next.value, 2 * minBox)), 20L))
+        val sizes = Seq(o.vault, part.vault).map(_.bytes.length)
+        info(s"$kind: ${sizes.head} bytes after the pull, ${sizes(1)} after a part")
+        sizes.foreach(_ should be <= 4096)
+        val end = o.sold(20L)
+        inputAt(end, ctx, 0).bytes.length * 360L should be <= minBox
+        ok(part, part.sold(30L), 30L)
+      }
     }
   }
 
@@ -443,51 +556,88 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
     val m = minted(ctx, a = a)
     val src = liquidated(m.w)
     val tx = accepts(executor(ctx), pullTx(m, src, pulledBox(m, src, 4.toByte, m.height.toLong, 10500000000L), funded = true))
-    Open(m, spendOutput(tx, 0), m.height)
+    Open(m, spendOutput(tx, 0), m.height, excess = true)
   }
 
-  /** What an excess sale `since` blocks in must add: repayment * opening * (length - since) / (10000 * length). */
-  private def excessPrice(o: Open, since: Long): Long = {
-    val a = o.m.w.a
-    ceilDiv(BigInt(o.m.w.f.data(0)) * a.opening * (a.length - since), BigInt(10000L) * a.length)
-  }
-
-  property("excess sale: the price falls from the opening to zero over the length, to one raw unit, and must stay above zero") {
+  property("excess sale: the thin items sell together, at a price that halves from the opening until the expiry") {
     withCtx { ctx =>
-      val o = openExcess(ctx)
-      val held = o.vault.value
-      // 7 ERG at 200%: 14 ERG at the start, 7 ERG halfway, 0.028 ERG one block before the end.
-      excessPrice(o, 0L) shouldBe 14000000000L
-      Seq(0L, 250L, 499L).foreach { since =>
-        accepts(executor(ctx), saleTx(o, soldBox(o, held + excessPrice(o, since)), since))
-        rejectsAtSigning(executor(ctx), saleTx(o, soldBox(o, held + excessPrice(o, since) - 1L), since))
+      val o = openExcess(ctx, Auction(20000L, 15000L, 500L, expiry = 1200L))
+      // 7 ERG at 200%: 14 ERG at the start, 10.5 halfway through the first 500 blocks, 7 at 500 and 3.5 at 1000.
+      Seq(0L -> 14000000000L, 250L -> 10500000000L, 500L -> 7000000000L, 1000L -> 3500000000L).foreach { case (since, price) =>
+        o.price(since) shouldBe price
+        ok(o, o.sold(since), since)
+        no(o, o.sold(since, paid = price - 1L), since)
       }
-      // At the end of the fall the price is zero and no payment buys the lot.
-      Seq(500L, 800L).foreach { since =>
-        rejectsAtSigning(executor(ctx), saleTx(o, soldBox(o, held + 15000000000L), since))
-      }
-      // The floor auction's target is no excess price: reaching 150% of the repayment pays nothing here.
-      rejectsAtSigning(executor(ctx), saleTx(o, soldBox(o, held), 100L))
-      // The lot leaves whole and the state closes.
-      val sold = soldBox(o, held + excessPrice(o, 100L))
-      Seq(sold.setTokens(sold.tokens.head, Token(collateralToken, 1L)), sold.withRegNum(6, ErgoValue.of(4.toByte))).foreach { bad =>
-        rejectsAtSigning(executor(ctx), saleTx(o, bad, 100L))
-      }
+      ok(o, o.sold(1199L), 1199L)
+      // From the expiry on the items are the holders', and no payment buys them.
+      Seq(1200L, 5000L).foreach(since => no(o, o.sold(since, paid = 15000000000L), since))
+      no(o, o.sold(100L, paid = 0L), 100L)
+      // No parts: all of it, and the state closes.
+      val sold = o.sold(100L)
+      no(o, o.sold(100L, Whole / 2, paid = 14000000000L), 100L)
+      no(o, sold.setTokens(sold.tokens.head, Token(collateralToken, 1L)), 100L)
+      no(o, sold.withRegNum(6, ErgoValue.of(4.toByte)), 100L)
+      no(o, sold.withRegNum(7, longsValue(o.terms: _*)), 100L)
     }
   }
 
-  property("excess claims: wait for the end of the fall, not the expiry, then take the lot in kind") {
+  property("excess claims: wait for the expiry, then take the lot in kind") {
     withCtx { ctx =>
-      // Falls for 500 blocks; the 700-block expiry does not apply to an excess auction.
       val o = openExcess(ctx, Auction(20000L, 15000L, 500L, expiry = 700L))
       val w = o.m.w
-      rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 3.toByte, o.start + 499))
-      rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 4.toByte, o.start + 500))
-      val tx = accepts(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 3.toByte, o.start + 500))
+      rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 3.toByte, o.start + 699))
+      rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 4.toByte, o.start + 700))
+      val tx = accepts(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 3.toByte, o.start + 700))
       // 100 raw units of the thin token, a quarter of the shares: 25 units in kind.
       tx.getOutputsToSpend.get(0).getTokens.get(0).getValue.longValue shouldBe 25L
       // The final claim needs no wait, in an excess auction too.
       accepts(w.f.holder, finalTx(w, o.vault, o.m.holder, o.start + 1))
+    }
+  }
+
+  property("claims: a lot sold in part pays its cash and what is unsold pro rata once the auction expires") {
+    withCtx { ctx =>
+      val o0 = open(ctx, TokenBond, Auction(11000L, 8000L, 60L, expiry = 180L), Seq(Token(collateralToken, 1000L)))
+      val o = o0.then(ok(o0, o0.sold(33L, Whole / 4), 33L))
+      val w = o.m.w
+      rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 500L, shares, 3.toByte, o.start + 179))
+      val paid = accepts(w.f.holder, partialTx(w, o.vault, o.m.holder, 500L, shares, 3.toByte, o.start + 180)).getOutputsToSpend.get(0)
+      // Three quarters sold for $4.20, and half of that and of the 250 units left to half of the shares.
+      paid.getTokens.get(0).getValue.longValue shouldBe 210L
+      paid.getTokens.get(1).getValue.longValue shouldBe 125L
+    }
+  }
+
+  // ═══ FROM THE LOAN'S OWN SALE ═════════════════════════════════════════════
+
+  property("pull: shares take a vault that is still on sale only once its price is at 110%, with its rule, then sell what is left") {
+    withCtx { ctx =>
+      for (kind <- kinds; plain <- Seq(false, true)) withClue(s"$kind, ${if (plain) "plain" else "Dutch"} shares: ") {
+        val m = minted(ctx, kind, Auction(11000L, 8000L, 60L, expiry = 180L), Seq(Token(collateralToken, 100000L)), nano = if (kind == ErgBond) minBox else 1000000000L)
+        val f = m.w.f
+        val at0 = f.maturity.toInt
+        val vault = inputAt(sellingBox(f, m.w.bond, 30000L, at0), ctx, 40)
+        val s0 = onSale(f, vault, 30000L, at0, m.w.bond.id)
+        val s = s0.then(s0.ok(at0 + 80, Whole * 6 / 10, s0.next(at0 + 80, Whole * 6 / 10)), Whole * 6 / 10)
+        def ruled(v: InputUTXO) = v.withCtxVar(8.toByte, liqVar(saleRule(ctx)))
+        if (plain) {
+          val held = inputAt(UTXO(scripts(ctx).fractionalVault, minBox + pullFee, Seq(Token(m.w.shareId, shares + 1L), Token(f.asset, 1L)),
+            Seq(bytesValue(f.asset.getBytes), longsValue(shares, shares, pullFee))), ctx, 41)
+          def pull(v: InputUTXO, at: Int): UnsignedTransaction = buildAt(ctx, at, Seq(held.withCtxVar(0.toByte, ErgoValue.of(0)), v),
+            Seq(UTXO(held.toUTXO.contract, held.value + s.in.value - pullFee, held.tokens.head +: s.in.tokens.drop(1),
+              held.registers :+ ErgoValue.of(1.toByte))), executor(ctx).getAddress, burn = Seq(Token(f.asset, 3L)))
+          rejectsAtSigning(executor(ctx), pull(ruled(s.in), at0 + 91))
+          rejectsAtSigning(executor(ctx), pull(s.in, at0 + 92))
+          accepts(executor(ctx), pull(ruled(s.in), at0 + 92))
+        } else {
+          rejectsAtSigning(executor(ctx), pullTx(m, ruled(s.in), pulledBox(m, s.in, 1.toByte, at0 + 91), at0 + 91))
+          rejectsAtSigning(executor(ctx), pullTx(m, s.in, pulledBox(m, s.in, 1.toByte, at0 + 92), at0 + 92))
+          val pulled = accepts(executor(ctx), pullTx(m, ruled(s.in), pulledBox(m, s.in, 1.toByte, at0 + 92), at0 + 92))
+          val o = Open(m, spendOutput(pulled, 0), at0 + 92)
+          o.held should be >= s.held
+          ok(o, o.sold(33L), 33L)
+        }
+      }
     }
   }
 
@@ -526,7 +676,7 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
       val w = o.m.w
       val end = o.start + 700
       // Past the fall the lot is still for sale at the floor, and claims still wait.
-      accepts(executor(ctx), saleTx(o, soldBox(o, target(o, 600L)), 600L))
+      accepts(executor(ctx), saleTx(o, o.sold(600L), 600L))
       rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 3.toByte, o.start + 600))
       rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 3.toByte, end - 1))
       rejectsAtSigning(w.f.holder, partialTx(w, o.vault, o.m.holder, 250L, shares, 1.toByte, end))
@@ -534,8 +684,7 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
       tx.getOutputsToSpend.get(0).getTokens.get(0).getValue.longValue shouldBe 25L
       // In kind for good: the rest of the lot can no longer be bought.
       val after = spendOutput(tx, 1)
-      rejectsAtSigning(executor(ctx), saleTx(o.copy(vault = after), soldBox(o.copy(vault = after), 20000000000L),
-        701L, vault = after))
+      rejectsAtSigning(executor(ctx), saleTx(o.copy(vault = after), o.copy(vault = after).sold(701L), 701L))
     }
   }
 
@@ -546,7 +695,7 @@ class ZcStandardDutchAuctionSpec extends AnyPropSpec with ZcStandardSpecBase {
       // Open auction: the final claim needs no wait.
       accepts(w.f.holder, finalTx(w, o.vault, o.m.holder, o.start + 1))
       // Sold: partial claims run at once, in the currency only.
-      val sold = spendOutput(accepts(executor(ctx), saleTx(o, soldBox(o, target(o, 0L)), 0L)), 0)
+      val sold = spendOutput(accepts(executor(ctx), saleTx(o, o.sold(0L), 0L)), 0)
       val claim = accepts(w.f.holder, partialTx(w, sold, o.m.holder, 250L, shares, 2.toByte, o.start + 1))
       claim.getOutputsToSpend.get(0).getValue shouldBe sold.value / 4L
       claim.getOutputsToSpend.get(0).getTokens.size shouldBe 0

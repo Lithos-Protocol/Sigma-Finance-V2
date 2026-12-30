@@ -26,12 +26,12 @@ schema for its box.
 | `ZC_Series_Refresh` | Operation 4: renew a pool box older than 525,600 blocks for at most 0.01 ERG |
 | `ZC_Series_RefillErg` | Operation 5: sell a SigUSD pool ERG for its SigUSD, or give it ERG |
 | `ZC_Series_Renew` | Operation 6: open a renewing series' withdrawal window, or start its next cycle |
-| `ZC_Series_BondSlot` | One loan in custody. Settles it, auctions collateral, returns the borrower's surplus |
+| `ZC_Series_BondSlot` | One loan in custody. Settles it and sells collateral in parts |
 | `ZC_Series_PoolIntent` | A resting deposit or redemption a batcher fills |
 | `ZC_Series_LithosOrder` | A protected deposit, filled only in a Lithos miner's block, beside a proof that every loan was live a block before |
 | `ZC_Series_CurvePricing` | The default pricing rule: the least a loan repays |
 | `ZC_Series_UnitClaim` | Run by a lend offer, not by the pool: proves what units repay, so that the offer can buy them |
-| `ZC_Series_AuctionSettlement` | The default settlement rule: how a liquidated lot sells, and the borrower's part |
+| `ZC_Series_AuctionSettlement` | The default settlement rule: how collateral the loan's own sale left over sells |
 
 Each market (ERG, SigUSD) has its own trees and shares one template per contract. Nothing in the bond, order, ask
 or vault contracts changed for pools, except that a lend offer now names a rule for buying units.
@@ -62,13 +62,13 @@ genuine), the reserve of slot tokens, then any SigUSD.
 | 5, 8 | Collateral floor and oldest oracle price | Oracle age 1 to 100,000 blocks |
 | 7, 13 | Smallest loan and deposit | Positive |
 | 16, 17 | Auction opening and floor, of the repayment | Floor ≤ opening ≤ 1,000,000 bps |
-| 18, 19, 20 | Fall, last block of the floor, fallback to nothing | Fall ≤ expiry; expiry and fallback together ≤ 2,160 |
+| 18, 19, 20 | Blocks for the auction's price to halve, last block of the floor, fallback to nothing | Halving ≤ expiry; expiry and fallback together ≤ 180 |
 | 21 | Most collateral tokens | 1 to 30 |
 | 23 | Fixed charge per loan, in the lending currency | 0 to 10^12 raw units |
 | 24 | Liquidation charge, of the repayment | 0 to 5,000 bps |
 | 25 | ERG up to which the pool buys ERG with its SigUSD | 0 to 100 ERG; 0 in an ERG series |
 | 26 | Premium over the oracle price it pays for that ERG | 0 to 1,000 bps; 0 in an ERG series |
-| 27 | Cycle length `L` | 0 for a series that closes, else at most `4 × (M - K)`, and at least `(M - K) + 2W + 1,440 + expiry + fallback + 720` |
+| 27 | Cycle length `L` | 0 for a series that closes, else at most `4 × (M - K)`, and at least `(M - K) + 2W + 180 + expiry + fallback + 720` |
 | 28 | Withdrawal window `W` | At least 720 blocks; 0 without cycles |
 | 29 | End of the open window | 0 at the mint and while the series runs |
 
@@ -104,11 +104,17 @@ from the slot's creation height, which may be up to 8 blocks old.
 and can still lend, anyone may sell it ERG at the oracle price plus the premium (`refill-series`). Anyone may also give
 it ERG at any time (`--gift`), and an ERG refill adds at least 0.01 ERG. The price takes SigUSD as $1.
 
-**Defaults.** The series keeps at most the repayment, the liquidation charge and the liquidation reserve that was
-spent. The rest goes to the borrower in
-one output tagged with the slot's box id. A lot already in the lending currency is split as soon as it is
-pulled: all ERG in an ERG series, or in a SigUSD series only SigUSD, with at most 0.01 ERG beside it that goes to the series.
-Anything else is auctioned.
+**Defaults.** The loan's own sale comes first, the same as for any other lender: the bond's vault sells the collateral in parts until 110% of the repayment is
+raised, and the borrower gets the rest ([SigmaBonds.MD](../SigmaBonds.MD#liquidation-rules)). The series can pull the vault once that is done, or once its price has
+fallen to 110% with collateral left. For the second it runs the vault's sale rule in the vault's variable 8.
+
+- **Cash comes in at the pull:** all ERG in an ERG series, or in a SigUSD series only SigUSD, with at most 0.01 ERG beside it that goes to the series.
+- **Anything else is sold by the series,** in parts and only for its own currency. The price of the lot starts at what the cash in it is short of the opening (110%), halves every 60
+  blocks down to its share of the floor (`missing × floor / opening`), stays there until the expiry (block 90), then falls in a straight line to nothing (block 180).
+- **The series keeps all of it.** The borrower was paid in the loan's own sale, so nothing here concerns them.
+
+A part is 0.01% of the lot or more, costs that share of the price rounded up, and takes the same share of each thing, rounded for the series. An NFT goes only with everything left.
+While it sells, the slot's R4 holds what is left in billionths and R5 the currency it held at the start, each as 8 bytes.
 
 ## Series that renew
 
@@ -124,7 +130,7 @@ Each step pays its sender at most the sweep fee. Units, slot tokens, rules and a
 cash than its smallest loan does not renew, and its holders redeem.
 
 **How long money is held.** Someone who stays is in for one more cycle. The bounds on `L` leave room for the slowest default:
-a bond's own 1,440-block auction, then the series' auction, with a day to spare. If nobody settles the loans or renews in
+180 blocks for a loan's own sale, then the series' auction, with a day to spare. If nobody settles the loans or renews in
 time, a cycle can be skipped. The longest lock is then `L + (M - K) + W`.
 
 **Rules for clients and batchers**
@@ -177,7 +183,7 @@ Rates are simple yields per 262,800 blocks. `create-series` and `series <id>` pr
 A series is named by the token id of its units. Every command is a dry run without `--send`.
 
 ```text
-create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-floor 90
+create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-floor 80
 mint-series <request id>
 series                                     every open series
 series <series id>                         its terms, loans and resting orders
@@ -192,7 +198,7 @@ renew-series <series id>                   open a renewing series' window, or st
 close-series <series id>                   end it early, holding every unit
 ```
 
-`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates, collateral floor and auction floor have no defaults (the auction opens at 105% unless `--auction-opening` says otherwise): the person creating the
+`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates, collateral floor and auction floor have no defaults (the auction opens at 110% unless `--auction-opening` says otherwise): the person creating the
 series must choose them. `batch --run` does series work too: mints, fills, sweeps, pulls, renewals, resting orders, refunds and
 refreshes. It sweeps before it fills deposits. Refills trade the batcher's own ERG, so it lists
 them but runs them only with `--refill`.
@@ -222,15 +228,15 @@ since the mint itself allows an auction that gives a loan's collateral away:
 | Pool term | At least |
 |---|---|
 | Liquidation reserve (4), collateral floor (5), oracle age (8) | The offer's own |
-| Auction opening (16) and floor (17) | 105% and 80% of the repayment |
-| Auction fall (18) and fallback (20) | 360 blocks each |
-| Hold at the floor (19 less 18) | 720 blocks |
+| Auction opening (16) and floor (17) | 110% and 80% of the repayment |
+| Blocks for the price to halve (18) | 60 |
+| Last block of the floor (19) and fallback (20) | 90 blocks each, the longest the mint allows together |
 
 Two terms have a most instead. The pool's oracle age (8) may be 720 blocks, since it is also the oldest price the pool lends on. And in a pool that
 renews, the maturity after the next one must fit the offer's longest term, since a holder who misses the window stays for a cycle.
 **A renewal started so late that it skips a cycle can still pass that limit.**
 
-After the fallback a lot is free to anyone. The limits give other buyers two days, and do not promise that there is one.
+After the fallback a lot is free to anyone. Before that it was offered down to 110% in the loan's own sale, then for six hours here, three of them at 80% or above. The limits do not promise that there is a buyer.
 
 `create-series` and `sell` say so when a series misses a limit that is the same for every offer. Units of any series can still be sold to a person.
 
@@ -285,9 +291,7 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
 - **Only a Lithos miner's block fills the protected order.** Its price must match the block's exact height, and its proof covers
   the previous block's state. A wallet can post, cancel and refund one, but filling it is work for the Lithos Client. Other block builders can write an order of their own.
   Until that exists, a protected deposit only waits and expires.
-- **A low auction opening can hurt borrowers.** If the opening price is below what the collateral is worth, the first
-  buyer keeps the difference that should go to the borrower. With the default rules a lot is rarely worth over 105% by then, so
-  the clients open at 105%, and a higher opening mostly adds time.
+- **Open the auction at 110% or more.** The loan's own sale stopped there. With a lower opening, a lot whose cash already reaches it is free from the start.
 - **A refill needs someone willing.** Each SigUSD loan locks about 0.067 ERG at the default terms and uses up about
   0.016 of it. The series pays 2% over the oracle price to replace that, but if SigUSD trades more than about 2% under
   $1 nobody gains by selling to it. Gifts still work, and sweeps still return ERG. The premium must also cover a miner
@@ -295,20 +299,12 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
 - **A refill trusts the oracle.** If the price lags the market, the series can overpay by that lag on the ERG it buys,
   and never on more than its target at a time.
 - **The liquidation reserve sets a smallest loan.** The collateral policy takes a reserve worth at most 5% of the
-  repayment, because whoever liquidates keeps the reserve and the bond pays the series 105%. The default 0.05 ERG reserve
+  repayment, because whoever liquidates keeps the reserve and a default brings the series 110% at most. The default 0.05 ERG reserve
   so needs a repayment of 1 ERG. The collateral floor must also cover the repayment, the liquidation charge and the
   reserve, which asks for less. Lower `--fee-reserve` for smaller loans.
-- **A bond settles by its own rule first.** The rule pays the series 105% and returns the rest to the borrower, so most
-  lots reach the slot as currency. Collateral that needs a buyer is offered for 1,440 blocks from maturity before it can
-  reach the slot, which then auctions it again.
-- **A slow default holds the pool for days.** At the defaults the series' own auction falls to its floor in 360 blocks, holds
-  there for 720, and falls to nothing in 360 more. With the bond's 1,440 that is about four days, and at most five. A lot may sell for less than it
-  would in a longer auction when few buyers are watching.
-- **A cash lot can be sent through the auction.** Whoever settles a bond chooses its vault's stamp, so they can make it look
-  over 2,160 blocks old. The lot then enters the auction state, where the default rule still only divides it, at once.
-  `batch` does that step, although it pays nothing until the sweep.
-- **Keep the auction floor under 105%.** After the bond's own rule, a lot is rarely worth more than that. With a higher floor it
-  waits for the fallback, and the final sweep waits with it. The client notes this when a series is created.
+- **A default takes under 12 hours,** as long as someone sends each step: at most 152 blocks for the loan's own sale to reach 110%, then at most 180 here. A lot may sell for
+  less than it would in a longer auction when few buyers are watching, and at the end for nothing.
+- **Someone who deposits while a lot is on sale** shares what it brings. The client refuses deposits then.
 - **A bought bond needs at least the series' own liquidation reserve** (term 4). The reserve pays whoever liquidates. It is
   at least 0.005 ERG, and may be worth at most 5% of a repayment, so the smallest loan any series can make repays 0.1 ERG.
 - **One transaction at a time spends the pool.** Deposits, loans and sweeps of one series queue behind each other,
@@ -324,7 +320,7 @@ A series fixes three expressions when it is created, and nothing changes them la
 - **Collateral policy:** which loans it accepts as covered.
 - **Pricing rule:** the least a loan must repay. The default is the rate curve above. Under any rule, a loan repays at
   least its price and its costs, and lending stops at the cap.
-- **Settlement rule:** what a liquidated lot sells for and what the borrower gets back. The default is the auction above.
+- **Settlement rule:** what a liquidated lot sells for, and in which parts. The default is the auction above.
   The contract does not check another rule's prices, so a bad one can lose the lot.
 
 `create-series` always uses the defaults, and `series <id>` names the ones a series runs. Deposits, redemptions and sweeps

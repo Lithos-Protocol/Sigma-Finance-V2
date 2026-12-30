@@ -254,12 +254,6 @@ trait ZcStandardSpecBase extends BondSpecBase {
     buildAt(f.ctx, if (height < 0) f.maturity.toInt else height, if (inputs == null) Seq(bond) else inputs,
       Seq(if (out == null) proceedsBox(f, bond) else out), executor(f.ctx).getAddress, dataInputs = data)
 
-  /** The client's reading of what the bond's own rule allows, over the trees compiled here. */
-  protected def ruleAt(f: Flow, bond: InputUTXO, height: Int, price: Option[Long] = None): org.lithosprotocol.sigmafi.standard.Liquidation = {
-    val protocol = new org.lithosprotocol.sigmafi.standard.StandardProtocol(ZcStandardSpecBase.compiled(f.ctx))
-    protocol.liquidationOf(protocol.asBond(bond).get, height.toLong, price).fold(why => fail(why), identity)
-  }
-
   /** The borrower's part of a liquidation, tagged with the bond. */
   protected def borrowerPart(f: Flow, bond: InputUTXO, value: Long, tokens: Seq[Token] = Seq.empty): UTXO =
     tagged(borrowerTree(f.ctx), value, bond.id, tokens)

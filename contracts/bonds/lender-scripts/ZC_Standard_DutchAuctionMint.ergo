@@ -36,10 +36,10 @@
     //   3 auction opening price and 4 auction floor price, in basis points of the bond's repayment
     //     (15000 = 150%). 0 <= floor <= opening <= 1000000. Prices are relative so that a lend
     //     offer can set them without knowing which bond it will buy.
-    //   5 auction length in blocks, 1..1000000. The vault's currency target falls in a straight
-    //     line from the opening to the floor over this many blocks and then stays at the floor.
+    //   5 blocks for the auction's price to halve, 1..1000000. It falls from the opening until it reaches
+    //     the floor and then stays there. The lot sells in parts.
     //     When the vault already holds the floor target, an excess auction sells only the items under
-    //     the threshold, its price falling from the opening to zero over the same length instead.
+    //     the threshold, its price halving in the same way with no floor.
     //     See ZC_Standard_DutchAuctionVault: an opening of 0 never opens an auction, and a floor of 0
     //     auctions thin items with no reserve.
     //   6 auction expiry in blocks from the auction's start, length..1000000. The lot stays on

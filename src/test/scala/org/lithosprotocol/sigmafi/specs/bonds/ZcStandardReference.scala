@@ -1,7 +1,7 @@
 package org.lithosprotocol.sigmafi
 package specs.bonds
 
-import org.lithosprotocol.sigmafi.standard.{StandardContracts, StandardPins}
+import org.lithosprotocol.sigmafi.standard.{SalePrices, StandardContracts, StandardPins}
 import org.ergoplatform.appkit.{Address, BlockchainContext, NetworkType}
 import scorex.crypto.hash.Blake2b256
 import scorex.util.encode.Base16
@@ -12,7 +12,7 @@ import java.nio.file.{Files, Paths}
 
 /**
  * Generates the ZC Standard pins from the compiler: the classpath resource the client loads its trees
- * from (`StandardPins.SourcePath`), and a reference document for people. `ZcStandardProbeSpec` fails
+ * from (`StandardPins.SourcePath`), the table of sale prices every client is held to, and a reference document for people. `ZcStandardProbeSpec` fails
  * while either differs from what the compiler produces now.
  *
  *   sbt "Test / runMain org.lithosprotocol.sigmafi.specs.bonds.ZcStandardReference --write"
@@ -89,6 +89,7 @@ object ZcStandardReference extends ContractSpecBase {
     val hint = "run Test / runMain org.lithosprotocol.sigmafi.specs.bonds.ZcStandardReference --write"
     require(read(StandardPins.SourcePath) == pins(ctx), s"the pinned ZC Standard trees are stale; $hint")
     require(read(Document) == document(ctx), s"$Document is stale; $hint")
+    require(read(SalePrices.SourcePath) == SalePrices.render, s"${SalePrices.SourcePath} is stale; $hint")
   }
 
   def main(args: Array[String]): Unit = {
@@ -98,7 +99,8 @@ object ZcStandardReference extends ContractSpecBase {
         Files.createDirectories(Paths.get(StandardPins.SourcePath).getParent)
         Files.write(Paths.get(StandardPins.SourcePath), pins(ctx).getBytes(UTF_8))
         Files.write(Paths.get(Document), document(ctx).getBytes(UTF_8))
-        println(s"Generated ${StandardPins.SourcePath} and $Document")
+        Files.write(Paths.get(SalePrices.SourcePath), SalePrices.render.getBytes(UTF_8))
+        println(s"Generated ${StandardPins.SourcePath}, ${SalePrices.SourcePath} and $Document")
       } else {
         check(ctx)
         println(s"Verified ${StandardPins.SourcePath} and $Document")

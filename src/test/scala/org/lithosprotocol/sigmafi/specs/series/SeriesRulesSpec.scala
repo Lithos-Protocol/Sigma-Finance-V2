@@ -161,21 +161,23 @@ class SeriesRulesSpec extends SeriesSuite {
       }
     }
 
-    property(s"$kind the last resort is no way around the default rule: it costs more until the borrower has had every chance") {
+    property(s"$kind the last resort is no way around the default rule: it opens later, costs more, and takes a lot sold in part too") {
       withCtx { ctx =>
         val w = World(ctx, kind)
         val face = if (w.erg) 1000000000L else 1000L
-        val owed = w.owed(face)
-        // Holds more than is owed, so the default rule must return the rest to the borrower.
-        val more = 2 * face
-        val lot = inputAt(w.settled(Auction, face, more, w.h, defaultCollateral), ctx, 1)
-        val now = w.h + end(w) + 1
-        accepts(w.runner, w.sale(lot, now, owed, Some(more - owed)))
-        // Skipping the refund means paying the opening price on top, all of it to the series.
-        rejectsAtSigning(w.runner, w.sale(lot, now, more, rule = None))
-        rejectsAtSigning(w.runner, w.sale(lot, now, more + extra(w, face, 1L) - 1, rule = None))
-        accepts(w.runner, w.sale(lot, now, more + extra(w, face, 1L), rule = None))
-        rejectsAtSigning(w.runner, w.sale(lot, now, owed, Some(more - owed), rule = None))
+        val held = face / 10
+        val whole = inputAt(w.settled(Auction, face, held, w.h, Seq(Token(collateralToken, 1000L))), ctx, 1)
+        val half = output(accepts(w.runner, w.buyPart(whole, w.h + 40, w.parted(whole, w.h + 40, Whole / 2))), 0)
+        for (lot <- Seq(whole, half)) withClue(s"${w.countOf(lot)} left: ") {
+          val cash = w.proceeds(lot)
+          val now = w.h + end(w) + 1
+          // By the rule it is free by now, but never its cash.
+          accepts(w.runner, w.sale(lot, now, cash))
+          rejectsAtSigning(w.runner, w.sale(lot, now, cash - 1))
+          rejectsAtSigning(w.runner, w.sale(lot, now, cash, rule = None))
+          rejectsAtSigning(w.runner, w.sale(lot, now, cash + extra(w, face, 1L) - 1, rule = None))
+          accepts(w.runner, w.sale(lot, now, cash + extra(w, face, 1L), rule = None))
+        }
       }
     }
 
@@ -260,6 +262,14 @@ class SeriesRulesSpec extends SeriesSuite {
           t.indices.map(i => (u: UTXO) => u.withRegNum(8, longsValue(t.updated(i, t(i) + 1): _*)))).zipWithIndex.foreach { case (e, i) =>
           withClue(s"edit $i: ")(rejectsAtSigning(w.runner, w.sale(lot, w.h + 1, 0L, editNext = e)))
         }
+        // Such a rule may also leave a slot on sale with whatever it likes in it. What the pool relies on still holds.
+        val open = w.parted(lot, w.h + 1, 7L, 0L).setTokens(lot.tokens.head)
+        val stays = w.buyPart(lot, w.h + 1, _: UTXO)
+        accepts(w.runner, stays(open))
+        (Seq[UTXO => UTXO](_.withRegNum(9, byteValue(Holding)), _.withRegNum(9, byteValue(Cash)), _.withRegNum(5, w.count(1L)), _.withRegNum(6, w.count(1L)),
+          _.withRegNum(7, bytesValue(secondCollateral.getBytes ++ ids.drop(32))), _.setContract(otherTree(ctx)), _.setTokens(),
+          _.setValue(w.terms(15) + minBox - 1)) ++ t.indices.map(i => (u: UTXO) => u.withRegNum(8, longsValue(t.updated(i, t(i) + 1): _*)))).zipWithIndex
+          .foreach { case (e, i) => withClue(s"open, edit $i: ")(rejectsAtSigning(w.runner, stays(e(open)))) }
         for (other <- Seq(w.c.auctionSettlement, neverTrue(ctx), w.pricing))
           rejectsAtSigning(w.runner, w.sale(lot, w.h + 1, 5 * face, rule = Some(other)))
         rejectsAtSigning(w.runner, w.sale(lot, w.h + 1, 5 * face, rule = None))
@@ -269,7 +279,7 @@ class SeriesRulesSpec extends SeriesSuite {
 
         // Two lots at once each need their own successor, though the rule asks for nothing.
         val lots = (0 to 1).map(i => inputAt(lot.toUTXO, ctx, i))
-        val next = UTXO(w.c.slot, w.terms(15) + 2 * minBox, Seq(lot.tokens.head), lot.registers.take(5) :+ byteValue(Cash))
+        val next = UTXO(w.c.slot, w.terms(15) + 2 * minBox, Seq(lot.tokens.head), Seq.fill(3)(emptyBytes) ++ lot.registers.slice(3, 5) :+ byteValue(Cash))
         def two(successor: Int, rule: Option[Contract], height: Int) = {
           def ruled(l: InputUTXO, i: Int) = rule.foldLeft(at(l, 0, i))((b, r) => b.withCtxVar(8, liqVar(r)))
           val each = if (w.erg) next.addValue(face / 10) else next.addToken(Token(SigUSD, face / 10))
@@ -315,7 +325,7 @@ class SeriesRulesSpec extends SeriesSuite {
     }
   }
 
-  property("an all-ERG lot whose rule fails waits 2160 blocks for the auction state, where the default rule only divides it") {
+  property("an all-ERG lot whose rule fails waits 2160 blocks for the auction state, where the default rule takes it as it is") {
     withCtx { ctx =>
       for (w <- Seq(World(ctx, ErgBond, identity, None, Some(neverTrue(ctx))), World(ctx, ErgBond))) {
         val p = w.lend(w.poolIn(), w.basicPrice, collateral = Nil)
@@ -324,16 +334,13 @@ class SeriesRulesSpec extends SeriesSuite {
         def lot(height: Int) = w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = true, height), height)
         rejectsAtSigning(w.runner, lot(ready - 1))
         val held = output(accepts(w.runner, lot(ready)), 0)
-        // It still cannot turn to cash whole, which would take the borrower's surplus.
+        // It still cannot turn to cash without a rule.
         rejectsAtSigning(w.runner, w.pull(p.slot, vault, w.pulled(p.slot, vault, auction = false, ready), ready))
-        val owed = w.owed(p.face)
-        val surplus = vault.value - owed
         if (w.settlement == w.c.auctionSettlement) {
-          accepts(w.runner, w.sale(held, ready + 1, owed, Some(surplus)))
-          rejectsAtSigning(w.runner, w.sale(held, ready + 1, owed, Some(surplus - 1)))
-          rejectsAtSigning(w.runner, w.sale(held, ready + 1, vault.value))
+          accepts(w.runner, w.sale(held, ready + 1, vault.value))
+          rejectsAtSigning(w.runner, w.sale(held, ready + 1, vault.value - 1))
         } else {
-          rejectsAtSigning(w.runner, w.sale(held, ready + 1, owed, Some(surplus)))
+          rejectsAtSigning(w.runner, w.sale(held, ready + 1, vault.value))
           val free = ready + end(w) + lastBlocks.toInt
           accepts(w.runner, w.sale(held, free, vault.value, rule = None))
           rejectsAtSigning(w.runner, w.sale(held, free, vault.value - 1, rule = None))

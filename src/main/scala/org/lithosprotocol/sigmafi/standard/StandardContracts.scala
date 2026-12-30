@@ -79,7 +79,7 @@ case class MarketContracts(loan: LoanContracts, offer: Contract,
  * well: their `valueBytes` go in a context variable, and `hashedValueBytes` is what a box commits to.
  */
 case class StandardContracts(vault: Contract, fractionalVault: Contract, fractionalMint: Contract,
-                             dutchVault: Contract, auctionRule: Contract, oracleRule: Contract,
+                             dutchVault: Contract, saleRule: Contract, auctionRule: Contract, oracleRule: Contract,
                              wrapVault: Contract, wrapMint: Contract,
                              loans: Map[Market, LoanContracts], markets: Map[Market, MarketContracts]) {
 
@@ -96,7 +96,7 @@ case class StandardContracts(vault: Contract, fractionalVault: Contract, fractio
     import StandardContracts.Entry
     Seq(Entry("BondVault", None, vault), Entry("FractionalVault", None, fractionalVault),
       Entry("FractionalMint", None, fractionalMint), Entry("DutchAuctionVault", None, dutchVault),
-      Entry("AuctionLiquidation", None, auctionRule), Entry("ERG_SigUSD_Liquidation", None, oracleRule),
+      Entry("VaultSale", None, saleRule), Entry("AuctionLiquidation", None, auctionRule), Entry("ERG_SigUSD_Liquidation", None, oracleRule),
       Entry("WrapVault", None, wrapVault), Entry("WrapMint", None, wrapMint)) ++
       Market.withOracle.flatMap { m =>
         val c = market(m)
@@ -126,7 +126,7 @@ object StandardContracts {
 
   /** Entries run through `executeFromVar`: a box commits to their expression bytes, not their tree. */
   val Expressions: Set[String] =
-    Set("AuctionLiquidation", "ERG_SigUSD_Liquidation", "ERG_SigUSD_CollateralPolicy",
+    Set("VaultSale", "AuctionLiquidation", "ERG_SigUSD_Liquidation", "ERG_SigUSD_CollateralPolicy",
       "ERG_SigUSD_FillGuard", "YieldOrder_Pricing", "YieldAsk_Pricing", "ERG_SigUSD_GuardedYield_Pricing",
       "CurveOrder_Pricing")
 
@@ -153,9 +153,12 @@ object StandardContracts {
         "CONST_FRACTIONAL_VAULT_HASH" -> hash(fractionalVault))
       val dutchVault = build("bonds/lender-scripts/ZC_Standard_DutchAuctionVault",
         "CONST_VAULT_HASH" -> hash(vault))
-      // Both liquidation rules read the loan's currency from the bond, so one of each serves every market.
-      val auctionRule = build("bonds/liquidations/ZC_Standard_AuctionLiquidation")
-      val oracleRule = build("bonds/liquidations/ZC_Standard_ERG_SigUSD_Liquidation")
+      // Both liquidation rules read the loan's currency from the bond, and the sale rule they name reads it from the
+      // vault, so one of each serves every market.
+      val saleRule = build("bonds/liquidations/ZC_Standard_VaultSale")
+      val sale = "CONST_SALE_HASH" -> Colls.fromArray(saleRule.hashedValueBytes)
+      val auctionRule = build("bonds/liquidations/ZC_Standard_AuctionLiquidation", sale)
+      val oracleRule = build("bonds/liquidations/ZC_Standard_ERG_SigUSD_Liquidation", sale)
       val wrapVault = build("bonds/wrappers/ZC_Standard_WrapVault")
       val wrapMint = build("bonds/wrappers/ZC_Standard_WrapMint", "CONST_WRAP_VAULT_HASH" -> hash(wrapVault))
 
@@ -196,7 +199,7 @@ object StandardContracts {
           curveOrderPricing = build("bonds/policies/ZC_Standard_CurveOrder_Pricing", "CONST_REPAYMENT_TOKEN" -> asset))
       }.toMap
 
-      val set = StandardContracts(vault, fractionalVault, fractionalMint, dutchVault, auctionRule, oracleRule, wrapVault, wrapMint,
+      val set = StandardContracts(vault, fractionalVault, fractionalMint, dutchVault, saleRule, auctionRule, oracleRule, wrapVault, wrapMint,
         loans, markets)
       cache = Some(set)
       set
@@ -213,7 +216,7 @@ object StandardContracts {
         get("DutchAuctionMint", Some(m)))
     }.toMap
     StandardContracts(get("BondVault", None), get("FractionalVault", None), get("FractionalMint", None),
-      get("DutchAuctionVault", None), get("AuctionLiquidation", None), get("ERG_SigUSD_Liquidation", None),
+      get("DutchAuctionVault", None), get("VaultSale", None), get("AuctionLiquidation", None), get("ERG_SigUSD_Liquidation", None),
       get("WrapVault", None), get("WrapMint", None), loans,
       Market.withOracle.map { m =>
         def of(name: String) = get(name, Some(m))

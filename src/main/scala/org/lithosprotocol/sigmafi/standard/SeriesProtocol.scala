@@ -41,6 +41,7 @@ case class SeriesTerms(values: Seq[Long]) {
   def sweepFee: Long = values(15)
   def openingBps: Long = values(16)
   def floorBps: Long = values(17)
+  /** Blocks the auction's price takes to halve. */
   def fall: Long = values(18)
   def expiry: Long = values(19)
   def fallback: Long = values(20)
@@ -77,7 +78,7 @@ case class SeriesTerms(values: Seq[Long]) {
 
   /** The shortest cycle that fits deposits, the gap to maturity, a default's two auctions, a window and a day to spare. */
   def shortestCycle: BigInt =
-    BigInt(gap) + BigInt(window) * 2 + StandardProtocol.AuctionBlocks + expiry + fallback + SeriesProtocol.CycleSlack
+    BigInt(gap) + BigInt(window) * 2 + SeriesProtocol.LoanSale + expiry + fallback + SeriesProtocol.CycleSlack
 
   /** ERG a new slot holds: two box floors and the fees that pull and sweep it. */
   def slotFunding: Long = 2L * MinBox + pullFee + sweepFee
@@ -90,10 +91,10 @@ case class SeriesTerms(values: Seq[Long]) {
     if (openingBps < SeriesProtocol.ClaimOpening || floorBps < SeriesProtocol.ClaimFloor)
       Some(s"its auction opens at ${Units.percent(openingBps)} and holds at ${Units.percent(floorBps)} of the repayment, and offers ask for " +
         s"at least ${Units.percent(SeriesProtocol.ClaimOpening)} and ${Units.percent(SeriesProtocol.ClaimFloor)}")
-    else if (fall < SeriesProtocol.ClaimPhase || fallback < SeriesProtocol.ClaimPhase)
-      Some(s"its auction falls over $fall blocks and its fallback over $fallback, and offers ask for at least ${SeriesProtocol.ClaimPhase} each")
-    else if (expiry - fall < SeriesProtocol.ClaimHold)
-      Some(s"its auction holds at the floor for ${expiry - fall} blocks, and offers ask for at least ${SeriesProtocol.ClaimHold}")
+    else if (fall < SalePricing.Halving)
+      Some(s"its auction's price halves in $fall blocks, and offers ask for at least ${SalePricing.Halving}")
+    else if (expiry < SeriesProtocol.ClaimPhase || fallback < SeriesProtocol.ClaimPhase)
+      Some(s"its auction keeps its floor for $expiry blocks and its fallback takes $fallback, and offers ask for at least ${SeriesProtocol.ClaimPhase} each")
     else if (oracleAge > SeriesProtocol.ClaimOracleAge)
       Some(s"it lends on an oracle price up to $oracleAge blocks old, and offers ask for at most ${SeriesProtocol.ClaimOracleAge}")
     else None
@@ -469,16 +470,16 @@ object SeriesProtocol {
   val SlotTerms = 14
   /** Blocks over which a lot no settlement rule has sold falls to nothing, once its auction has run out. */
   val LastResortBlocks = 2160L
-  /** The most blocks a series' own auction and its fallback last together. */
-  val MaxAuction = 2160L
+  /** The most blocks a series' own auction and its fallback last together, and what a cycle keeps for a loan's own sale before it. */
+  val MaxAuction = 180L
+  val LoanSale = 180L
   /** The shortest withdrawal window, about a day, and what the client gives a renewing series by default. */
   val MinWindow = 720L
   val DefaultWindow = 2160L
-  /** What a lend offer asks of the auction of a pool whose units it buys: opening and floor in bps, blocks for each fall and for the hold between them, and the oldest price it lends on. */
-  val ClaimOpening = 10500L
+  /** What a lend offer asks of the auction of a pool whose units it buys: opening and floor in bps, blocks before and after the floor ends, and the oldest price it lends on. */
+  val ClaimOpening = 11000L
   val ClaimFloor = 8000L
-  val ClaimPhase = 360L
-  val ClaimHold = 720L
+  val ClaimPhase = 90L
   val ClaimOracleAge = 720L
   /** Blocks a cycle keeps to spare, so that late batching does not make a renewal skip one. */
   val CycleSlack = 720L
@@ -508,8 +509,8 @@ object SeriesProtocol {
   /** Blocks a deposit left for any batcher rests by default, about an hour, and the most it may. */
   val QueuedDepositBlocks = 30L
   val MaxQueuedDepositBlocks = 60L
-  /** Where the client opens a series' auction by default: a bond already returned what its collateral was worth above this. */
-  val DefaultOpening = 10500L
+  /** Where the client opens a series' auction by default: the loan's own sale already offered its collateral down to this. */
+  val DefaultOpening = 11000L
 
   /** The mint's smallest seeds, in raw units. */
   def minimumSeed(m: Market): Long = if (m.token.isEmpty) 100000000L else 1000L

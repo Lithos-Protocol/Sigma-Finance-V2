@@ -3,6 +3,7 @@ package specs.bonds
 
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
+import org.lithosprotocol.sigmafi.standard.SalePricing
 import org.scalatest.propspec.AnyPropSpec
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
@@ -11,7 +12,7 @@ import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
  * executor is the batcher, `other` sells. Most cases run an always-true policy so that they test the
  * offer alone; the policy has its own section.
  */
-class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
+class ZcStandardLendOfferSpec extends AnyPropSpec with VaultSaleSupport {
   import BondSpecBase._
   import ZcStandardSpecBase._
 
@@ -708,11 +709,42 @@ class ZcStandardLendOfferSpec extends AnyPropSpec with ZcStandardSpecBase {
         if (liquidatable) rejectsAtSigning(executor(ctx), policyTx(ctx, kind, extra = Seq(ratio, 30L)))
         else {
           accepts(executor(ctx), policyTx(ctx, kind, extra = Seq(ratio, 30L)))
-          Seq(proceedsBox(f, bond) -> None, vaultBox(f, bond.id, bond.value - f.fee - minBox, bond.tokens.drop(1), 1.toByte) ->
-            Some(borrowerPart(f, bond, minBox))).foreach { case (vault, back) =>
-            rejectsAtSigning(executor(ctx), settleTx(f, bond, f.height, vault, back, Seq(oracleBox(f)))) }
+          val start = SalePricing.earlyStart(ratio, unpriced = true)
+          // 10 ERG covers 110% of 7 ERG by itself, so that loan would be split. The other would go on sale.
+          val (vault, back) = settledBy(f, bond, start) match {
+            case Split(ergs, proceeds, Some((nano, rest))) => (vaultBox(f, bond.id, ergs, proceeds, 1.toByte).setCreationHeight(f.height), Some(borrowerPart(f, bond, nano, rest)))
+            case _ => (sellingBox(f, bond, start, f.height), None)
+          }
+          rejectsAtSigning(executor(ctx), settleTx(f, bond, f.height, vault, back, Seq(oracleBox(f))))
+          // The refusal is the ratio's: with a dollar at 50 ERG the same settlement passes.
+          if (kind == TokenBond) accepts(executor(ctx), settleTx(f, bond, f.height, vault, back, Seq(oracleBox(f, 50000000000L))))
         }
       }
+    }
+  }
+
+  property("policy: a SigUSD borrower who liquidates their own loan after one small oracle move pays 110% in SigUSD, not ERG at $1") {
+    withCtx { ctx =>
+      // The record of 30 December 2026: SigUSD trades over $1, so ERG at the oracle's price is a cheap way to pay for it.
+      val (price0, price1) = (500000000L, 501050000L) // ERG down 0.21%, the median update
+      // $6.00 lent, $6.03 owed, 10 ERG = $20 of collateral: 331.67%. The borrower names 33167 as their own ratio.
+      val f = flow(ctx, TokenBond, extra = Seq(33167L, 30L), liq = oracleRuleOf(ctx, TokenBond), repayment = 603L)
+      val policy = marketOf(ctx, TokenBond).policy
+      val fill = accepts(executor(ctx), newBondTx(f, offerBox(ctx, TokenBond, Terms(floorBps = 15000L), policy = policy), policy = policy,
+        data = Seq(oracleBox(f, price0, created = f.height))))
+      val bond = spendOutput(fill, 1)
+      val nano = bond.value - f.fee
+      val at = f.height + 8
+      val data = Seq(oracleBox(f, price1, created = at))
+      for (cents <- Seq(634L, 664L)) {
+        val owed = cents * price1 / 100L
+        rejectsAtSigning(f.owner, settleTx(f, bond, at, vaultBox(f, bond.id, owed, Seq.empty, 1.toByte).setCreationHeight(at),
+          Some(borrowerPart(f, bond, nano - owed, bond.tokens.drop(1))), data, by = f.owner))
+      }
+      val start = SalePricing.earlyStart(33167L, unpriced = true)
+      val sale = onSale(f, spendOutput(accepts(f.owner, settleTx(f, bond, at, sellingBox(f, bond, start, at), None, data, by = f.owner)), 0), start, at, bond.id)
+      rejectsAtSigning(f.owner, sale.tx(at, Whole, sale.sold(at, 663L), Some(sale.back(at, Whole, 0L)), by = f.owner))
+      accepts(f.owner, sale.tx(at, Whole, sale.sold(at, 664L), Some(sale.back(at, Whole, 0L)), by = f.owner))
     }
   }
 

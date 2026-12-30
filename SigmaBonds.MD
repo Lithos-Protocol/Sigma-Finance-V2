@@ -243,53 +243,93 @@ many vaults, each by its own unit, and a contract (such as a fractional vault) c
 itself. Anything a settlement pays above what is owed is the holder's too. Anyone may refresh a vault
 more than two years old (variable 9); its R4 keeps naming the bond box that settled.
 
+**After a default the vault may sell first.** The liquidation expression decides, through the vault's R6:
+
+| R6 | The vault |
+|---|---|
+| Absent | **Plain.** Claimed at any time, as above. Every repayment is plain, whatever its R6 says: the vault reads R6 only when R5 = `1` |
+| The hash of a sale rule | **Selling.** The rule, run from variable 8, decides what may be bought, at what price, and when the holder may claim |
+
+The vault holds no auction of its own, so another expression can name another rule and no other contract changes. What it checks itself:
+
+- **A purchase** (variable 0 names the next vault) keeps the script, R4, R5 and the 2 reserved units, and stamps the next vault within 15 blocks. The next vault
+  keeps R6, or drops it and is plain from then on. A bad rule can lose the collateral, never the proof of who is owed.
+- **A claim** burns the 3 units as always, and needs the rule's consent while the vault sells.
+- **Last resort:** a selling vault that has not moved for 21,600 blocks (30 days) is claimed without the rule.
+- **A refresh** of a selling vault makes it plain, since its last resort has long been open by then.
+
 ### Liquidation rules
 
-| Expression | Fires | What happens |
-|---|---|---|
-| `AuctionLiquidation` | From maturity | The maturity paths below |
-| `ERG_SigUSD_Liquidation` | Before maturity when collateral is strictly below the borrower's ratio R6(7) on a USD oracle no older than R6(8) blocks; from maturity | The oracle split, then the same maturity paths |
-
-**The debt** is the repayment and a 5% charge, rounded up. A lender is owed that after a default, and the borrower gets
-what is over it, in one output at their own script tagged R4 = bond id (context variable 2 names it). Whoever sends the
-liquidation keeps the lender's fee reserve. Neither rule has a constant: both read the loan's currency from the bond's R7,
-so one expression, and one hash, serves every market.
-
-**The oracle split.** The lender gets priced collateral (ERG and SigUSD) worth the debt at the oracle price, their own
-currency first. The borrower gets the rest and every unpriced token. If the priced collateral is worth less than the
-debt, all the collateral goes to the lender, unpriced tokens too.
-
-**From maturity**, the first of these that applies:
-
-| Collateral | Path |
+| Expression | Fires |
 |---|---|
-| Holds the debt in the loan's own currency | Split at once. No buyer is needed, and nothing else is allowed |
-| Holds only currency, and too little | All of it to the lender at once |
-| Anything else | For sale. A buyer takes all of it for a price that falls in a straight line from the opening to the debt over 1,440 blocks (about two days) from maturity. The lender gets the debt and the borrower the rest, in the loan's currency |
-| Still unsold after 1,440 blocks | All of it to the lender, though a buyer may still pay the debt until someone sends it |
+| `AuctionLiquidation` | From maturity |
+| `ERG_SigUSD_Liquidation` | Before maturity when collateral is strictly below the borrower's ratio R6(7) on a USD oracle no older than R6(8) blocks; from maturity |
 
-The opening is 300% of the repayment. A borrower may raise it, up to 1,000%, with one more value after the rule's other
-terms: R6(7) for `AuctionLiquidation`, R6(10) for the oracle rule. Any other value is held to that range, so none can
-stop a liquidation. Collateral worth more than the opening loses the difference to the first buyer.
+**The debt** is the repayment and a 10% charge, rounded up. A lender is owed that after a default, and the borrower keeps
+what is over it. Whoever sends the liquidation keeps the lender's fee reserve, and needs no buyer. Both rules read the loan's currency from the bond's R7,
+so one expression, and one hash, serves every market. Their one constant is the hash of the sale rule. The first of these applies:
+
+| Collateral | What happens |
+|---|---|
+| Holds the debt in the loan's own currency | Split at once: the debt to a plain vault, the rest to the borrower in one output tagged R4 = bond id (variable 2 names it) |
+| Holds only currency, and too little | All of it to a plain vault |
+| Anything else | All of it to a vault that sells it by `ZC_Standard_VaultSale` |
+
+**The oracle only decides when** a loan may be sold early. No amount and no price comes from it: a lender paid in collateral at SigUSD = $1 lost
+whenever SigUSD traded higher, and a borrower could bring that about.
+
+**The start price** is in basis points of the repayment, and written into the vault with the start height:
+
+| Sale | Start |
+|---|---|
+| From maturity | 300%. A borrower may choose up to 600%, with one more value after the rule's other terms: R6(7) for `AuctionLiquidation`, R6(10) for the oracle rule. Any other value is held to that range, so none can stop a liquidation |
+| Under the ratio | 1.2 times the loan's ratio, at most 600%. At least 300% when the collateral holds a token the oracle cannot price |
+
+**`ZC_Standard_VaultSale`.** The price of the whole lot halves every 60 blocks, in a straight line inside each, down to the debt and no lower. `t` blocks after the start,
+with `k = t / 60` and `r = t % 60`:
+
+> `price = repayment × start / 2^k × (120 - r) / 120`
+
+| Start | At 110% after |
+|---:|---:|
+| 156% (a ratio of 130%) | 36 blocks, 1.2 hours |
+| 180% (a ratio of 150%) | 47 blocks, 1.6 hours |
+| 300% | 92 blocks, 3.1 hours |
+| 600% | 152 blocks, 5.1 hours |
+
+- **Parts.** The vault counts what is left in billionths of the original lot (R7(3)). A buyer names what is left after them (variable 3), pays that share of the price
+  rounded up, and may take the same share of each thing. At least 0.01% at a time, unless it is all that is left or ends the sale.
+- **Rounded for the vault.** `amount × left after / left before` stays, rounded up. So an NFT leaves only with everything that is left. A buyer may leave anything behind.
+- **The loan's own currency** in the collateral is not for sale. It counts as raised and comes off the price.
+- **The end.** The purchase that brings the vault to the debt must end the sale: the vault is plain and holds the debt, and the borrower's output, tagged with the
+  **vault's** box id (variable 2), gets everything else. A buyer may pay the rest of the debt and take nothing, which is how a borrower buys everything back for 110%.
+- **Collecting early.** From the block where the price is the debt, the holder may claim the vault as it is, with variable 8. The sale stays open until they do.
+
+Registers of a selling vault: R7 `Coll[Long]` (repayment, start in bps, start height, left, own currency at the start), R8 the borrower's script hash and then the loan's token id.
+[`sale-prices.tsv`](src/main/resources/zc-standard/sale-prices.tsv) lists prices every client can be checked against.
 
 What the lender still risks:
 
-- **A lagging oracle.** An early split pays 105% at the oracle's price. If the market has already moved further than
-  that, the lender ends with less than the repayment.
-- **A reserve over the charge.** The reserve goes to whoever liquidates, so one worth more than 5% of the repayment
-  costs the lender the difference.
+- **Nobody pays 110%.** The lender then has what was raised and the collateral that is left, which may be worth less than the repayment. A SigUSD loan with a low
+  ratio is the usual case, when SigUSD trades far above $1.
+- **A large reserve.** The reserve goes to whoever liquidates, so it comes off the 10% charge.
 
-The collateral policy keeps lend offers and series clear of both, and of a bond with over 30 collateral tokens, which a
-share vault might not have room to pull. It also refuses collateral that lists one token twice: Ergo allows it, but the SDK
+What the borrower risks: the rules do not know what the collateral is worth. Collateral worth more than the start price sells too cheaply, and one buyer may
+take all of it at once. If others buy most of a lot first, an NFT goes with a small remainder.
+
+The collateral policy refuses a reserve worth over 5% of the repayment, a loan below its own ratio, over 30 collateral tokens, which a
+share vault might not have room to pull, and collateral that lists one token twice: Ergo allows it, but the SDK
 that wallets and batchers build with cannot sign for such a box, so nobody would liquidate the loan. An order itself does not
-refuse it, so whoever fills one by hand must check. A lender filling an order by hand must check them; the
-CLI refuses the first and warns of the second.
+refuse these, so whoever fills one by hand must check.
 
 Both parties must inspect the expression: its hash is a commitment, not a proof that it is fair.
 
-**Writing another rule.** The bond checks only that the output named by variable 1 is at the vault's script, holds the
+**Writing another liquidation expression.** The bond checks only that the output named by variable 1 is at the vault's script, holds the
 2 reserved units first, and carries the R4 tag and R5 = `1`. Everything else is the expression's to enforce:
 
+- **R6 of the vault. Always check it:** absent for a plain vault, else exactly your own sale rule's hash and its registers. **An expression that says nothing about R6 lets whoever
+  sends the liquidation name a rule of their own and take the collateral for nothing.** `ZcStandardLiquidationSpec` tries every expression in the folder for this.
+- **The vault's creation height,** within a few blocks of `HEIGHT`. The last resort counts from it.
 - **What the vault receives.** The bond counts no collateral. A rule that does not check it lets whoever liquidates keep
   the rest.
 - **Other outputs.** Tag each with the bond's id, and require its index to differ from the vault's.
@@ -379,14 +419,14 @@ never lowers an amount, so a borrower cannot flip a vault either way after the f
 all markets) and pays out exactly as the fractional vault when the bond was repaid. When it was
 liquidated, the pull opens an auction that sells the collateral for the bond's repayment asset:
 
-- The auction sets a **target** for the currency the vault must hold after a sale: the repayment
-  times a basis-point figure falling in a straight line from the opening to the floor over the
-  length, then staying at the floor. A buyer brings the vault's currency up to the target and takes
-  the rest of the collateral. Currency already in the vault counts towards the target.
+- The **price** of the whole lot starts at what the vault's currency is short of the opening, and halves every R7(3) blocks until it reaches its share of the
+  floor: `missing × floor / opening`. So currency already in the vault counts, and what is left never gets cheap because much was raised before.
+- It sells **in parts**, as the loan's own sale does: any share of 0.01% or more for that share of the price, rounded for the holders, an NFT only with everything left. The pull adds what
+  is left (R7(7)) and the currency held at the start (R7(8)).
 - An auction opens only if some lot item is under the threshold. Otherwise holders take the
   collateral in kind.
 - If the vault holds less currency than the floor target, it is the floor auction (state 1). The lot
-  stays on sale at the floor from the end of the fall until the **expiry**. Partial claims wait for the
+  stays on sale at the floor until the **expiry**. Partial claims wait for the
   expiry; a claim after that takes the unsold collateral in kind and closes the auction. Until that first
   claim the lot can still be bought at the floor. The puller records the start within 8 blocks of `HEIGHT`,
   so an auction can open up to 8 blocks into its fall.
@@ -396,9 +436,8 @@ liquidated, the pull opens an auction that sells the collateral for the bond's r
   claimant: an NFT, a wrapped LithosDex receipt. Every other item stays in the vault and splits pro
   rata, so one thin item (a dust token a borrower put in the collateral, say) cannot put the rest of
   the collateral up at a falling price. With the Dutch threshold every item is thin, so the whole lot
-  is sold. Nothing values the thin items, so the price is not measured against the currency held: it
-  falls from `opening × repayment` to zero over the length, and a sale must pay more than zero. When
-  it reaches zero, claims open and take everything in kind. An opening of 0 opens no auction.
+  is sold. They go to one buyer, together. Nothing values them, so the price is not measured against the currency held: it
+  halves from `opening × repayment`, with no floor, until the expiry. Then claims open and take everything in kind. An opening of 0 opens no auction.
 - Which auction opens is fixed at the pull and recorded in R6, so nothing later (a refresh's bounty
   out of an ERG currency) can move an auction from one case to the other. The final claim works in
   every state.
@@ -412,10 +451,11 @@ and the floor is the lenders' own reserve, which offers rely on.
 Two operational notes on `DutchAuctionVault`:
 - **Settlements in the currency alone:** a sale or a split usually leaves the lender only currency. No auction opens
   then, and holders claim at once. In a token market the settlement's box also holds ERG. Up to 0.01 ERG of it is paid
-  pro rata; more is a lot like any other. Both standard rules pay 105% of the repayment, so a floor above that is
+  pro rata; more is a lot like any other. Both standard rules pay 110% of the repayment, so a floor above that is
   never reached this way, and a lend offer should not ask for one.
-- **Collateral token count vs. 4 KB box limit:** Because `DutchAuctionVault`'s ErgoTree is ~2.2 KB,
-  Ergo's 4,096-byte box-size ceiling caps a pulled vault at ~44–50 distinct collateral tokens. The
+- **A vault still on sale** can be pulled from the block where its price is at 110%, with the sale rule in the vault's own variable 8.
+- **Collateral token count vs. 4 KB box limit:** `DutchAuctionVault`'s ErgoTree is 2,416 bytes. Pulled with 30 tokens of the largest amounts it takes 3,833
+  bytes of the 4,096, and 3,866 once a part is sold. The
   collateral policy and `zcs1` clients cap standard bonds at 30 collateral tokens so a liquidated settlement always
   fits on `PULL`.
 
@@ -595,14 +635,14 @@ requires the bond to carry the oracle liquidation rule, that rule to fire at or 
 floor ratio and accept the lender's oracle age, the collateral to be worth the bond's own ratio now,
 the bond's fee reserve to be worth at most 5% of the repayment, and at most 30 collateral tokens. The cover and reserve
 checks exist because a
-liquidation pays the lender 105% and no more. Without them a borrower could take a loan already
-below its own ratio and liquidate it in the same block, at a price that lags the market, or for the
+default pays the lender 110% at most, and less when nobody buys. Without them a borrower could take a loan already
+below its own ratio, or default for the
 reserve. They also set the smallest loan an offer can fund: 20 times its reserve.
 
 The **unit rule** does that work for units. `ZC_Series_UnitClaim` checks that the pool is genuine and runs the standard rules, and buys only
 from its deposit cutoff to its maturity. It counts the pool's cash and each loan shown to be live and as well covered as a bond this offer
 would buy. Any other loan counts as nothing. The pool lends on afterwards, so its own collateral floor, oracle age and reserve must be at least the offer's,
-and its auction must open at 105% and hold at 80% of the repayment, with 360 blocks for its fall, 720 for the hold and 360 for its fallback. It may lend on prices at most 720 blocks old, and a pool that renews must fit one more
+and its auction must open at 110%, take 60 blocks to halve and keep a floor of 80% of the repayment for 90 blocks, then take 90 to reach nothing. It may lend on prices at most 720 blocks old, and a pool that renews must fit one more
 cycle in the offer's longest term. Every slot of the pool must still be shown: a loan repaid and swept in the same block reads as
 live, and could otherwise stand in for a bad one while its cash counts too. [The guide](docs/ZC_SERIES_POOLS.md#selling-units-to-lend-offers)
 has the transaction.
@@ -620,10 +660,10 @@ hash strands the unit.
 
 Nothing else stops a trade that hands a bond's collateral surplus to the other side. A fill checks
 nothing about the collateral's value, so an order left open while the price falls can be filled into
-a bond that is liquidatable at once, or after a small move, which costs the borrower a 5% charge
+a bond that is liquidatable at once, or after a small move, which costs the borrower a 10% charge
 and the loan. The bond's 60-block recollateralize wait counts from its start, so the
 borrower cannot top up in time. An ask on a bond near its line has the same problem the other way:
-a buyer pays at most the repayment, then liquidates for 105% of it. The
+a buyer pays at most the repayment, then liquidates for 110% of it. The
 guards let the owner of the resting box set a collateral ratio under which it does not trade.
 
 **Fill guard.** An order's optional R8 names a guard expression; a fill must pass it, run from the
@@ -758,7 +798,7 @@ input. In brief:
 The bond vault, liquidation rules, `DutchAuctionVault`, `FractionalMint`, `FractionalVault` and wraps have no market, so they serve all twelve. The
 second group has no price oracle. A loan there is protected by its collateral alone until maturity, and is then auctioned
 by `AuctionLiquidation` like any other. Shares may then auction what nobody bought a second time: the bond's own auction
-stops at 105% of the repayment, and a share vault's may fall lower. Both are paid in the loan's token.
+stops at 110% of the repayment, and a share vault's may fall lower. Both are paid in the loan's token.
 
 `ERG_SigUSD_Liquidation` reads a price only for ERG and SigUSD. An order in another market can still name it, or a guard,
 since an order does not check either hash. Such a bond is liquidated from maturity only, whatever ratio it shows. Clients
@@ -944,3 +984,20 @@ before. Clients that wrote or read 32 bytes must change. No offer was open on th
 **Changed the same day,** after an audit. The first `UnitClaim` did not look at a pool's own terms, so the maker of a hostile pool could sell its units to offers,
 borrow the pool empty and buy the collateral back for almost nothing. It now bounds them, and takes off the fee a renewing ERG pool may pay for
 opening its window. Only `UnitClaim` moved. **An offer posted with the first rule's hash stays exposed: cancel it.** The CLI no longer matches units with one.
+
+## New rules for unpaid loans (2026-12-30)
+
+The lender's vault now sells the collateral of an unpaid loan, in parts, by a rule the liquidation expression names. **It closes a hole:** a borrower could
+liquidate their own SigUSD loan early and pay in ERG with SigUSD counted as $1, which cost the lender whenever SigUSD traded well above that.
+
+| Contract | Change |
+|---|---|
+| `BondVault` | Runs a sale rule when R6 names one, with a last resort. The plain path is as before |
+| `VaultSale` | New. The sale rule |
+| `AuctionLiquidation`, `ERG_SigUSD_Liquidation` | Start the sale. The auction and the split at the oracle's price are gone |
+| `DutchAuctionVault` | A price that halves, and sales in parts |
+| `Series_BondSlot`, `Series_AuctionSettlement` | The same for a pool. It keeps all it raises: the borrower was paid in the loan's own sale |
+| `Series_PoolMint`, `Series_UnitClaim` | A pool's own part takes at most 180 blocks, so a default takes under 12 hours in all |
+
+The vault's hash is in the bond, and the bond's in most others, so nearly every pin moved. Checked offline only. `StandardProtocol.liquidationOf` and the CLI commands
+built on it still describe the old rules.

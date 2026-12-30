@@ -11,7 +11,7 @@ import org.scalatest.propspec.AnyPropSpec
  * Boxes that hold other people's assets while anyone may move them: share vaults, mint requests, asks and every paid
  * refresh. One good transaction each, then one field changed at a time, judged by that box's script alone.
  */
-class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
+class ZcCustodySpec extends AnyPropSpec with VaultSaleSupport {
   import BondSpecBase._
   import ZcStandardSpecBase._
 
@@ -166,8 +166,10 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
       val h = ctx.getHeight + 10
       val unit = ErgoId.create("4b" * 32)
       val auction = Seq(700L, 12000L, 9000L, 100L, 200L, 100L)
+      // An auction that opens counts a whole lot and the $1 the vault holds.
+      def terms(start: Long, of: Seq[Long] = auction) = longsValue((of :+ start) ++ (if (start > 0L) Seq(Whole, 100L) else Nil): _*)
       def regs(state: Int, start: Long) = Seq(bytesValue(unit.getBytes), longsValue(N, N, pullFee)) ++
-        (if (dutch) Seq(byte(state), longsValue(auction :+ start: _*), bytesValue(SigUSD.getBytes)) else if (state >= 0) Seq(byte(state)) else Nil)
+        (if (dutch) Seq(byte(state), terms(start), bytesValue(SigUSD.getBytes)) else if (state >= 0) Seq(byte(state)) else Nil)
       val script = if (dutch) exchange(ctx).dutchVault else scripts(ctx).fractionalVault
       val proceeds = Seq(Token(SigUSD, 100L), Token(collateralToken, 500L), Token(secondCollateral, 7L))
       val in = inputAt(UTXO(script, 5 * minBox, Seq(Token(share, N + 1L), Token(unit, 1L)), regs(if (dutch) 0 else -1, 0L)), ctx, 0)
@@ -179,14 +181,15 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
       yes(good)
       no(good.out(0, _.subValue(1L)), "over the pull fee")
       spoiled(good, 0, Seq(4 -> other32, 5 -> longsValue(N, N - 1L, pullFee), 6 -> byte(0)) ++
-        (if (dutch) Seq(7 -> longsValue(auction.updated(2, 0L) :+ h.toLong: _*), 8 -> other32) else Nil))
+        (if (dutch) Seq(7 -> terms(h.toLong, auction.updated(2, 0L)), 8 -> other32) else Nil))
       no(good.copy(outputs = good.outputs :+ UTXO(otherTree(ctx), minBox, Seq(Token(unit, 1L))), burn = Seq(Token(unit, 2L))), "a unit kept alive")
       no(good.copy(beside = Seq(source(_.setContract(otherTree(ctx))))), "from a box that is no bond vault")
       no(good.copy(beside = Nil, burn = Nil, spare = Token(unit, 1L) +: proceeds).out(0, _.subValue(0L)), "from no box at all")
       if (dutch) {
-        no(good.out(0, _.withRegNum(7, longsValue(auction :+ 0L: _*))), "an auction with no start")
-        no(good.out(0, _.withRegNum(7, longsValue(auction :+ (h - 9L): _*))), "started nine blocks ago")
-        no(good.out(0, _.withRegNum(6, byte(2)).withRegNum(7, longsValue(auction :+ 0L: _*))), "the lot kept off the market")
+        no(good.out(0, _.withRegNum(7, terms(0L))), "an auction with no start")
+        yes(good.out(0, _.withRegNum(7, terms(h - 8L))), "started eight blocks ago")
+        no(good.out(0, _.withRegNum(7, terms(h - 9L))), "started nine blocks ago")
+        no(good.out(0, _.withRegNum(6, byte(2)).withRegNum(7, terms(0L))), "the lot kept off the market")
       }
     }
   }
@@ -194,23 +197,23 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
   property("Dutch vault sale: the buyer brings the currency, takes only the lot, and leaves the rest as it was") {
     withCtx { ctx =>
       val h = ctx.getHeight + 10
-      def terms(threshold: Long) = longsValue(700L, 12000L, 9000L, 100L, 200L, threshold, h.toLong)
-      def vault(state: Int, value: Long, tokens: Seq[Token]) = UTXO(exchange(ctx).dutchVault, value, Token(share, N + 1L) +: tokens,
-        Seq(other32, longsValue(N, N, pullFee), byte(state), terms(100L), bytesValue(SigUSD.getBytes)))
+      def terms(threshold: Long, held: Long, left: Long) = longsValue(700L, 12000L, 9000L, 100L, 200L, threshold, h.toLong, left, held)
+      def vault(state: Int, value: Long, tokens: Seq[Token], held: Long, left: Long) = UTXO(exchange(ctx).dutchVault, value, Token(share, N + 1L) +: tokens,
+        Seq(other32, longsValue(N, N, pullFee), byte(state), terms(100L, held, left), bytesValue(SigUSD.getBytes)))
       def sale(state: Int, held: Long, after: Long, value: Long, kept: Seq[Token]): Move = {
-        val in = inputAt(vault(state, slack, Seq(Token(SigUSD, held), Token(collateralToken, 500L), Token(secondCollateral, 7L))), ctx, 0)
+        val in = inputAt(vault(state, slack, Seq(Token(SigUSD, held), Token(collateralToken, 500L), Token(secondCollateral, 7L)), held, Whole), ctx, 0)
           .withCtxVar(0.toByte, ErgoValue.of(0))
-        Move(ctx, in, Seq(vault(2, value, Token(SigUSD, after) +: kept)), h, Seq(Token(SigUSD, 5000L), Token(stableToken, 5000L)))
+        Move(ctx, in, Seq(vault(2, value, Token(SigUSD, after) +: kept, held, 0L)), h, Seq(Token(SigUSD, 5000L), Token(stableToken, 5000L)))
       }
       val fat = Seq(Token(collateralToken, 500L))
       // The floor auction, at its start: everything for $8.40. The excess one: the 7 thin units for $8.40 more.
-      Seq(("floor", sale(1, 100L, 840L, minBox, Nil), minBox), ("excess", sale(4, 650L, 1490L, slack, fat), slack)).foreach { case (name, good, value) =>
+      Seq(("floor", sale(1, 100L, 840L, minBox, Nil), minBox, 100L), ("excess", sale(4, 650L, 1490L, slack, fat), slack, 650L)).foreach { case (name, good, value, held) =>
         withClue(s"$name: ") {
           yes(good)
           no(good.out(0, b => b.setTokens(b.tokens.updated(1, b.tokens(1) - 1L): _*)), "one raw SigUSD short")
           no(good.out(0, b => b.setTokens(b.tokens.updated(1, Token(stableToken, b.tokens(1).amount)): _*)), "other money")
           no(good.out(0, _.setValue(value - 1L)), "ERG that is not the lot's")
-          spoiled(good, 0, Seq(4 -> bytesValue(Array[Byte](1)), 5 -> longsValue(N, N - 1L, pullFee), 6 -> byte(0), 7 -> terms(101L), 8 -> other32))
+          spoiled(good, 0, Seq(4 -> bytesValue(Array[Byte](1)), 5 -> longsValue(N, N - 1L, pullFee), 6 -> byte(0), 7 -> terms(101L, held, 0L), 8 -> other32))
         }
       }
       no(sale(4, 650L, 1490L, slack, Nil), "the part that splits pro rata taken with the lot")
@@ -369,20 +372,25 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
     }
   }
 
-  property("liquidation rules: taking everything names no part for the borrower, and only ERG and SigUSD loans are priced early") {
+  property("liquidation rules: a part named for the borrower changes nothing in a sale, and only ERG and SigUSD loans are priced early") {
     withCtx { ctx =>
       for ((name, rule, extra) <- Seq(("auction", scripts(ctx).auction, Nil), ("oracle", scripts(ctx).oracle, Seq(15000L, 30L)))) withClue(s"$name: ") {
         val f = flow(ctx, TokenBond, liq = rule, extra = extra)
         val in = inputAt(f.bond, ctx, 0)
-        val whole = Move(ctx, in, Seq(proceedsBox(f, in), tagged(borrowerTree(ctx), minBox, in.id)), (f.maturity + 1440L).toInt)
-        yes(whole.vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0)))
-        no(whole.vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0), 2 -> ErgoValue.of(1)), "everything taken, and a part named")
+        val at = f.maturity.toInt
+        def sale(box: UTXO): Move = Move(ctx, in, Seq(box, tagged(borrowerTree(ctx), minBox, in.id)), at)
+        val good = sale(sellingBox(f, in, 30000L, at))
+        yes(good.vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0)))
+        // It neither helps nor lets anything be kept back.
+        yes(good.vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0), 2 -> ErgoValue.of(1)))
+        no(sale(sellingBox(f, in, 30000L, at).subValue(minBox)).vars(0 -> liqVar(rule), 1 -> ErgoValue.of(0), 2 -> ErgoValue.of(1)), "a part kept back")
       }
       // 1 ERG against $7: far under 150%, and too little to split.
       def early(currency: ErgoId): Move = {
         val f = flow(ctx, TokenBond, collateralValue = Parameters.OneErg, liq = scripts(ctx).oracle, extra = Seq(15000L, 30L))
         val in = inputAt(f.bond.withRegNum(7, Protocol.tokensValue(Seq(Token(currency, 600L)))), ctx, 0)
-        Move(ctx, in, Seq(proceedsBox(f, in)), f.height, data = Seq(oracleBox(f))).vars(0 -> liqVar(f.liq), 1 -> ErgoValue.of(0))
+        Move(ctx, in, Seq(sellingBox(f, in, 30000L, f.height).withRegNum(8, bytesValue(hashOf(borrowerTree(ctx)) ++ currency.getBytes))),
+          f.height, data = Seq(oracleBox(f))).vars(0 -> liqVar(f.liq), 1 -> ErgoValue.of(0))
       }
       yes(early(SigUSD))
       no(early(stableToken), "a loan in a token no oracle prices")
@@ -414,6 +422,8 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
       yes(refresh(N, N), "as minted")
       no(refresh(N, N, edit = _.withRegNum(5, longsValue(N, N, pullFee, 0L))), "a fourth share term")
       if (dutch) no(refresh(N, N, edit = _.withRegNum(7, longsValue(terms ++ Seq(0L, 0L): _*))), "an eighth auction term")
+      if (dutch) yes(refresh(N, N, edit = _.withRegNum(7, longsValue(terms ++ Seq(0L, 0L, 0L): _*))), "the two an auction adds")
+      if (dutch) no(refresh(N, N, edit = _.withRegNum(7, longsValue(terms ++ Seq(0L, 0L, 0L, 0L): _*))), "a tenth")
 
       def source(tokens: Seq[Token], value: Long = slack) = inputAt(UTXO(scripts(ctx).vault, value, Token(unit, 2L) +: tokens, Seq(other32, byte(0))), ctx, 3)
       val paid = Seq(Token(SigUSD, 700L))
@@ -452,24 +462,24 @@ class ZcCustodySpec extends AnyPropSpec with ZcStandardSpecBase {
     withCtx { ctx =>
       val h = ctx.getHeight + 10
       val unit = ErgoId.create("4b" * 32)
-      def vault(state: Int, value: Long, tokens: Seq[Token], length: Long = 100L, start: Long = h.toLong) = UTXO(exchange(ctx).dutchVault, value,
+      def vault(state: Int, value: Long, tokens: Seq[Token], length: Long = 100L, start: Long = h.toLong, count: Seq[Long] = Nil) = UTXO(exchange(ctx).dutchVault, value,
         Token(share, N + 1L) +: tokens, Seq(bytesValue(unit.getBytes), longsValue(N, N, pullFee), byte(state),
-          longsValue(700L, 12000L, 9000L, length, 200L, 100L, start), bytesValue(SigUSD.getBytes)))
+          longsValue(Seq(700L, 12000L, 9000L, length, 200L, 100L, start) ++ count: _*), bytesValue(SigUSD.getBytes)))
       val fat = Seq(Token(SigUSD, 100L), Token(collateralToken, 500L))
       val source = inputAt(UTXO(scripts(ctx).vault, slack, Token(unit, 2L) +: fat, Seq(other32, byte(1))), ctx, 3)
       val pulled = Move(ctx, inputAt(vault(0, 5 * minBox, Seq(Token(unit, 1L)), start = 0L), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)),
         Seq(vault(2, slack + 5 * minBox - pullFee, fat, start = 0L)), h, burn = Seq(Token(unit, 3L)), beside = Seq(source))
       yes(pulled, "every item splits, so holders are paid in kind")
-      no(pulled.copy(outputs = Seq(vault(1, slack + 5 * minBox - pullFee, fat))), "an auction nobody needs")
+      no(pulled.copy(outputs = Seq(vault(1, slack + 5 * minBox - pullFee, fat, count = Seq(Whole, 100L)))), "an auction nobody needs")
 
       def sale(state: Int, held: Long, after: Long, lot: Seq[Token] = Seq(Token(collateralToken, 7L)), value: Long = slack, leaves: Long = minBox,
                kept: Seq[Token] = Nil, length: Long = 100L): Move =
-        Move(ctx, inputAt(vault(state, value, Token(SigUSD, held) +: lot, length), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)),
-          Seq(vault(2, leaves, Token(SigUSD, after) +: kept, length)), h, Seq(Token(SigUSD, 5000L)))
+        Move(ctx, inputAt(vault(state, value, Token(SigUSD, held) +: lot, length, count = Seq(Whole, held)), ctx, 0).withCtxVar(0.toByte, ErgoValue.of(0)),
+          Seq(vault(2, leaves, Token(SigUSD, after) +: kept, length, count = Seq(0L, held))), h, Seq(Token(SigUSD, 5000L)))
       yes(sale(1, 100L, 840L))
       no(sale(1, 100L, 100L, length = 0L), "an auction of no length, for nothing")
-      yes(sale(1, 1000L, 1000L), "a vault already over the target")
-      no(sale(1, 1000L, 840L), "currency taken down to the target")
+      no(sale(1, 100L, 99L), "currency taken out")
+      no(sale(4, 650L, 649L, fat.tail :+ Token(secondCollateral, 7L), slack, slack, fat.tail), "currency taken out of an excess auction")
       // ERG too thin to split is part of an excess lot; more than that stays.
       yes(sale(4, 650L, 1490L, fat.tail :+ Token(secondCollateral, 7L), minBox + 50L, minBox, fat.tail), "thin ERG goes with the lot")
       no(sale(4, 650L, 1490L, fat.tail :+ Token(secondCollateral, 7L), minBox + 100L, minBox, fat.tail), "ERG that splits taken with it")

@@ -7,9 +7,10 @@
     // liquidation rules need another expression, not another offer contract.
     //
     // It is the counterpart of ZC_Standard_ERG_SigUSD_Liquidation and measures exactly what that
-    // rule measures: collateral value against the REPAYMENT, at the same oracle price. That rule pays
-    // the lender the repayment and a 5% charge, not all the collateral, so a lender can still lose
-    // what the charge does not cover. Checks 3 and 4 are there for that.
+    // rule measures: collateral value against the REPAYMENT, at the same oracle price. That rule has
+    // the lender's vault sell the collateral until the repayment and a 10% charge are raised. If nobody
+    // pays that, the lender has what was raised and the collateral that is left, which can be worth less than the
+    // repayment: SigUSD counts as $1 here and often trades above it. Checks 2 and 3 are the margin for that.
     //
     // CONSTANTS
     // CONST_REPAYMENT_TOKEN: Coll[Byte] - the offer's repayment asset: EMPTY for ERG, or SigUSD.
@@ -35,13 +36,11 @@
     //    age lets the rule fire only right after an oracle refresh. It must also be at most
     //    100000, because above that the rule rejects and never fires before maturity.
     // 3. Cover now: collateral is worth at least the bond's OWN ratio today, and so at least the floor.
-    //    A bond already below its own ratio can be liquidated in the same block. The lender would then
-    //    get 105% of the repayment at the oracle's price, so a borrower could take the loan, liquidate it
-    //    and keep the difference whenever the oracle lags the market by more than that. From its ratio
-    //    up, the price has to move first.
-    // 4. Reserve: the lender fee reserve R9(0) is worth at most the rule's 5% charge. Whoever liquidates
-    //    keeps the reserve. A larger one would cost the lender more than the charge brings in, and
-    //    would make defaulting cheaper for the borrower than repaying. So the smallest loan repays
+    //    A bond already below its own ratio can be put on sale in the same block, so its lender would start with
+    //    less cover than the loan promises. From its ratio up, the price has to move first.
+    // 4. Reserve: the lender fee reserve R9(0) is worth at most 5% of the repayment, half of the rule's 10% charge.
+    //    Whoever liquidates keeps the reserve, so a lender nets at least 5% on a default whose sale completes, and
+    //    a borrower who liquidates themselves still pays more than by repaying. So the smallest loan repays
     //    20 times the reserve. It applies to an existing bond too, whoever funded its reserve.
     // 5. Size: at most 30 collateral tokens. A default can leave all of them in the settlement, and a share vault
     //    that must take in many more would pass Ergo's 4096-byte box limit and could never be pulled.

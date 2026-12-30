@@ -1,0 +1,125 @@
+{
+    // Standard sale rule for ZC_Standard_BondVault: a defaulted loan's collateral, sold in parts at a falling price.
+    // The vault runs it with itself as SELF, from var 8, on every purchase and when the holder collects before the sale
+    // is over. Vault R6 names its hash. No constants: one expression serves every market.
+    //
+    // REGISTERS (written once by the liquidation expression, which must check each of them)
+    // R7 Coll[Long]: 0 the repayment R in raw units; 1 the start price in basis points of R; 2 the start height;
+    //   3 what is left of the lot, in billionths, 1000000000 at first; 4 the loan's currency the lot held at the start, C.
+    // R8 Coll[Byte]: blake2b256 of the borrower's script, then the loan's token id, nothing for ERG.
+    //
+    // THE DEBT D is R and a 10% charge, rounded up. The sale raises D and ends.
+    //
+    // THE PRICE of the whole lot halves every 60 blocks, in a straight line inside each: at t blocks after the start,
+    //   k = t / 60 and r = t % 60, it is R * start / 10000 / 2^k * (120 - r) / 120, rounded up, and never under D.
+    // From 60000 bps (600%), the most a standard expression writes, it is at D within 3 halvings, so k stops at 6.
+    // It depends on the time and the original lot only, so no purchase makes a later one cheaper.
+    //
+    // THE LOT is everything in the vault but the reserve, the loan's currency and, for a token loan, 1000000 nanoERG
+    // that keep the box alive. The currency is not for sale: it counts as raised, and C comes off the price.
+    //
+    // CONTEXT VARS on the vault (var 0 and 8 are the vault's own)
+    // 0 Int the next vault. Absent when the holder collects.
+    // 2 Int the borrower's output. Absent when nothing is due to the borrower, and while the sale goes on.
+    // 3 Long what is left after this purchase, in billionths.
+    //
+    // PURCHASE of x = left before - left after billionths
+    // - The buyer adds x / 10^9 of (price - C) in the loan's currency, rounded up.
+    // - Of each thing in the lot, amount * left after / left before stays, rounded up. So a thing that cannot be divided,
+    //   such as an NFT, leaves only with everything that is left. A buyer may leave more behind.
+    // - At least 100000 billionths (0.01% of the lot), unless it is all that is left or it ends the sale.
+    // STILL SELLING, while the vault then holds less than D: the next vault keeps R6 to R8 but for what is left, the same
+    //   tokens in the same order, and the currency as one entry. No other token may join: a share vault that must
+    //   take in many more could pass Ergo's box limit.
+    // SOLD, once it holds D: the next vault is plain, with D in the loan's currency and nothing else but a token loan's
+    //   1000000 nanoERG. The borrower's output, at their script with R4 = SELF.id, gets all that stays of the
+    //   lot and all currency over D. It may be left out when no token is due and less than 1000000 nanoERG is: the vault
+    //   keeps those.
+    // A buyer may add more currency than the price asks, and so end the sale by paying the rest of D and taking less, or
+    // nothing. That is how a borrower buys everything back for D.
+    //
+    // COLLECTING: from the block where the price is D, whoever burns the bond's three units takes the vault as it is. The
+    // vault checks the burn. The sale stays open at D until then.
+    //
+    // WHY IT ALWAYS RAISES D: each part costs at least its share of D - C, so a vault with nothing left holds D.
+    //
+    // ASSUMPTIONS AND LIMITS
+    // - The expression that starts the sale made C less than D, put something in the lot, and stamped the vault recently.
+    // - The bond's own fill paid the borrower's script, so its bytes are on chain.
+    // - Nothing here knows what the lot is worth. A lot worth more than the start price sells too cheaply at first, and one
+    //   buyer may take all of it. The borrower bears that, and what an NFT fetches when others bought the rest before.
+    // - Every purchase moves the vault, so those pending beside it must be rebuilt.
+    // - Two vaults may be bought from in one transaction: the reserve tells their successors apart, the tag the borrower's
+    //   outputs. Other outputs are the buyer's.
+
+    val terms = SELF.R7[Coll[Long]].get
+    val owner = SELF.R8[Coll[Byte]].get
+    val currency = owner.slice(32, owner.size)
+    val erg = currency.size == 0
+    val whole = 1000000000L
+
+    val repayment = terms(0).toBigInt
+    val left = terms(3)
+    val debt = (repayment * 11000L.toBigInt + 9999L.toBigInt) / 10000L.toBigInt
+    val elapsed = HEIGHT.toLong - terms(2)
+    val halvings = if (elapsed >= 360L) 6L else elapsed / 60L
+    val parts = Coll(1L, 2L, 4L, 8L, 16L, 32L, 64L)(halvings.toInt) * 1200000L
+    val falling = (repayment * terms(1).toBigInt * (120L - elapsed % 60L).toBigInt + (parts - 1L).toBigInt) / parts.toBigInt
+
+    val nextIndex = getVar[Int](0)
+    if (!nextIndex.isDefined) {
+        sigmaProp(falling <= debt)
+    } else {
+        val next = OUTPUTS(nextIndex.get)
+        val after = getVar[Long](3).get
+        val sold = left - after
+        val price = if (falling > debt) falling else debt
+        val cost = ((price - terms(4).toBigInt) * sold.toBigInt + (whole - 1L).toBigInt) / whole.toBigInt
+
+        // The loan's currency in a box's tokens, the other tokens, and the ERG that is part of the lot.
+        val unitsOf = { (b: Box) => b.tokens.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a }) }
+        val othersOf = { (ts: Coll[(Coll[Byte], Long)]) => ts.filter { (t: (Coll[Byte], Long)) => t._1 != currency } }
+        val stays = { (n: Long) => (n.toBigInt * after.toBigInt + (left - 1L).toBigInt) / left.toBigInt }
+        val lot = othersOf(SELF.tokens.slice(1, SELF.tokens.size))
+        val lotErg = if (erg) 0L else SELF.value - 1000000L
+        val keeps = { (ts: Coll[(Coll[Byte], Long)]) =>
+            ts.size == lot.size && lot.indices.forall { (i: Int) =>
+                ts(i)._1 == lot(i)._1 && ts(i)._2.toBigInt >= stays(lot(i)._2)
+            }
+        }
+
+        val held = if (erg) SELF.value else unitsOf(SELF)
+        val raised = held.toBigInt + cost
+        val proceeds = next.tokens.slice(1, next.tokens.size)
+        val nextHeld = (if (erg) next.value else unitsOf(next)).toBigInt
+        val rest = othersOf(proceeds)
+        // One entry at most for the currency: a box may list one token many times.
+        val single = proceeds.size <= rest.size + 1
+        val ergStays = stays(lotErg)
+
+        val settled = if (next.R6[Coll[Byte]].isDefined) {
+            // STILL SELLING
+            sold >= 100000L && nextHeld >= raised && nextHeld < debt &&
+            (erg || next.value.toBigInt >= ergStays + 1000000L.toBigInt) &&
+            keeps(rest) && single &&
+            next.R7[Coll[Long]].get == terms.updated(3, after) && next.R8[Coll[Byte]].get == owner
+        } else {
+            // SOLD
+            val backIndex = getVar[Int](2)
+            val over = if (raised > debt) raised - debt else 0L.toBigInt
+            val returned = if (backIndex.isDefined) {
+                val back = OUTPUTS(backIndex.get)
+                blake2b256(back.propositionBytes) == owner.slice(0, 32) && back.R4[Coll[Byte]].get == SELF.id &&
+                back.value.toBigInt >= (if (erg) over else ergStays) && (erg || unitsOf(back).toBigInt >= over) &&
+                (after == 0L || keeps(othersOf(back.tokens)))
+            } else {
+                val dust = if (erg) over else ergStays
+                (after == 0L || lot.size == 0) && (erg || over == 0L.toBigInt) && dust < 1000000L.toBigInt &&
+                next.value.toBigInt >= dust + (if (erg) debt else 1000000L.toBigInt)
+            }
+            after >= 0L && sold >= 0L && nextHeld >= debt && rest.size == 0 && single &&
+            (erg || next.value >= 1000000L) && returned
+        }
+        sigmaProp(settled)
+    }
+}

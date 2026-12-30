@@ -29,7 +29,7 @@ shared with c-bonds; anything in this file or the repository takes precedence ov
 
 ## Series pools
 
-The `ZC_Series_*` contracts and their client have eighteen suites, signed offline in both markets:
+The `ZC_Series_*` contracts and their client have twenty suites, signed offline in both markets:
 
 ```text
 sbt "testOnly *specs.series.* *specs.app.Series*"
@@ -40,7 +40,8 @@ sbt "testOnly *specs.series.* *specs.app.Series*"
 | `SeriesMintSpec` | Tree sizes and pins, genesis, counterfeit supply, every term at its bound and one step past it, cancels |
 | `SeriesPurchaseSpec` | Fills of plain, priced and guarded orders, bond purchases, average-rate pricing, late inclusion, caps, inflated reserves |
 | `SeriesLiquiditySpec` | Direct and resting deposits and redemptions, quote heights, rounding, early redemption, close |
-| `SeriesSlotSpec` | Sweeps, pulls, auctions, lots already in the lending currency, the borrower's surplus, 30-token lots |
+| `SeriesSlotSpec` | Sweeps, pulls, auctions in parts, lots already in the lending currency, 30-token lots |
+| `SeriesSaleSpec`, `SalePricesSpec` | A loan through its own sale and the pool's, and the shared table of prices |
 | `SeriesRefillSpec` | ERG refills and gifts, oracle checks, loan costs at the oracle price, and a borrower liquidating their own loan through its real rule |
 | `SeriesUnitOfferSpec` | Lend offers buying units: the genuine pool, the claim, every slot shown, each loan's cover, the dates, cost with 200 loans, and that no pool operation lowers what a unit repays |
 | `SeriesUnitAppSpec` | Units from the CLI: sold to an offer by the batch and redeemed, bought by a person, left out by an offer, and fakes refused |
@@ -563,3 +564,22 @@ have the pool units' names, the expiry of queued deposits and the 105% opening. 
 
 To run suites in parallel, export the classpath once (`sbt "export Test/fullClasspath"`) and give each JVM a part of the suites through
 `org.scalatest.tools.Runner -s`. The whole suite takes under two minutes that way with five JVMs.
+
+## New rules for unpaid loans (2026-12-30)
+
+| Suite | Covers |
+|---|---|
+| `ZcStandardVaultSaleSpec` | A vault on sale, made by hand: the price at each block that matters in ERG, SigUSD, a token with no decimals and one with 9, parts and random splits, thin tokens and NFTs, the end of a sale, buying back, collecting at 110%, the last resort, and repayments with junk in R6 |
+| `ZcStandardLiquidationSpec` | Both expressions through the real bond: when a loan is settled, each register and stamp of the vault, the split, and random loans from default to claim. **It reads `contracts/bonds/liquidations` and fails when an expression is added that it does not try for an open R6** |
+| `ZcStandardDutchAuctionSpec` | The share vault's price, parts and count, 30 tokens in one box, and pulls from a vault still on sale |
+| `SeriesSlotSpec`, `SeriesRulesSpec` | The same for a pool's slot and its rule, and what holds whatever a rule says |
+| `SeriesSaleSpec` | A pool's loan through its own sale and the pool's, to the sweep, within 12 hours, and the same outcome for a borrower whoever filled the request |
+| `SalePricesSpec` | Every row of `src/main/resources/zc-standard/sale-prices.tsv`, signed against the contract it is about. Clients test against the same file |
+
+`VaultSaleSupport` builds vaults on sale and their purchases. Its expected prices come from `SalePricing`, whose results the first suite also checks against numbers worked out by hand.
+
+**Each check alone.** 222 conditions of the nine contracts were removed or moved in turn. Six cases had no spec and got one. The two that mattered most: a token swapped for as much of a worthless
+one, and ERG alone as the collateral of a SigUSD pool, which a looser cash test would have given away. Redundant conditions were dropped, except that `VaultSale` checks that what is left and
+what is sold are not negative: Ergo's arithmetic already refuses the overflow that would make them useful.
+
+**The CLI is not updated yet.** 975 tests pass in the 58 contract suites. 72 in `specs.app` fail, since the CLI builds the old liquidations and the new contracts refuse them.

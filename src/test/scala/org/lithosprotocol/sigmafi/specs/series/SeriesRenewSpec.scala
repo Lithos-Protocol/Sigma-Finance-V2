@@ -143,14 +143,17 @@ class SeriesRenewSpec extends SeriesSuite {
       ok("renews", cycling())
       ok("four gaps", cycling(_.updated(27, 4 * gap)))
       no("one block more", cycling(_.updated(27, 4 * gap + 1)))
-      // The gap, a bond's auction, this pool's 300 blocks of auction, a day to spare and two windows.
-      val least = gap + 1440 + 300 + 720 + 2 * window
+      // The gap, 180 blocks for a loan's own sale, this pool's 180 blocks of auction, a day to spare and two windows.
+      val least = gap + 180 + 180 + 720 + 2 * window
       ok("the shortest cycle", cycling(_.updated(27, least)))
       no("one block less", cycling(_.updated(27, least - 1)))
       no("a longer window in it", cycling(_.updated(27, least + 1).updated(28, window + 1)))
       ok("which needs two blocks", cycling(_.updated(27, least + 2).updated(28, window + 1)))
-      no("a longer auction in it", cycling(_.updated(27, least).updated(20, 101L)))
-      no("a longer floor in it", cycling(_.updated(27, least).updated(19, 201L)))
+      // Ten blocks less of auction need ten less, to the block.
+      ok("a shorter auction", cycling(_.updated(27, least - 10).updated(20, 80L)))
+      no("a longer auction in it", cycling(_.updated(27, least - 10).updated(20, 81L)))
+      ok("a shorter floor", cycling(_.updated(27, least - 10).updated(19, 80L)))
+      no("a longer floor in it", cycling(_.updated(27, least - 10).updated(19, 81L)))
       no("a window under a day", cycling(_.updated(28, window - 1)))
       no("a window already open", cycling(_.updated(29, 1L)))
       no("a window without cycles", cycling(_.updated(27, 0L)))
@@ -161,7 +164,7 @@ class SeriesRenewSpec extends SeriesSuite {
       Seq[Vector[Long] => Vector[Long]](identity, _.updated(27, 4 * gap), _.updated(27, least), _.updated(27, least + 2).updated(28, window + 1))
         .foreach(e => problem(e) shouldBe None)
       Seq[Vector[Long] => Vector[Long]](_.updated(27, 4 * gap + 1), _.updated(27, least - 1), _.updated(28, window - 1), _.updated(29, 1L),
-        _.updated(27, 0L), _.updated(27, -1L), _.updated(27, least).updated(20, 101L), _.updated(19, 2061L)).foreach(e => problem(e) should not be None)
+        _.updated(27, 0L), _.updated(27, -1L), _.updated(27, least - 10).updated(20, 81L), _.updated(19, 91L)).foreach(e => problem(e) should not be None)
     }
   }
 

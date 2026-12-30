@@ -108,8 +108,8 @@ class SeriesUnitOfferSpec extends SeriesSuite {
   }
   private def book(kind: Kind, n: Int, edit: World => World = identity, twins: Boolean = false)(f: Book => Unit): Unit =
     withCtx(ctx => f(Book(edit(World(ctx, kind, sellable)), n, twins)))
-  /** The shortest auction an offer accepts of a pool. The specs' own is shorter. */
-  private val sellable: Vector[Long] => Vector[Long] = _.updated(18, 360L).updated(19, 1080L).updated(20, 360L)
+  /** The auction an offer asks of a pool, which leaves nothing to choose but its prices: the mint allows no longer one. */
+  private val sellable: Vector[Long] => Vector[Long] = _.updated(18, 60L).updated(19, 90L).updated(20, 90L)
   private def also(edit: Vector[Long] => Vector[Long]): World => World = w => w.copy(edit = w.edit andThen edit)
   /** A pool with nothing left to refill, so its SigUSD counts in full. */
   private val full: World => World = w => if (w.erg) w else also(_.updated(25, 0L))(w)
@@ -241,15 +241,14 @@ class SeriesUnitOfferSpec extends SeriesSuite {
       bought
     }
     pool(identity) shouldBe true
-    val limits = Seq((4, reserve, "reserve"), (5, 13000L, "collateral floor"), (8, 30L, "oracle age"), (16, 10500L, "opening price"),
-      (17, 8000L, "floor price"), (18, 360L, "fall"), (19, 1080L, "hold"), (20, 360L, "fallback"))
+    val limits = Seq((4, reserve, "reserve"), (5, 13000L, "collateral floor"), (8, 30L, "oracle age"), (16, 11000L, "opening price"),
+      (17, 8000L, "floor price"), (18, 60L, "halving"), (19, 90L, "hold"), (20, 90L, "fallback"))
     limits.foreach { case (i, least, name) =>
       withClue(s"$name at its limit: ")(pool(_.updated(i, least)) shouldBe true)
       withClue(s"$name under it: ")(pool(_.updated(i, least - 1L)) shouldBe false)
     }
-    // The hold counts from the end of the fall.
-    pool(_.updated(18, 361L)) shouldBe false
-    pool(_.updated(18, 361L).updated(19, 1081L)) shouldBe true
+    // A slower fall within the same hold is as good.
+    pool(_.updated(18, 90L)) shouldBe true
     // The pool lends on prices this old itself, however old a price the offer takes.
     pool(_.updated(8, 720L)) shouldBe true
     pool(_.updated(8, 721L)) shouldBe false
@@ -390,7 +389,7 @@ class SeriesUnitOfferSpec extends SeriesSuite {
         buy(bonds = s => Seq(s.head, inputAt(edit(s(1).toUTXO), w.ctx, 93)), price = price, offer = offer)
       // Its own ratio is 150%, on ERG alone: in ERG 150% of the face, in SigUSD the same at the oracle price.
       val fee = w.terms(4)
-      val least = if (w.erg) y.face * 3 / 2 else (BigInt(y.face) * 3 / 2 * w.rate / 100).toLong
+      val least = if (w.erg) ceilDiv(BigInt(y.face) * 3, 2) else ceilDiv(BigInt(y.face) * 3 * w.rate, 200)
       yes("at its own ratio", second(_.setValue(least + fee)))
       no("a nanoERG under it", second(_.setValue(least + fee - 1L)))
       val dollars = 100L

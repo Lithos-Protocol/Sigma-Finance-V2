@@ -11,7 +11,7 @@ import org.scalatest.propspec.AnyPropSpec
  * The policy, guard and pricing expressions, each run alone as the script of a box shaped like its host. The host's own
  * checks then cannot refuse in their place, so every case shows what the expression itself decides.
  */
-class ZcExpressionSpec extends AnyPropSpec with ZcStandardSpecBase {
+class ZcExpressionSpec extends AnyPropSpec with VaultSaleSupport {
   import BondSpecBase._
   import ZcStandardSpecBase._
 
@@ -180,10 +180,13 @@ class ZcExpressionSpec extends AnyPropSpec with ZcStandardSpecBase {
   for (kind <- kinds) property(s"$kind rules, guards and yield asks: a box of the wrong shape is refused without the host's help") {
     withCtx { ctx =>
       val live = flow(ctx, kind)
-      val f = live.copy(height = (live.maturity + 1440L).toInt)
+      val f = live.copy(height = live.maturity.toInt)
       for ((name, rule) <- Seq("auction" -> scripts(ctx).auction, "oracle" -> scripts(ctx).oracle)) withClue(s"$name: ") {
-        // Nobody bought by the end of the auction, so everything goes to the vault.
-        val run = Run(f, rule, f.bond.tokens, f.bond.registers, Seq(1 -> ErgoValue.of(0)), Seq(UTXO(scripts(ctx).vault, 100 * minBox - f.fee, f.bond.tokens)), Nil)
+        // Everything goes to a vault that sells it. The host would check the vault's script, tag and path.
+        val own = if (kind == ErgBond) 100 * minBox - f.fee else 0L
+        val vault = UTXO(scripts(ctx).vault, 100 * minBox - f.fee, f.bond.tokens, Seq(blank, blank) ++ saleRegs(ctx, f.data.head, 30000L, f.height.toLong,
+          own, if (kind == ErgBond) Array.emptyByteArray else SigUSD.getBytes), Some(f.height))
+        val run = Run(f, rule, f.bond.tokens, f.bond.registers, Seq(1 -> ErgoValue.of(0)), Seq(vault), Nil)
         yes(run)
         yes(run.reg(6, longs(f.data.take(7))))
         no(run.reg(6, longs(f.data.take(6))), "6 terms")
