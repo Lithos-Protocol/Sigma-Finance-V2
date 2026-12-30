@@ -133,6 +133,10 @@ time, a cycle can be skipped. The longest lock is then `L + (M - K) + W`.
   cycle, fill deposits, then lend. **The contract cannot see a resting redemption**, so never start a cycle past one that
   can be filled.
 - A resting deposit must expire at or before the current `K`. A later one could fill in a cycle its owner did not choose.
+- Keep a resting deposit short: 30 blocks, and 60 at most. A batcher who holds units can fill it before sweeping a loss, and its
+  minimum does not catch that. SigmaFi.app, the CLI and the Lithos Client all do this. A protected deposit may rest until the cutoff.
+- The units are named `ZC Pool Series: 3FA2C1`, with the start of the slot token's id
+  ([Names](ZC_STANDARD_OFFCHAIN.md#names)). Show that code wherever a pool is named.
 - To check a renewed pool against its mint request, compare every term except 2, 6, 22 and 29. The pool contract vouches
   for those. A series with no cycle length must match in full.
 - Always show the next date to leave, what happens if the holder does nothing, and the longest lock.
@@ -173,7 +177,7 @@ Rates are simple yields per 262,800 blocks. `create-series` and `series <id>` pr
 A series is named by the token id of its units. Every command is a dry run without `--send`.
 
 ```text
-create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-opening 250 --auction-floor 100
+create-series --capital 100 --term 43200 --rates 4:10:50 --collateral-floor 150 --auction-floor 90
 mint-series <request id>
 series                                     every open series
 series <series id>                         its terms, loans and resting orders
@@ -188,7 +192,7 @@ renew-series <series id>                   open a renewing series' window, or st
 close-series <series id>                   end it early, holding every unit
 ```
 
-`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates, collateral floor and auction prices have no defaults: the person creating the
+`create-series --renews 21600 --window 2160` makes a series that renews. `help` lists every option. The rates, collateral floor and auction floor have no defaults (the auction opens at 105% unless `--auction-opening` says otherwise): the person creating the
 series must choose them. `batch --run` does series work too: mints, fills, sweeps, pulls, renewals, resting orders, refunds and
 refreshes. It sweeps before it fills deposits. Refills trade the batcher's own ERG, so it lists
 them but runs them only with `--refill`.
@@ -281,8 +285,9 @@ slot of the pool**. Counted slots go by increasing bond asset id and the others 
 - **Only a Lithos miner's block fills the protected order.** Its price must match the block's exact height, and its proof covers
   the previous block's state. A wallet can post, cancel and refund one, but filling it is work for the Lithos Client. Other block builders can write an order of their own.
   Until that exists, a protected deposit only waits and expires.
-- **A low auction opening hurts borrowers.** If the opening price is below what the collateral is worth, the first
-  buyer keeps the difference that should go to the borrower.
+- **A low auction opening can hurt borrowers.** If the opening price is below what the collateral is worth, the first
+  buyer keeps the difference that should go to the borrower. With the default rules a lot is rarely worth over 105% by then, so
+  the clients open at 105%, and a higher opening mostly adds time.
 - **A refill needs someone willing.** Each SigUSD loan locks about 0.067 ERG at the default terms and uses up about
   0.016 of it. The series pays 2% over the oracle price to replace that, but if SigUSD trades more than about 2% under
   $1 nobody gains by selling to it. Gifts still work, and sweeps still return ERG. The premium must also cover a miner

@@ -19,7 +19,7 @@ object SeriesCommands {
        |  series [<series id>] [--mine]      open series and mint requests; with an id, its terms, loans and resting orders
        |  create-series --capital <amount> (--maturity <height> | --term <blocks>) [--exact-maturity] [--market ERG|SigUSD]
        |               --rates <percent>:<percent>:<percent> --collateral-floor <percent>
-       |               --auction-opening <percent> --auction-floor <percent>
+       |               --auction-floor <percent> [--auction-opening <percent>]
        |               [--cutoff <height>] [--lend-from <height>] [--kink <percent>] [--cap <percent>]
        |               [--min-blocks <n>] [--min-loan <amount>] [--min-deposit <amount>] [--max-tokens <n>]
        |               [--oracle-age <blocks>] [--loan-charge <amount>] [--liquidation-charge <percent>]
@@ -36,11 +36,11 @@ object SeriesCommands {
        |      stays is in for the next. Without it the series ends after its maturity. The cutoff's distance to maturity stays
        |      the same in every cycle; by default it is half a cycle, or halfway to the first maturity if that is nearer.
        |      Prices are yours to choose; everything else has a default, and none of it can change after the mint.
-       |      A liquidated loan's collateral is auctioned from --auction-opening percent of its repayment; the borrower
-       |      gets back what is over the repayment, --liquidation-charge (default 5%) and --fee-reserve (default 0.05
-       |      ERG, at least 0.005), which pays whoever liquidates a loan. Open well above the
-       |      collateral floor, or the first buyer takes that surplus instead of the borrower. Keep --auction-floor under
-       |      105%: a bond pays the series 105% and returns the rest, so a lot is rarely worth more. A default already
+       |      A liquidated loan's collateral is auctioned from --auction-opening percent of its repayment (default 105);
+       |      the borrower gets back what is over the repayment, --liquidation-charge (default 5%) and --fee-reserve (default 0.05
+       |      ERG, at least 0.005), which pays whoever liquidates a loan. A bond pays the series 105% and returns the
+       |      rest, so a lot is rarely worth more: opening higher mostly adds time, and --auction-floor belongs under
+       |      105%. If nobody watched the bond's own auction, the first buyer keeps what is over it. A default already
        |      in the lending currency (with at most 0.01 ERG beside SigUSD) is not auctioned.
        |      The auction falls to its floor over --auction-length (default 360), holds until --auction-expiry (default 720
        |      later), then falls to nothing over --auction-fallback (default 360). It lasts at most 2160 blocks in all.
@@ -52,7 +52,8 @@ object SeriesCommands {
        |  deposit-series <series id> --amount <amount> [--allow-unswept]
        |               [--queue | --protected] [--min <units>] [--batcher-fee <ERG>] [--refund-fee <ERG>]
        |               [--expires-in <blocks>]
-       |      buys units now; with --queue, posts the deposit for a batcher to fill, for at least --min units.
+       |      buys units now; with --queue, posts the deposit for a batcher to fill, for at least --min units. It then
+       |      rests 30 blocks, about an hour, or up to 60 with --expires-in: any batcher may fill it before a loss is swept.
        |      Every deposit pays the same price: the series' cash and every loan on a straight line to its repayment.
        |      A loan liquidated and not swept still counts in full, so a deposit is refused then unless
        |      --allow-unswept. --protected posts one that fills only beside a proof that no loan has ended, and only
@@ -145,7 +146,7 @@ object SeriesCommands {
       price(a, "collateral-floor", "the least collateral a loan starts with"),
       blocks(a, "cutoff", if (cycle > 0L) maturity - life / 2L else now + life / 2L), amount("min-loan", unit), blocks(a, "oracle-age", 30L),
       bps(a, "kink").getOrElse(8000L), rates(1), rates(2), bps(a, "cap").getOrElse(9500L), amount("min-deposit", unit),
-      fees(1), fees(2), price(a, "auction-opening", "where a liquidated loan's collateral starts selling"),
+      fees(1), fees(2), bps(a, "auction-opening").getOrElse(SeriesProtocol.DefaultOpening),
       price(a, "auction-floor", "the least it holds at before the fallback"), fall,
       math.max(fall, blocks(a, "auction-expiry", hold)), fallback, blocks(a, "max-tokens", 10L),
       a.opt("lend-from").map(parseLong(_, "--lend-from")).getOrElse(0L),
@@ -179,7 +180,7 @@ object SeriesCommands {
       app.submit(app.depositSeries(id, amount, a.flag("allow-unswept")))
     } else {
       val expiry = a.opt("expires-in").map(s => app.height + parseLong(s, "--expires-in"))
-        .getOrElse(math.min(app.height + StandardCommands.DefaultExpiry, p.terms.cutoff))
+        .getOrElse(math.min(app.height + (if (a.flag("protected")) StandardCommands.DefaultExpiry else SeriesProtocol.QueuedDepositBlocks), p.terms.cutoff))
       if (a.flag("protected")) app.submit(app.queueProtected(id, amount, units(a, "min", p.market), erg(a, "batcher-fee", "0.01"),
         erg(a, "refund-fee", "0.002"), expiry))
       else app.submit(app.queueDeposit(id, amount, units(a, "min", p.market), erg(a, "batcher-fee", "0.005"), expiry, a.flag("allow-unswept")))
@@ -216,7 +217,7 @@ object SeriesCommands {
       else s"matured: ${p.count} loan(s) to sweep")
       else if (now < t.lendFrom) s"collecting deposits, lends from ${t.lendFrom}"
       else if (now < t.cutoff) s"open to deposits until ${t.cutoff}" else "closed to deposits"
-    Seq(s"${p.lpId}  $m, matures at ${t.maturity}${if (t.renews) s" and renews every ${t.cycle} blocks" else ""}; $phase",
+    Seq(s"${p.lpId}  $m, pool code ${StandardMetadata.seriesCode(p.slotToken)}, matures at ${t.maturity}${if (t.renews) s" and renews every ${t.cycle} blocks" else ""}; $phase",
       s"    ${Units.amount(p.cash, m)} cash" + (if (p.erg) "" else s" and ${Fmt.erg(p.ergReserve)}") +
         s"; ${p.count} loan(s): ${Units.amount(p.principal, m)} lent for ${Units.amount(p.face, m)}; ${Units.percent(p.utilizationBps)} lent",
       s"    ${SeriesProtocol.formatUnits(p.supply, m)} units worth ${Units.amount(p.value(at), m)}" +

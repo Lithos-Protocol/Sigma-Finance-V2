@@ -505,6 +505,11 @@ object SeriesProtocol {
   val BatchLimit = 12
   /** Blocks a deposit's quote height and a window's end may lead inclusion, and a purchase's stamp may trail it. */
   val QuoteAhead = 8L
+  /** Blocks a deposit left for any batcher rests by default, about an hour, and the most it may. */
+  val QueuedDepositBlocks = 30L
+  val MaxQueuedDepositBlocks = 60L
+  /** Where the client opens a series' auction by default: a bond already returned what its collateral was worth above this. */
+  val DefaultOpening = 10500L
 
   /** The mint's smallest seeds, in raw units. */
   def minimumSeed(m: Market): Long = if (m.token.isEmpty) 100000000L else 1000L

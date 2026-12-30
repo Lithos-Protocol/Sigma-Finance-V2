@@ -28,14 +28,22 @@ object StandardMetadata {
   val Verify = "Verify on chain."
 
   /**
-   * Every token of one kind has the same plain name. What sets two apart is the description and the token id, so
-   * show the terms beside a name. Anyone can mint a token with any of these names: a name proves nothing.
+   * Every token of one kind has the same plain name, but a series' units: they are fungible and meet in DEX pools, so
+   * theirs ends in the series' code. What sets two others apart is the description and the token id, so show the terms
+   * beside a name. Anyone can mint a token with any of these names: a name proves nothing.
    */
   val BondName = "ZC Bond Unit"
   val ShareName = "ZC Bond Shares"
-  val SeriesName = "ZC Pooled Bond Series"
+  val SeriesName = "ZC Pool Series"
   val SeriesSlotName = "ZC Pooled Bond Series Slot"
   val WrapName = "SigmaFi Wrap Receipt"
+
+  /**
+   * A series' code: the start of its slot token's id, which only its pool and slots hold. The unit's own id cannot
+   * serve, since it is the hash of the mint request that holds the name.
+   */
+  def seriesCode(slotToken: ErgoId): String = id6(slotToken).toUpperCase
+  def seriesName(slotToken: ErgoId): String = s"$SeriesName: ${seriesCode(slotToken)}"
 
   /** Names zcs1 wrote until December 2026, which tokens made then keep. Readers accept them; nothing writes them. */
   def oldBond(f: BondFacts): Seq[String] = s"ZCS-Bond-Unit-${id6(f.asset)}" +: bond(f).tail
@@ -127,8 +135,8 @@ object StandardMetadata {
       (if (t.lendFrom == 0L) Nil else Seq("lendFrom" -> t.lendFrom.toString))
 
   /** Units of a series pool: what they claim, and the heights a holder needs. */
-  def series(m: Market, t: SeriesTerms): Seq[String] = Seq(
-    SeriesName,
+  def series(m: Market, t: SeriesTerms, slotToken: ErgoId): Seq[String] = Seq(
+    seriesName(slotToken),
     json(Seq("zcs" -> Version, "type" -> str("series unit"), "market" -> str(m.name)) ++ dates(t) ++
       Seq("note" -> str(Verify))),
     SeriesProtocol.unitDecimals(m).toString)

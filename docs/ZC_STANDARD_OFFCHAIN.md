@@ -138,7 +138,8 @@ comes from the chain (see "Displaying a token").
 
 ### Names
 
-Every token of one kind has the same plain name, with no number or hex in it. The terms go in the description.
+Every token of one kind has the same plain name, with no number or hex in it. The terms go in the description. **A series'
+units are the one exception:** they are fungible and meet in DEX pools, so their name ends in the series' code.
 
 Plain, Selective and Dutch shares share a name on purpose: a holder sees shares of a bond, and the
 auction is a detail of how a liquidation pays out. The description's `type` and `auction` fields tell
@@ -148,10 +149,14 @@ them apart.
 |---|---|
 | Bond unit | `ZC Bond Unit` |
 | Shares of a bond, plain, Selective or Dutch, however they were made | `ZC Bond Shares` |
-| Units of a series pool | `ZC Pooled Bond Series` |
+| Units of a series pool | `ZC Pool Series: <CODE>`, such as `ZC Pool Series: 3FA2C1` |
 | A series' slot token, which marks its loans | `ZC Pooled Bond Series Slot` |
 | Wrap receipt | `SigmaFi Wrap Receipt` |
 
+- **`CODE`** is the first 6 hexadecimal characters of the series' **slot token** id, in capitals. The slot token is the mint
+  request's `tokens(0)` and the pool's `tokens(1)`, and its id is that of the first input of the transaction that posts the
+  request. It cannot be the unit's own id, which is the hash of the request that holds the name. Call it the pool code, and
+  say that it is not the start of the token id a wallet shows. A reader that knows the slot token checks the code against it.
 - **Show the terms beside the name.** Two tokens of one kind look the same in a wallet list. The description and the token
   id tell them apart.
 - **A name proves nothing.** Anyone can mint a "ZC Bond Unit". Check where a token came from (see "Displaying a token").
@@ -165,6 +170,7 @@ hexadecimal characters of the bond's asset id, or of the wrapped token's id for 
 | Bond unit | `ZCS-Bond-Unit-<id6>` |
 | Shares, bond known; through an offer | `ZCS-Bond-Shares-<id6>`; `ZCS-Bond-Shares` |
 | Series unit; slot token | `ZCS-Series-<market>-<maturity>`; `ZCS-Series-Slot-<market>-<maturity>` |
+| Series unit, from 27 to 29 December 2026 | `ZC Pooled Bond Series` |
 | Wrap receipt | `ZCS-Wrap-<id6>` |
 
 ### Descriptions

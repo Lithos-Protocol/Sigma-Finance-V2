@@ -222,7 +222,7 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
       val id = open(w, s)
       val order = w.cli(b, s.order(5, "520", 500, w.pool(id).terms.maturity)).head
       w.cli(e, s"lend-series $id --order ${order.id}")
-      val resting = w.cli(o, s"deposit-series $id --amount 100 --queue").head
+      val resting = w.cli(o, s"deposit-series $id --amount 100 --queue --expires-in 60").head
       // ERG falls: the loan is short of its ratio but not settled yet.
       w.at(w.now + 40, price * 2)
       w.notes(o, s"deposit-series $id --amount 100").exists(_.contains("less oracle-priced collateral")) shouldBe true
@@ -469,8 +469,12 @@ class SeriesAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers {
 
       val minted = w.cli(executor(ctx), s"mint-series ${posted.head.id}")
       val id = posted.head.id
-      named(minted, id) shouldBe StandardMetadata.series(m, w.pool(id).terms)
-      named(minted, id).head shouldBe "ZC Pooled Bond Series"
+      named(minted, id) shouldBe StandardMetadata.series(m, w.pool(id).terms, w.pool(id).slotToken)
+      // The code is the start of the slot token's id, which the pool holds: the unit's own id depends on its name.
+      val code = w.pool(id).slotToken.toString.take(6).toUpperCase
+      code should not be id.toString.take(6).toUpperCase
+      named(minted, id).head shouldBe s"ZC Pool Series: $code"
+      w.prints(lender(ctx), s"series $id") should include(s"pool code $code")
 
       val back = Units.amount(s.raw(5) * 103 / 100, m).split(" ").head
       val order = w.cli(borrower(ctx), s.order(5, back, if (s.erg) 9 else 600, maturity)).head

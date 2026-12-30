@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 14 · 27 December 2026 · After two audits: which pools a lend offer buys units from, and a longer default auction (§8.12)**
+**Revision 15 · 29 December 2026 · How long a queued deposit should rest, and where a pool's auction should open (§8.13)**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -2607,7 +2607,7 @@ kink, a 95% cap, a cutoff halfway to `M`, a 5% liquidation charge, a 1 ERG
 target with a 2% refill premium, and an
 auction that falls over 720 blocks, holds to 2,160 and then falls to nothing
 over 5,040. The client has no default for rates, the collateral floor or the
-auction prices.
+auction's floor. It opens at 105% (§8.13).
 
 **Consequences found while building**
 
@@ -2616,7 +2616,8 @@ auction prices.
    raw units in SigUSD.
 2. **Auction opening.** If it is below what the collateral is worth, the first
    buyer takes the surplus meant for the borrower. Set it well above the
-   collateral floor.
+   collateral floor. **Updated 29 December 2026:** a bond now returns the
+   surplus itself, so a lot is rarely worth over 105%. Open at 105% (§8.13).
 3. **SigUSD series spend ERG for good.** Each loan locks about 0.067 ERG at the
    default terms, and about 0.016 of it never returns. The refill replaces it.
 4. **Resting minimums.** The unit price jumps when a loan is repaid early or
@@ -2896,3 +2897,29 @@ started so late that it skips a cycle can pass the last limit. In SigUSD, up to 
 the worst terms, with every loan repaid.
 
 **Trees.** Only `UnitClaim` moved. The mint is unchanged: a depositor can read a pool's terms, and a resting offer cannot.
+
+### 8.13 Queued deposits and the auction's opening
+
+**Agreed with Kirat on 29 December 2026.** No contract changes. SigmaFi.app, the CLI and the Lithos Client have the deposit rules. The site and the
+CLI open auctions at 105% by default. The Lithos Client creates no pools.
+
+**Names.** Units are named `ZC Pool Series: 3FA2C1` (Kirat, 29 December 2026), after the start of the slot token's id. The unit's own id cannot be used:
+it is the hash of the mint request, whose R9 holds the name. [Names](ZC_STANDARD_OFFCHAIN.md#names) has the rule.
+
+**Queued deposits.** An unswept loss still counts in full (§4.8), and any batcher may fill a `PoolIntent`. One who holds units can fill deposits
+before the sweep, so that the entrant pays part of the loss. The intent's minimum does not help, since the price it is checked against looks normal.
+For example, in a pool counted at 1,000 with a hidden loss of 100, a deposit of 500 is worth about 467 after the sweep.
+
+| Rule for clients | Value |
+|---|---|
+| Post no deposit, direct or queued, while a loan has ended at a loss or cannot be read | Always on the site. The CLI and the Lithos Client allow it on request (`--allow-unswept`, `allowUnswept`) |
+| Expiry of a queued deposit | 30 blocks by default, 60 at most, and never past `K` |
+
+This narrows the window and does not close it. Only the protected order (§6.7) proves that no loan has ended. A direct deposit is bound to 8 blocks
+by its quote height. Redemptions are not affected: action 1 waits for the last sweep, and action 2 names its owner's price.
+
+**Opening price.** 105% of the repayment suits the default rules. An early split gives the series at most 105% at the oracle's price, and at maturity
+the bond's own auction has offered the collateral down to 105% already. A higher opening mostly adds time. The cost falls on the borrower: if nobody
+watched the bond's auction, the first buyer of a lot worth more keeps the difference. 105% is also the least `UnitClaim` accepts (§8.12).
+
+**Length.** Unchanged. The hold gives rival buyers a day. After an early liquidation the series' auction is the only one there is.

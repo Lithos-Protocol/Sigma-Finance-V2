@@ -122,7 +122,7 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         val posted = w.cli(l, s.create).head
         def text(box: org.lithosprotocol.sigmafi.mutations.InputUTXO) = (4 to 6).map(r => StandardMetadata.text(bytesReg(box, r).get))
         text(posted) shouldBe Seq("ZC Pooled Bond Series Slot", s"""{"zcs":1,"type":"series slot","market":"$m","renews":9000,"note":"Verify on chain."}""", "0")
-        text(w.cli(executor(ctx), s"mint-series ${posted.id}").head) shouldBe Seq("ZC Pooled Bond Series",
+        text(w.cli(executor(ctx), s"mint-series ${posted.id}").head) shouldBe Seq(s"ZC Pool Series: ${posted.tokens.head.id.toString.take(6).toUpperCase}",
           s"""{"zcs":1,"type":"series unit","market":"$m","renews":9000,"note":"Verify on chain."}""", if (s.erg) "9" else "8")
         val id = posted.id
         val t = w.pool(id).terms
@@ -132,9 +132,14 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
         // A resting deposit never outlives the cutoff it was made for.
         w.no(o, s"deposit-series $id --amount ${s.money(1)} --queue --expires-in 4501") should include("must expire by the deposit cutoff")
         w.no(o, s"deposit-series $id --amount ${s.money(1)} --protected --expires-in 4501") should include("must expire by the deposit cutoff")
-        w.cli(o, s"deposit-series $id --amount ${s.money(1)} --queue --expires-in 4500")
+        // Any batcher may fill it before a loss is swept, so it rests an hour, and two at most. A protected one may wait.
+        def expiries: Set[Long] = w.as(o).seriesIntents().filter(_.lpId == id).map(_.expiry).toSet
+        w.no(o, s"deposit-series $id --amount ${s.money(1)} --queue --expires-in 61") should include("may rest at most 60 blocks")
+        w.cli(o, s"deposit-series $id --amount ${s.money(1)} --queue --expires-in 60")
         w.cli(o, s"deposit-series $id --amount ${s.money(1)} --queue")
-        w.as(o).seriesIntents().filter(_.lpId == id).map(_.expiry).toSet shouldBe Set(t.cutoff)
+        expiries shouldBe Set(w.now + 60L, w.now + 30L)
+        w.cli(o, s"deposit-series $id --amount ${s.money(1)} --protected")
+        w.as(o).protectedOrders().filter(_.lpId == id).map(_.expiry) shouldBe Seq(t.cutoff)
       }
       val s = Scene(Market.Erg)
       w.prints(o, s"series ${open(w, s)}") should not include "renews"

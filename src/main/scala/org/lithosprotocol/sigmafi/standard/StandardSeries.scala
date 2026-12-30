@@ -253,9 +253,10 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       Token(wallet.id, Long.MaxValue) +: m.token.map(Token(_, seed)).toSeq,
       StandardMetadata.seriesSlot(m, terms).map(utf8Value) ++ Seq(bytesValue(hashOf(myTree) ++ standardRules(m).bytes),
         longsValue(Seq(mintFee, if (m.token.isEmpty) 0L else ergReserve) ++ terms.values: _*),
-        textsValue(StandardMetadata.series(m, terms): _*)))
+        textsValue(StandardMetadata.series(m, terms, wallet.id): _*)))
     prepare(s"Create $m series", plan(Seq(wallet), Seq(request), minted = Some(wallet.id)),
-      Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet") ++
+      Seq(s"seed: ${Units.amount(seed, m)}, for ${formatUnits(seed * unitsPerRaw(m), m)} units, delivered to this wallet",
+        s"wallets will show its units as ${StandardMetadata.seriesName(wallet.id)}") ++
         m.token.map(_ => s"ERG for loans' boxes, reserves and fees: ${Fmt.erg(ergReserve)}, part of what the units claim").toSeq ++
         describeTerms(m, terms) ++ terms.unsoldToOffers.map(why => s"WARNING: no lend offer will buy units of this series: $why").toSeq ++
         Seq(s"any batcher mints it for its ${Fmt.erg(mintFee)} fee; output 0 is the request (`mint-series`, `cancel-series`)",
@@ -286,6 +287,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
       s"after a default: the collateral is auctioned from ${Units.percent(t.openingBps)} of the repayment to ${Units.percent(t.floorBps)} over " +
         s"${t.fall} blocks, holds to ${t.expiry}, then falls to nothing over ${t.fallback}; the borrower gets back what is over " +
         s"the repayment, a ${Units.percent(t.liquidationChargeBps)} charge and the ${Fmt.erg(t.reserve)} liquidation reserve") ++
+      (if (t.openingBps >= 10000L + t.liquidationChargeBps) Nil
+       else Seq(s"NOTE: the auction opens at ${Units.percent(t.openingBps)}, under the ${Units.percent(10000L + t.liquidationChargeBps)} a defaulted loan owes the " +
+         "series, so it can recover less than that even when the collateral is worth more")) ++
       (if (t.floorBps <= 10000L + StandardProtocol.ChargeBps) Nil
        else Seq(s"NOTE: a bond keeps at most ${Units.percent(10000L + StandardProtocol.ChargeBps)} of the repayment for the series when it can, so a lot is rarely " +
          s"worth the ${Units.percent(t.floorBps)} floor: expect it to wait for the fallback")) ++
@@ -640,6 +644,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val p = seriesPool(seriesId)
     checkDeposit(p, amount)
     checkDepositExpiry(p, expiry)
+    if (expiry > height.toLong + MaxQueuedDepositBlocks) fail(s"a deposit left for any batcher may rest at most $MaxQueuedDepositBlocks blocks, " +
+      "since one of them may fill it before a loss is swept, at a price that still counts the loan in full")
     val notes = depositWarnings(p, allowUnswept)
     val least = minimum.getOrElse(restingMinimum(p, amount, expiry))
     val units = p.unitsFor(amount, height.toLong).getOrElse(0L)
