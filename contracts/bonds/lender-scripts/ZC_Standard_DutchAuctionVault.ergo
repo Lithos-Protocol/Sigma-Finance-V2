@@ -43,7 +43,8 @@
     //   token currency: every token that is not the currency, and all nanoERG above 1000000.
     // THE PRICE of the whole lot starts at what C is short of the opening, M = repayment * opening / 10000 - C.
     // It halves every R7(3) blocks, in a straight line inside each, down to M * floor / opening, and stays there: at t
-    // blocks, with k = t / R7(3) and r = t % R7(3), it is M * (2 * R7(3) - r) / (2 * R7(3)) / 2^k. So currency
+    // blocks, with k = t / R7(3) and r = t % R7(3), it is M * (2 * R7(3) - r) / (2 * R7(3)) / 2^k. After 40
+    // halvings it stays where it is, if it is not at the floor by then. So currency
     // already held counts towards the opening, and the rest keeps its share of the floor however much is held.
     // BUYING A PART: x billionths of the original lot cost x / 10^9 of that price, rounded up. Of each thing in
     // the lot, amount * left after / left before stays, rounded up: what cannot be divided, such as an NFT, leaves
@@ -130,7 +131,10 @@
     //   It still beats the alternative, where the final claimant takes the item from everyone.
     // - For an ERG currency, the vault's own box minimum and any pull fee left in it count as
     //   currency held. A puller may add nanoERG to lift the vault over the floor target and turn a
-    //   state 1 auction into an excess auction; that only gives holders more of the currency.
+    //   state 1 auction into an excess auction. In any currency a buyer in the bond's own sale can do the same, by paying
+    //   more than it asks. Holders then have the floor in cash, which is all it promises, but the rest of the lot no
+    //   longer keeps its own share of the floor: its price goes on halving until the expiry. That only pays whoever does it when
+    //   nobody else buys until then.
     // - For a token currency (e.g. SigUSD), whoever liquidates may add ERG to the settlement and lift it over
     //   10000000 nanoERG, which opens an auction with the Dutch threshold. That ERG is the holders', and the
     //   wait is the one any other lot has.

@@ -45,11 +45,14 @@
     // empty, default, let no one but themselves buy and take the collateral back for nothing:
     // - least reserve R5(4), collateral floor R5(5) and oracle age R5(8) at least the offer's own, as for a bond it buys;
     // - an oracle age of at most 720 blocks, a day, since it is also the oldest price the pool itself lends on;
-    // - an auction that opens at 110% of the repayment or more, R5(16), where the loan's own sale stopped, takes 60 blocks or more to
+    // - an auction that opens at exactly 110% of the repayment, R5(16), where the loan's own sale stopped, takes 60 blocks or more to
     //   halve, R5(18), does not go under 80%, R5(17), before block 90 or later, R5(19), and takes at least 90 more to
     //   reach nothing, R5(20). The mint allows 180 blocks in all, so these are its longest times.
+    // THE OPENING HAS A MOST AS WELL AS A LEAST. The mint allows up to 100 times the repayment, and a floor as high. Nobody pays
+    // that, so such an auction keeps every other buyer out until the lot is free, which is worth as much to a thief as one that opens at
+    // nothing. The mint keeps the floor at or under the opening, so one limit holds both.
     // From then on the lot is free to anyone. Other buyers have had the loan's own sale, down to 110%, then these six hours, half of
-    // them at 80% or above. Nothing here promises there is one.
+    // them between 110% and 80%. Nothing here promises there is one.
     // A renewal changes none of these.
     // A holder who misses a renewing pool's window stays for a cycle, R5(27), so the maturity after the next one must also fit
     // the offer's longest term. For a pool that ends, R5(27) is 0 and the offer has checked that. LIMIT: a renewal started so late that it skips a cycle can pass it.
@@ -101,7 +104,7 @@
     val sound =
         poolTerms(4) >= terms(4) && poolTerms(5) >= terms(5) && poolTerms(8) >= terms(8) &&
         poolTerms(8) <= 720L &&
-        poolTerms(16) >= 11000L && poolTerms(17) >= 8000L && poolTerms(18) >= 60L && poolTerms(19) >= 90L &&
+        poolTerms(16) == 11000L && poolTerms(17) >= 8000L && poolTerms(18) >= 60L && poolTerms(19) >= 90L &&
         poolTerms(20) >= 90L &&
         poolTerms(2) + poolTerms(27) - HEIGHT.toLong <= terms(2)
 

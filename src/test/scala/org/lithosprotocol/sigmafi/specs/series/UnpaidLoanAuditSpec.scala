@@ -8,7 +8,8 @@ import org.lithosprotocol.sigmafi.standard.SalePricing
 
 /**
  * Audit of the rules for unpaid loans (30 December 2026): what a pool's creator and a pool's borrower can do.
- * These specs show what the contracts ALLOW today. A fix for a finding turns the matching one red.
+ * F1 is fixed: offers refuse such a pool, and the second spec shows what it could do to whoever buys its units all the same.
+ * F2 is what the contracts allow, and is for clients to limit.
  */
 class UnpaidLoanAuditSpec extends SeriesSuite {
   import BondSpecBase._
@@ -61,14 +62,16 @@ class UnpaidLoanAuditSpec extends SeriesSuite {
 
   // ═══ A HOSTILE CREATOR'S AUCTION ══════════════════════════════════════════
 
-  for (kind <- kinds) property(s"$kind F1: an offer buys units of a pool whose auction asks up to 100 times the loan until it is free") {
+  for (kind <- kinds) property(s"$kind F1: no offer buys units of a pool whose auction opens above 110%, or asks up to 100 times the loan until it is free") {
     withCtx { ctx =>
       val face = if (kind == ErgBond) 500000000L else 300L
       val times = Seq(0, 33, 90, 91, 135, 178, 179, 180)
       val rows = for ((name, opening, floor) <- Seq(("intended", 11000L, 8000L), ("high opening", 1000000L, 8000L), ("high floor", 1000000L, 1000000L),
         ("160% to 80%", 16000L, 8000L))) yield {
         val w = World(ctx, kind, t => plain(t).updated(16, opening).updated(17, floor))
-        withClue(s"$name: ")(offerBuys(w) shouldBe true)
+        // The mint takes them all. A person may still buy such units, and can read the terms.
+        accepts(w.runner, genesis(w).tx())
+        withClue(s"$name: ")(offerBuys(w) shouldBe name == "intended")
         val lot = inputAt(w.settled(Auction, face, 0L, w.h, defaultCollateral), ctx, 1)
         val prices = times.map(t => leastPaid(w, lot, 0L, t))
         info(f"$name%-14s " + times.zip(prices).map { case (t, p) => s"$t:${(BigDecimal(p) * 100 / face).setScale(0, BigDecimal.RoundingMode.HALF_UP)}%" }.mkString(" "))
@@ -87,7 +90,7 @@ class UnpaidLoanAuditSpec extends SeriesSuite {
     }
   }
 
-  for (kind <- kinds) property(s"$kind F1: from such a pool a borrower takes the money, defaults, and has the collateral back for nothing") {
+  for (kind <- kinds) property(s"$kind F1: why not: from such a pool a borrower takes the money, defaults, and has the collateral back for nothing") {
     withCtx { ctx =>
       val w = World(ctx, kind, t => plain(t).updated(16, 1000000L).updated(17, 1000000L))
       val pool = output(accepts(w.runner, genesis(w).tx()), 1)

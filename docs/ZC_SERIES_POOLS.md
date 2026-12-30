@@ -228,7 +228,7 @@ since the mint itself allows an auction that gives a loan's collateral away:
 | Pool term | At least |
 |---|---|
 | Liquidation reserve (4), collateral floor (5), oracle age (8) | The offer's own |
-| Auction opening (16) and floor (17) | 110% and 80% of the repayment |
+| Auction opening (16) and floor (17) | **Exactly** 110%, and 80% of the repayment. A higher opening would keep other buyers out until the lot is free |
 | Blocks for the price to halve (18) | 60 |
 | Last block of the floor (19) and fallback (20) | 90 blocks each, the longest the mint allows together |
 

@@ -26,7 +26,7 @@ markets share.
 | ZC_Series_Renew | ERG | 315 | `b8f5c5042b2f83ccef1a17ef08cf7ce6721f383076bee13302bc764866cadbce` | - |
 | ZC_Series_CurvePricing | ERG | 368 | `fdf14cf82600f03f94d56cc7b9984d0b470b7cf1c4ad3d7718ac7aedb2d4dc3e` | - |
 | ZC_Series_AuctionSettlement | ERG | 791 | `f1878ecf349303764fd53f46ce5b9e3190d9c805e5cacf2df29a3c5db07f4d13` | - |
-| ZC_Series_UnitClaim | ERG | 1617 | `242c82284c7ac1bb70285d7eaf9fff83a4c6da856841beb0583a4f37be356ef5` | - |
+| ZC_Series_UnitClaim | ERG | 1617 | `e705eae2db6ff61d50358ddd4d187a1bf015f93628475247648c73e437919e8f` | - |
 | ZC_Series_PoolMint | SigUSD | 1934 | `586783ef06a16d7a27a566b709b03a6f8722a596e2e1ec611e848ba349bacf7f` | `322277299d54700bfc2e663e7e61c3f0a687d397ab8ed30ef796fe5195ed2fc3` |
 | ZC_Series_PoolGuard | SigUSD | 859 | `f60a5f321b3f095a0c7d41e4af5f864ec8d57ff769a4ea00678f75ff03516471` | `6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa` |
 | ZC_Series_BondSlot | SigUSD | 1638 | `18acfbf7e5212419f5cf5ed8c6841d0101e40a0bc7210daea7b12c5284c022ad` | `058b743aead33e72e49c8027d11eb1ed726a1395c07a870b32ef4b0d21cf998f` |
@@ -41,4 +41,4 @@ markets share.
 | ZC_Series_Renew | SigUSD | 347 | `2064c28c1afbc180cd7762ae9fa184f050033e05845e268a8cd93f1c3fb0f561` | - |
 | ZC_Series_CurvePricing | SigUSD | 400 | `31466cb7076eb6213133074fc52d40ad4bb4b5eb340752d3c78f8896848caf7e` | - |
 | ZC_Series_AuctionSettlement | SigUSD | 823 | `f331ee1a4de901fee971d2f54dd73f60eb9dac7dd149043e02f744d79087b9ae` | - |
-| ZC_Series_UnitClaim | SigUSD | 1621 | `ee52a5c36a3c0274cf24652d220d72e300827f1ecf990a04159e164fef247842` | - |
+| ZC_Series_UnitClaim | SigUSD | 1621 | `f30f897a5c04bcc98de2375cfe8b339770787a2ddd1d0b416c689c9938a5de2f` | - |

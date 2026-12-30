@@ -85,12 +85,13 @@ case class SeriesTerms(values: Seq[Long]) {
 
   /**
    * Why no lend offer on the standard unit rule buys units of a series on these terms, or None. The pool lends on after such
-   * a purchase, so ZC_Series_UnitClaim asks for an auction in which a loan's collateral cannot be had for nothing.
+   * a purchase, so ZC_Series_UnitClaim asks for an auction in which a loan's collateral cannot be had for nothing: one that
+   * opens too high keeps every buyer out until the lot is free.
    */
   def unsoldToOffers: Option[String] =
-    if (openingBps < SeriesProtocol.ClaimOpening || floorBps < SeriesProtocol.ClaimFloor)
+    if (openingBps != SeriesProtocol.ClaimOpening || floorBps < SeriesProtocol.ClaimFloor)
       Some(s"its auction opens at ${Units.percent(openingBps)} and holds at ${Units.percent(floorBps)} of the repayment, and offers ask for " +
-        s"at least ${Units.percent(SeriesProtocol.ClaimOpening)} and ${Units.percent(SeriesProtocol.ClaimFloor)}")
+        s"exactly ${Units.percent(SeriesProtocol.ClaimOpening)} and at least ${Units.percent(SeriesProtocol.ClaimFloor)}")
     else if (fall < SalePricing.Halving)
       Some(s"its auction's price halves in $fall blocks, and offers ask for at least ${SalePricing.Halving}")
     else if (expiry < SeriesProtocol.ClaimPhase || fallback < SeriesProtocol.ClaimPhase)

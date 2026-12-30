@@ -592,6 +592,6 @@ No contract changed. Three suites from the audit:
 |---|---|
 | `SaleFuzzAuditSpec` | The three contracts that sell in parts and both liquidation expressions, against models written from their comments. Random lots and bonds, a transaction that just satisfies the model, and up to two changes to it: the script and the model must agree. No expected price comes from `SalePricing`. `AUDIT_FUZZ=20000` runs that many cases for each contract and market |
 | `RepaymentAuditSpec` | A repayment with 20 kinds of junk from R6 on, through every contract that collects one. Finding F3 |
-| `UnpaidLoanAuditSpec` | Findings F1 and F2: what a pool's creator and a large borrower can do. **They show what the contracts allow, so a fix turns the matching spec red** |
+| `UnpaidLoanAuditSpec` | Findings F1 and F2: what a pool's creator and a large borrower can do. F1 is fixed, and its spec now holds the refusal. F2 is for clients to limit, so its spec shows what the contracts allow |
 
 **When you give a contract the limits of another's terms, try the highest value the other accepts too, not only the lowest.** F1 passed every spec, since each limit was tried from below alone.

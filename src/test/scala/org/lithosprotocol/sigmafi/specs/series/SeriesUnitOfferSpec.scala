@@ -257,6 +257,17 @@ class SeriesUnitOfferSpec extends SeriesSuite {
     pool(_.updated(8, 29L), _.updated(8, 29L)) shouldBe true
     pool(_.updated(4, reserve - 1L), _.updated(4, reserve - 1L)) shouldBe true
     pool(_.updated(16, 0L).updated(17, 0L), _.updated(5, 1L).updated(8, 1L).updated(4, 1L)) shouldBe false
+
+    // The highest value the mint takes for each term, too: an auction nobody can afford protects as little as one that gives the
+    // lot away (audit of 30 December 2026, F1). The rest make a pool dear, slow or strict, and lose its holders nothing.
+    val gap = { val t = withCtx(ctx => World(ctx, kind).terms); t(2) - t(6) }
+    val refused = Seq((16, 11001L, "opening"), (16, 1000000L, "opening"), (8, 100000L, "oracle age"))
+    refused.foreach { case (i, most, name) => withClue(s"$name of $most: ")(pool(_.updated(i, most)) shouldBe false) }
+    withClue("opening and floor at 100 times the loan: ")(pool(_.updated(16, 1000000L).updated(17, 1000000L)) shouldBe false)
+    Seq((17, 11000L, "floor"), (18, 90L, "halving"), (1, gap, "shortest loan"), (3, 1000000000L, "fill fee"), (4, 1000000000L, "reserve"), (5, 1000000L, "collateral floor"),
+      (7, Long.MaxValue, "smallest loan"), (11, 1000000L, "highest rate"), (12, 10000L, "lending cap"), (13, Long.MaxValue, "smallest deposit"), (14, 1000000000L, "pull fee"),
+      (15, 1000000000L, "sweep fee"), (21, 30L, "tokens"), (23, 1000000000000L, "loan charge"), (24, 5000L, "liquidation charge"))
+      .foreach { case (i, most, name) => withClue(s"$name of $most: ")(pool(_.updated(i, most)) shouldBe true) }
   }
 
   // Whoever misses the window of a renewing pool stays for a cycle, whose length the seller chose (fresh audit, F1).

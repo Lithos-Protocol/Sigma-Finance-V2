@@ -642,7 +642,7 @@ reserve. They also set the smallest loan an offer can fund: 20 times its reserve
 The **unit rule** does that work for units. `ZC_Series_UnitClaim` checks that the pool is genuine and runs the standard rules, and buys only
 from its deposit cutoff to its maturity. It counts the pool's cash and each loan shown to be live and as well covered as a bond this offer
 would buy. Any other loan counts as nothing. The pool lends on afterwards, so its own collateral floor, oracle age and reserve must be at least the offer's,
-and its auction must open at 110%, take 60 blocks to halve and keep a floor of 80% of the repayment for 90 blocks, then take 90 to reach nothing. It may lend on prices at most 720 blocks old, and a pool that renews must fit one more
+and its auction must open at exactly 110%, take 60 blocks to halve and keep a floor of 80% of the repayment for 90 blocks, then take 90 to reach nothing. It may lend on prices at most 720 blocks old, and a pool that renews must fit one more
 cycle in the offer's longest term. Every slot of the pool must still be shown: a loan repaid and swept in the same block reads as
 live, and could otherwise stand in for a bad one while its cash counts too. [The guide](docs/ZC_SERIES_POOLS.md#selling-units-to-lend-offers)
 has the transaction.

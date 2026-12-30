@@ -2966,7 +2966,7 @@ differs from §6:
 - **In parts:** a lot can stay on sale after a purchase. The slot writes what is left (R4, in billionths) and the currency held at the pull (R5), each as 8 bytes. The rule checks each new count.
 - **Price:** what is missing to the opening, halving every term 18 blocks to its share of the floor, held until term 19, then to nothing over term 20.
 - **Limits at the mint:** terms 19 and 20 together at most 180 blocks. A cycle keeps 180 for the loan's own sale instead of 1,440, so the shortest one falls from 22 days to 15 at a window of 2,160.
-- **Offers buy units** only from pools that open at 110%, take 60 blocks to halve, hold 80% for 90 blocks and take 90 more to reach nothing.
+- **Offers buy units** only from pools that open at exactly 110%, take 60 blocks to halve, hold 80% for 90 blocks and take 90 more to reach nothing.
 - **The longest a default can hold a pool's money** is 332 blocks, 11.1 hours, if someone sends each step.
 - **Term 24,** the liquidation charge, no longer decides what a pool keeps. It is part of the least collateral a loan must have.
 

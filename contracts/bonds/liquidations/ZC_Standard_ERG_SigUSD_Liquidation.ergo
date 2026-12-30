@@ -35,7 +35,8 @@
     // away from $1, and a lender paid in collateral at the oracle's price would bear that.
     //
     // THE START PRICE of an early sale is 1.2 times the ratio, at most 60000: the collateral has just fallen under the
-    //   ratio, so it cannot be worth much more, and the rest covers SigUSD up to 20% over $1. When the collateral holds a
+    //   ratio, so it cannot be worth much more. The rest covers SigUSD away from $1: up to 20% over it for an ERG loan backed by
+    //   SigUSD, and down to $0.83 for a SigUSD loan. When the collateral holds a
     //   token the oracle cannot price, that reasoning fails, and the sale starts at 30000 at least.
     //
     // THE THREE PATHS are those of ZC_Standard_AuctionLiquidation, described there, before maturity as after it: SPLIT when
