@@ -256,9 +256,11 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (loan.collateralErg < MinBox) fail("the collateral must hold at least 0.001 ERG")
     if (loan.expiryFee < MinBatchingFee) fail(s"the expiry fee must be at least ${Fmt.erg(MinBatchingFee)}")
     if (repeatsToken(loan.collateralTokens)) fail("list each collateral token once")
-    if (loan.collateralTokens.size > MaxCollateralTokens)
-      fail(s"at most $MaxCollateralTokens distinct collateral tokens are supported (so a liquidated bond fits " +
-        "inside a Dutch/Selective share vault on pull under Ergo's 4,096-byte box limit)")
+    val most = maxOrderTokens(m, loan.collateralTokens)
+    if (loan.collateralTokens.size > most)
+      fail(s"at most $most distinct collateral tokens are supported" + (if (most == MaxCollateralTokens) " (so a liquidated bond fits " +
+        "inside a Dutch/Selective share vault on pull under Ergo's 4,096-byte box limit)"
+        else s" here: a bond takes $MaxCollateralTokens, and one place stays free so that you can add $m to it later"))
     if (loan.expiry <= height.toLong + 1L) fail(s"the order's expiry ${loan.expiry} is not above the current height $height")
     if (myTree.bytes.length > protocol.longestBorrower(m)) fail(longScript(myTree.bytes.length, m))
     val (maturityTerm, mode) = loan.schedule match {
@@ -759,6 +761,9 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       if (!bond.market.token.contains(t.id))
         fail(s"the bond does not hold ${t.id}: it only takes more of its own tokens, or its repayment token")
     }
+    if (bond.collateral.size + appended.size > MaxCollateralTokens)
+      fail(s"the bond already holds ${bond.collateral.size} collateral tokens, and no lend offer takes one with over $MaxCollateralTokens: add ERG, or " +
+        "more of a token it holds")
     val grown = bond.box.tokens.map(t => addTokens.find(_.id == t.id).fold(t)(a => Token(t.id, addAmount(t.amount, a.amount))))
     val successor = UTXO(bond.box.contract, addAmount(bond.box.value, addErg), grown ++ appended,
       bond.box.registers, Some(height))

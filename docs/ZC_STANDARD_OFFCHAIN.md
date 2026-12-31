@@ -580,7 +580,10 @@ A batcher following this profile:
   boxBytes * 360)`) for large continuations/vaults, reject `LendOffer` creations whose post-fill
   continuation (with the 32-byte `R6` suffix) would exceed Ergo's 4,096-byte box limit, and cap
   standard bonds at 30 distinct collateral tokens (enforced on chain by both order contracts and the collateral policy) so liquidated proceeds always fit inside
-  `DutchAuctionVault` (~2.4 KB ErgoTree) on `PULL`.
+  `DutchAuctionVault` (~2.4 KB ErgoTree) on `PULL`. The borrower of a token loan may later add its currency as one more
+  collateral token. That still fits the vault, but the collateral policy refuses a 31st token, so no lend offer would buy the
+  bond. Clients therefore write orders for token loans with at most 29 tokens unless the currency is one of them, and never
+  add a 31st.
 - **Wraps.** A capability token (one whose presence among inputs grants authority elsewhere, such as a
   LithosDex position's owner NFT) never goes raw into an order, bond, ask or lot: its receipt does.
   Receipts are named `SigmaFi Wrap Receipt` with decimals 0 and a description

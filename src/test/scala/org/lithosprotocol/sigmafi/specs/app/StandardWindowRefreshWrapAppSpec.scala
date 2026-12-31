@@ -313,6 +313,20 @@ class StandardWindowRefreshWrapAppSpec extends AnyPropSpec with StandardSpecSupp
 
       // createOrder refuses > 30 distinct collateral tokens.
       refused(w.app(b).createOrder(loan(collateral = manyTokens)(w))) should include("at most 30")
+      // A token loan keeps a place free for its own currency, unless it holds some already.
+      val sigUsd = Token(SigUsd, 100L)
+      def tokenLoan(collateral: Seq[Token]) = loan(Market.SigUsd, 1000L, 1100L, collateral = collateral)(w)
+      w.fund(b, erg("1"), sigUsd)
+      refused(w.app(b).createOrder(tokenLoan(manyTokens.take(30)))) should include("at most 29")
+      refused(w.app(b).createOrder(tokenLoan(sigUsd +: manyTokens.take(30)))) should include("at most 30")
+      w.app(b).createOrder(tokenLoan(manyTokens.take(29)))
+      w.app(b).createOrder(tokenLoan(sigUsd +: manyTokens.take(29)))
+      w.app(b).createOrder(loan(collateral = manyTokens.take(30))(w))
+      // A bond at 30, made by another tool, takes more of what it holds but not a 31st token.
+      val full = w.bond(Market.SigUsd, ErgoId.create("b7" * 32), erg("3"), manyTokens.take(30).map(t => Token(t.id, 5L)), 700L,
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 70, principal = 600L)
+      refused(w.app(b).recollateralize(full.id.toString, 0L, Seq(sigUsd))) should include("already holds 30 collateral tokens")
+      w.app(b).recollateralize(full.id.toString, 0L, Seq(Token(manyTokens.head.id, 5L)))
 
       // createOffer refuses custom share metadata whose post-fill continuation (+32 B R6) exceeds 4,096 bytes.
       val bigDesc = "x" * 1800

@@ -848,6 +848,13 @@ object StandardProtocol {
   val MaxCollateralTokens: Int = 30
 
   /**
+   * The most collateral tokens an order this client writes may list. The borrower of a token loan may add its currency as
+   * collateral later, so an order that does not hold it leaves it a place: over the cap no lend offer takes the bond.
+   */
+  def maxOrderTokens(m: Market, collateral: Seq[Token]): Int =
+    if (m.token.exists(id => !collateral.exists(_.id == id))) MaxCollateralTokens - 1 else MaxCollateralTokens
+
+  /**
    * Whether a token is listed twice. Ergo allows such a box and this client's SDK cannot sign for one, so a loan on that
    * collateral could not be liquidated. The collateral policy refuses it too.
    */
