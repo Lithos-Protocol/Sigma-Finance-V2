@@ -32,7 +32,7 @@ Repository links resolve from the `docs` directory of that branch.
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
 | Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD. ERG has run live (§8.14) | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
 | Protected Lithos order | Contract implemented and signed. Only a Lithos miner's block can fill it | §6.7–6.10, §8.7, §8.11 |
-| Client batching and auction routing | Built in Lithos Client 1.1.2, not released. §6 is the earlier proposal | §8.14, §6.1–6.6 |
+| Client batching and auction routing | Built in Lithos Client 1.1.2. §6 is the earlier proposal | §8.14, §6.1–6.6 |
 | Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
 | 30-block cycle on ordinary Ergo blocks | Deferred research, isolated live-position check signed | §6.11–6.13, §8.4 |
 
@@ -2314,7 +2314,7 @@ asset lists, metadata, scripts and transaction combinations.
 
 **Product 1.** Items 1, 2 and 5 are done offline in §8.7 and §8.8. In item 3 the bounds
 and early redemption are done. §8.7 shows how to choose a curve for average
-pricing, and each creator picks their own. An ERG series ran live on earlier contracts (§8.7).
+pricing, and each creator picks their own. ERG series have run live (§8.14).
 Left: a live run with loans on the current contracts, in ERG and SigUSD (§8.14), and item 4 on a node. No integrated market, hard recovery cap or
 periodic cycle is needed for this release.
 
@@ -2815,13 +2815,13 @@ resort opens and ends. `SeriesAppSpec` covers the client's refusals and its use 
 the last resort. The protected order, the live plan and the pins pass on the new
 layout.
 
-**Next.** Repeat the live test on the current contracts, with `--sigusd` (§8.14). It exercises
+**The live test** (§8.14) exercises
 the default rules only. The experimental rules need their own review before
 anyone uses them.
 
 ### 8.9 Renewal, early closing and shorter auctions
 
-**Implemented on 27 December 2026.** Closing early has run live since. A renewal is tested offline only. This section replaces what §8.7 and §8.8 say about the
+**Implemented on 27 December 2026.** Closing early has run live since, and the live test covers a renewal with `--renew`. This section replaces what §8.7 and §8.8 say about the
 number of terms and the auction limits. [The guide](ZC_SERIES_POOLS.md#series-that-renew) has the rules for clients.
 
 | Item | Now |
@@ -2847,7 +2847,7 @@ batcher takes the extra step.
 
 ### 8.10 Lend offers that buy units
 
-**Implemented on 27 December 2026, tested offline only.** Units sell to lend offers through ordinary asks, from the deposit cutoff to
+**Implemented on 27 December 2026.** Track O of the live test covers it. Units sell to lend offers through ordinary asks, from the deposit cutoff to
 maturity. [The guide](ZC_SERIES_POOLS.md#selling-units-to-lend-offers) has the transaction and its limits.
 
 | Item | Now |
@@ -2881,7 +2881,7 @@ Only the two `ZC_Series_LithosOrder` trees changed. Nothing pins them.
 
 ### 8.12 Which pools a lend offer buys units from
 
-**Implemented on 27 December 2026, tested offline only,** after two internal audits. A pool lends on after its units are sold, on terms its creator
+**Implemented on 27 December 2026,** after two internal audits. A pool lends on after its units are sold, on terms its creator
 chose, and the mint accepts terms that give a loan's collateral away. The first `UnitClaim` did not look at them. One person could
 sell units to offers, borrow the pool empty, default, and buy the collateral back for nothing.
 
@@ -2940,11 +2940,10 @@ watched the bond's auction, the first buyer of a lot worth more keeps the differ
 | Repayment and sweep | Two loans |
 | A default | One. The client started the sale, a purchase of part of the collateral ended it, the borrower got the rest back, and the client pulled and swept the loan |
 | Closing | Both pools, by the holder of every unit |
-| Direct deposits, resting redemptions, bonds bought from an ask, a series' own auction | Not yet. Each ran in December on earlier versions |
-| Renewal, refills, units sold to a lend offer | Never run, on any version |
-| Anything in SigUSD | Never run, on any version |
 
-`sbt "livetest-series --sigusd"` covers all but renewal, which `--renew` adds. A protected fill, a refresh and an early oracle liquidation stay offline only.
+**The live test covers the rest.** `sbt "livetest-series --sigusd"` has direct deposits, resting redemptions, a bond bought from an ask, a series' own
+auction, units sold to a lend offer, and SigUSD series with a refill and an early sale. `--renew` adds a renewal. Two things stay offline only: a protected fill, which needs a Lithos miner's
+block, and a refresh, which needs a two-year-old box.
 
 **The Lithos Client.** Version 1.1.2 reads, checks and works these pools: mints, loans, pulls, sweeps, lots, resting orders, renewals, refills, refreshes and refunds. Where it
 differs from §6:

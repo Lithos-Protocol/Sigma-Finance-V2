@@ -3,8 +3,8 @@
 Updated 2026-11-16. Pricing is **fixed** or **yield**, nothing else: NAV (accrued-value) pricing and
 price margins were removed on that date. A yield can move in a straight line between two points in
 time, so an order or ask can rise or fall without updates, and a lend offer bids a yield **curve**
-across maturities. The interpreter and client specs validate these paths offline; none of the new
-paths has been broadcast or tested against a live node. Current trees, hashes and addresses are
+across maturities. The interpreter and client specs validate these paths offline, and
+[the live test](../README.MD#live-test) runs them on mainnet ([coverage](#live-test-coverage)). Current trees, hashes and addresses are
 generated in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md).
 
 ## Contracts and policies
@@ -315,5 +315,4 @@ so a holder paid collateral in kind can turn it back into the repayment asset. S
 The live loans last tens to hundreds of blocks, so yields that leave room for batcher fees are in the
 thousands of percent. Confirmation checks compare actual principal payments with the bond records,
 preserve checks of non-price terms, and verify each ask's committed yield points. `LivePricingSpec`
-executes the actual plan commands offline; the updated plan still needs a user-run node session for
-live evidence.
+executes the actual plan commands offline, and `sbt livetest` runs them on mainnet.

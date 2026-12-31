@@ -8,8 +8,8 @@ Sigma Finance V2 is an open standard for decentralized P2P contracts on Ergo.
 with a tradeable bond asset, pluggable liquidation, fractional shares with a Selective or Dutch auction
 for liquidated collateral, a lot auction for selling collateral paid in kind, an exchange where a
 lender's yield-curve bid buys new and existing bonds, window orders whose lender picks the maturity,
-custody wraps for capability tokens, and a paid refresh against storage rent. It is not released:
-outside reviews are done, and the pinned contracts are frozen once the [live tests](#live-test) have passed on them. Every
+custody wraps for capability tokens, and a paid refresh against storage rent. The contracts are pinned at
+commit `1d42206`, after outside reviews, and SigmaFi.app and Lithos Client 1.1.2 use the same pins. Every
 contract has offline specs, and the CLI below builds all of it: the bond lifecycle, Selective and Dutch
 shares, asks, lots, lend offers, wraps and refreshes, plus a batch scan for the work that pays whoever
 runs it. [docs/ZC_STANDARD_OFFCHAIN.md](./docs/ZC_STANDARD_OFFCHAIN.md) sets the off-chain rules
@@ -49,9 +49,9 @@ A series is a shared fund that lends at one maturity at a time, and can renew. L
 the pool fills standard orders and buys bonds from asks, and holders share what comes back.
 [The guide](./docs/ZC_SERIES_POOLS.md) covers the `ZC_Series_*` contracts, prices, commands and limits, and
 [the reference](./docs/ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The CLI operates them, and
-[a live test](#series-pool-live-test) walks through them. On the current contracts, ERG series ran live
-on 31 December 2026, from mint to close, with loans that were repaid and one that defaulted. Renewal and SigUSD series are
-tested offline only.
+[a live test](#series-pool-live-test) walks through them: ERG series, SigUSD ones with `--sigusd`, and a renewal with
+`--renew`. ERG series have also run on mainnet through SigmaFi.app and the Lithos Client, from mint to close, with loans that
+were repaid and one that defaulted.
 
 Each series has its own rate curve, set by `create-series --rates`. A loan pays the average of the curve over the part
 of the pool it uses, so `4:10:50` earns about 7% with 80% lent, not 10%. See

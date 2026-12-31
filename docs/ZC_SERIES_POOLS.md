@@ -4,10 +4,10 @@ A series is a closed fund with one currency and one maturity at a time. It ends 
 ZC Standard orders (or buys live bonds from asks), and holders share what comes back. Its units are fungible and
 transferable.
 
-These are the production candidates for Product 1 of [the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD). ERG series
-ran from mint to close on mainnet on 23 and 25 December 2026. On the current contracts they did so again on 31 December, with resting deposits,
-loans that were repaid, and a default that was sold, pulled and swept. Renewal and SigUSD series are tested
-offline only. Outside reviews are done, and the pins are frozen once the live tests have passed on them. Every tree and hash is in
+These contracts are Product 1 of [the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD), pinned at commit `1d42206` after outside
+reviews. ERG series have run on mainnet from mint to close, last on 31 December 2026 on these pins, with resting deposits,
+loans that were repaid, and a default that was sold, pulled and swept. [The live test](../README.MD#series-pool-live-test) covers ERG
+series, SigUSD ones with `--sigusd`, and a renewal with `--renew`. Every tree and hash is in
 [the reference](ZC_SERIES_POOLS_REFERENCE.md); test coverage is in [TESTING.md](../TESTING.md#series-pools).
 
 ## Contracts

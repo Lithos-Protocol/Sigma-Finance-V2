@@ -6,8 +6,7 @@ shows bonds and shares. This document is that off-chain part of the ZC Standard,
 `zcs1`. [SigmaBonds.MD](../SigmaBonds.MD) describes the contracts.
 
 Status: **draft**. The CLI follows all of it, specced offline in `StandardOffchainSpec`. The rules for unpaid
-loans are those of 30 December 2026. **One default has run on mainnet under them,** in an ERG series on the 31st. All three
-live tests are to be run again. A paid refresh needs a two-year-old
+loans are those of 30 December 2026. The [live tests](../README.MD#live-test) run them on mainnet. A paid refresh needs a two-year-old
 box, so it is verified offline only. See "Open items" at the end.
 
 Four principles:

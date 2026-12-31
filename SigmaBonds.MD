@@ -8,7 +8,7 @@ and shares at a fixed price or a moving yield, a lot auction for selling collate
 a lend offer that buys on a yield curve, window orders whose lender picks the maturity, custody wraps
 for capability tokens, and a paid refresh that keeps long-held boxes ahead of storage rent.
 
-Status: the set is **not released**. Outside reviews are done, and its pins are frozen once the live tests have passed on them. Test loans have run on mainnet
+Status: the set is pinned at commit `1d42206`, after outside reviews. SigmaFi.app and Lithos Client 1.1.2 use the same pins. Loans have run on mainnet
 (see "Limits and assumptions"). Every contract has offline specs (see [TESTING.md](./TESTING.md)),
 and its compiled trees are pinned in [docs/ZC_STANDARD_REFERENCE.md](./docs/ZC_STANDARD_REFERENCE.md).
 The CLI builds every contract from those pinned trees: the bond lifecycle (orders, fills, repayment
@@ -823,12 +823,10 @@ A token with few or no decimals rounds coarsely. The debt after a default is rou
   if someone sends it within two years of its opening; a box at its floor is renewed for nothing.
 - A capability token put raw into an order, bond or ask lends its authority to whoever spends that box;
   wrap it first. Clients cannot yet tell a LithosDex owner NFT from any other token by themselves.
-- **Live runs.** On the current contracts, ERG orders, bonds and vaults ran inside series on 31 December 2026: loans filled and repaid,
-  and a default whose collateral was bought in part, with the rest returned to the borrower. The LIT market passed its live test on 27 December,
-  before the rules for unpaid loans changed: orders, resale, Selective and Dutch shares, and defaults that were sold, split or left unsold.
-  The full ERG test, `sbt livetest`, last ran in November 2026. Both are to be repeated. The ERG test covers
-  lend offers, priced asks, lots, wraps, extinguishing and an early oracle liquidation. A paid refresh needs a two-year-old box, so it is
-  checked offline only.
+- **Live runs.** Three [live tests](README.MD#live-test) run the contracts on mainnet. The ERG one covers the bond lifecycle, lend offers,
+  priced asks, shares, lots, wraps, extinguishing and an early oracle liquidation. The others cover series, and a market without a price
+  oracle in LIT. Apart from them, series filled ERG orders on 31 December 2026: two loans were repaid, and one defaulted. Its collateral was bought in part, and the
+  rest went back to the borrower. A paid refresh needs a two-year-old box, so it is checked offline only.
 
 ### Extension and composition rules for Extinguish
 
