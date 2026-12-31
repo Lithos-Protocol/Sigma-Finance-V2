@@ -490,6 +490,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     val quote = height.toLong + QuoteAhead
     val units = p.unitsFor(amount, quote).getOrElse(fail("the series has no value left to buy into"))
     if (units < 1L) fail("the deposit is too small to buy a unit")
+    if (p.depositRoundingLoss(amount, quote))
+      fail("this deposit would lose more than 1% to unit rounding because the series has too few units left per unit of value")
     if (p.supply > MaxUnits - units) fail("the series is full")
     val erg = p.ergFor(units)
     val next = nextPool(p, p.box.value + (if (p.erg) amount else erg), p.cash + amount, p.reserveUnits - units, p.state)
@@ -602,6 +604,7 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     else if (!p.empty) Some(s"${p.count} loan(s) are not swept yet: the window opens once each is settled and swept")
     else if (now < t.windowEnd) Some(s"the withdrawal window is open until height ${t.windowEnd}")
     else if (p.cash < t.minLoan) Some(s"the series holds only ${Units.amount(p.cash, p.market)}, under its smallest loan, so it does not renew: its holders redeem")
+    else if (p.supply < minRenewalUnits(p.market)) Some(s"the series has only ${formatUnits(p.supply, p.market)} units left, under the ${formatUnits(minRenewalUnits(p.market), p.market)} minimum to renew, so it does not renew: its holders redeem")
     else None
   }
 
@@ -651,6 +654,9 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     if (expiry > height.toLong + MaxQueuedDepositBlocks) fail(s"a deposit left for any batcher may rest at most $MaxQueuedDepositBlocks blocks, " +
       "since one of them may fill it before a loss is swept, at a price that still counts the loan in full")
     val notes = depositWarnings(p, allowUnswept)
+    val last = math.min(expiry, p.terms.cutoff)
+    if (p.depositRoundingLoss(amount, last))
+      fail("this deposit would lose more than 1% to unit rounding because the series has too few units left per unit of value")
     val least = minimum.getOrElse(restingMinimum(p, amount, expiry))
     val units = p.unitsFor(amount, height.toLong).getOrElse(0L)
     postIntent(p, 0L, if (p.erg) Nil else p.market.token.map(Token(_, amount)).toSeq,
@@ -788,6 +794,8 @@ trait StandardSeries extends AppBase { self: StandardApp =>
     if (fee < StandardProtocol.MinBatchingFee || refundFee < StandardProtocol.MinBatchingFee || refundFee > fee)
       fail(s"the fees must be at least ${Fmt.erg(StandardProtocol.MinBatchingFee)}, and the refund fee at most the fill fee")
     if (expiry <= height.toLong + 1L) fail(s"the expiry $expiry is not above the current height $height")
+    if (p.depositRoundingLoss(amount, math.min(expiry, p.terms.cutoff)))
+      fail("this deposit would lose more than 1% to unit rounding because the series has too few units left per unit of value")
     val units = p.unitsFor(amount, height.toLong).getOrElse(0L)
     val least = minimum.getOrElse(restingMinimum(p, amount, expiry))
     val nano = addAmount(addAmount(if (p.erg) amount else ergAllowance(p, units), fee), MinBox)

@@ -52,7 +52,7 @@
     val rate = if (erg) 1L else oracles(0).R4[Long].get
     val quoted = if (erg) true else {
         val created = oracles(0).creationInfo._1
-        oracles.size == 1 && rate > 0L && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8)
+        oracles.size == 1 && rate > 0L && oracles(0).R5[Int].get >= 0 && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8)
     }
     val up = if (erg) 1L.toBigInt else (100L * (10000L + terms(26))).toBigInt
     val down = if (erg) 1L.toBigInt else rate.toBigInt * 10000L.toBigInt

@@ -103,6 +103,25 @@ class SecondReviewAppSpec extends AnyPropSpec with SeriesAppSupport {
     }
   }
 
+  property("an order with over 30 collateral tokens is refused on fill-order and skipped by batch, and negative oracle epochs are ignored (SF-05, SF-06)") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val order = w.cli(borrower(ctx), orderLine(w)).head
+      w.chain.unspent.remove(order.id.toString)
+      val many = (1 to 31).map(i => Token(ErgoId.create(f"$i%02x" * 32), 10L))
+      val bad = w.seedFrom(borrower(ctx), order.toUTXO.setTokens(many: _*))
+      w.no(lender(ctx), s"fill-order ${bad.id}") should include("over the 30")
+      w.works shouldBe empty
+
+      // Negative oracle epoch is rejected by protocol.asOracle; epoch 0 is accepted.
+      val liveOracle = w.as(lender(ctx)).oracle().get
+      val negEpoch = liveOracle.box.toUTXO.withRegNum(5, ErgoValue.of(-1))
+      val zeroEpoch = liveOracle.box.toUTXO.withRegNum(5, ErgoValue.of(0))
+      protocol.asOracle(Seq(negEpoch.toDummyInput(ctx))) shouldBe None
+      protocol.asOracle(Seq(zeroEpoch.toDummyInput(ctx))).map(_.epoch) shouldBe Some(0)
+    }
+  }
+
   property("an order whose borrower's script is longer than the bond's is not filled, and neither an offer nor a series waits on it") {
     withCtx { ctx =>
       val limit = protocol.longestBorrower(Market.Erg)

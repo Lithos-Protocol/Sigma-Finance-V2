@@ -61,8 +61,10 @@
     // Exactly 3 units are minted: 2 locked in the bond, 1 circulating.
     // OUTPUTS(0): the circulating unit at tokens(0), at any lender-chosen script (a wallet, a lend
     //   offer, ZC_Standard_FractionalMint...). R4/R5: EIP-4 name/description; R6: UTF-8 "0".
-    // OUTPUTS(1): the bond. tokens(0) = (asset, 2), then SELF.tokens unchanged. Value = collateral
-    //   nanoERG + lender fee reserve bond R9(0), funded by the lender above the collateral.
+    // OUTPUTS(1): the bond. tokens(0) = (asset, 2), then SELF.tokens unchanged (at most 30 distinct
+    //   collateral tokens, so every bond fits in share vaults and standard SDK wallets can liquidate
+    //   and repay it). Value = collateral nanoERG + lender fee reserve bond R9(0), funded by the lender
+    //   above the collateral.
     // OUTPUTS(2): principal + expiry-fee refund, at the borrower script, R4 = SELF.id. The tag
     //   prevents another input's refund, collateral return or sale payout from paying this claim.
     //   The borrower script may be no longer than the bond's own. A default returns collateral to it, and
@@ -159,6 +161,10 @@
                     bond.tokens.size > 0 &&
                     bond.tokens(0)._1 == SELF.id && bond.tokens(0)._2 == 2L &&
                     bond.tokens.slice(1, bond.tokens.size) == SELF.tokens &&
+                    SELF.tokens.size <= 30 &&
+                    SELF.tokens.forall { (t: (Coll[Byte], Long)) =>
+                        SELF.tokens.filter { (u: (Coll[Byte], Long)) => u._1 == t._1 }.size == 1
+                    } &&
                     fee >= 0L && bond.value >= collateralERG && bond.value - collateralERG >= fee &&
                     bond.value - fee >= 1000000L &&
                     bond.R4[Coll[Byte]].get == SELF.id &&

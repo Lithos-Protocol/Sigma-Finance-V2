@@ -191,6 +191,8 @@ class SeriesChecksSpec extends SeriesSuite {
       no("from the future", read(f => oracleBox(f, created = w.h + 1)), 0)
       no("another token", read(f => oracleBox(f, nft = otherBondAsset)), 0)
       no("two of the NFT", read(f => oracleBox(f, amount = 2L)), 0)
+      yes("epoch 0", read(f => oracleBox(f, epoch = 0)), 0)
+      no("a negative epoch", read(f => oracleBox(f, epoch = -1)), 0)
     }
   }
 

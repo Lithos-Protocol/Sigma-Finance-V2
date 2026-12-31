@@ -667,6 +667,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (o.expiryFee < MinBatchingFee || o.expiryFee > o.box.value - MinBox) fail("the order's expiry fee is out of bounds")
     if (repeatsToken(o.collateral)) fail("the order's collateral lists a token twice, which this client cannot sign for, so it could " +
       "not settle the loan: it does not fill the order")
+    if (o.collateral.size > MaxCollateralTokens) fail(s"the order carries ${o.collateral.size} collateral tokens, over the $MaxCollateralTokens the order contract allows")
     if (height.toLong + 1L >= o.expiry) fail(s"the order expired at height ${o.expiry}")
     if (o.onClose && o.terms(3) < 30L) fail("the order's duration is under the 30-block minimum")
     if (o.terms(6) == 0L && o.terms(3) <= height.toLong + 2L) fail(s"the order matures at ${o.terms(3)}, too close to fill")

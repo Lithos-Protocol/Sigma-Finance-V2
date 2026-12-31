@@ -664,8 +664,8 @@ class StandardProtocol(val contracts: StandardContracts = StandardPins.load) {
   def asOracle(boxes: Seq[InputUTXO]): Option[OracleState] =
     boxes.filter(_.tokens.exists(t => t.id == OracleNft && t.amount == 1L)) match {
       case Seq(b) => for {
-        price <- longReg(b, 4)
-        epoch <- intReg(b, 5)
+        price <- longReg(b, 4) if price > 0L
+        epoch <- intReg(b, 5) if epoch >= 0
       } yield OracleState(b, price, epoch, b.input.getCreationHeight)
       case _ => None
     }

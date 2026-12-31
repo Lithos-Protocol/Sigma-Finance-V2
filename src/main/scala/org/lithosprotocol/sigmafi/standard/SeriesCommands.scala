@@ -215,6 +215,7 @@ object SeriesCommands {
     val at = math.min(now, t.maturity)
     val phase = if (now >= t.maturity) (if (p.empty) "matured: every loan is swept, redeem in full" + (
         if (!t.renews) "" else if (p.cash < t.minLoan) "; it holds too little to renew"
+        else if (p.supply < SeriesProtocol.minRenewalUnits(m)) "; too few units left to renew"
         else if (t.windowEnd == 0L) "; its withdrawal window can open (renew-series)"
         else if (now < t.windowEnd) s" until ${t.windowEnd}, when its next cycle can start" else ". Its next cycle can start now (renew-series)")
       else s"matured: ${p.count} loan(s) to sweep")

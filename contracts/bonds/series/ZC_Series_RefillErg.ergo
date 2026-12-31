@@ -13,7 +13,9 @@
     // SigUSD is taken as $1 with 100 raw units per USD, as the collateral policy takes it. If it trades
     // under that by more than the premium, nobody refills for payment and only gifts remain.
     // An oracle price that lags the market costs holders at most that lag on the ERG bought, which the
-    // target bounds. Each loan repays its own share of the fees in SigUSD, so refills cannot be farmed.
+    // target bounds. Each loan repays its own execution fees in SigUSD, so those fees cannot be farmed;
+    // its liquidation reserve and slot ERG return in ERG at sweep, so with a large reserve and high
+    // premium they can temporarily reopen refill capacity while the loan is live.
     val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
     val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
     val next = OUTPUTS(getVar[Int](4).get)
@@ -32,7 +34,7 @@
             val oracle = oracles(0)
             val rate = oracle.R4[Long].get
             val created = oracle.creationInfo._1
-            oracles.size == 1 && rate > 0L && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8) &&
+            oracles.size == 1 && rate > 0L && oracle.R5[Int].get >= 0 && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8) &&
             HEIGHT.toLong < terms(2) - terms(1) && next.value - 1000000L <= terms(25) &&
             paid.toBigInt * rate.toBigInt * 10000L.toBigInt <=
                 added.toBigInt * 100L.toBigInt * (10000L + terms(26)).toBigInt

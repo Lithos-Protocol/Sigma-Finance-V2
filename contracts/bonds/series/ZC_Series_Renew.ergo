@@ -16,7 +16,8 @@
     // The mint bounds L and W: L is positive or the pool does not renew, and a slow default fits inside a cycle.
     // Redemptions stay open from maturity until the next cycle starts, and close with it. The script cannot see resting
     // redemptions: whoever starts the cycle must fill them first.
-    // A pool left with less than its smallest loan does not renew. Its holders redeem.
+    // A pool left with less than its smallest loan, or fewer circulating units than a mint allows
+    // (10^8 in ERG, 10^9 in SigUSD), does not renew. Its holders redeem.
     val next = OUTPUTS(getVar[Int](4).get)
     val terms = SELF.R5[Coll[Long]].get
     val renewed = next.R5[Coll[Long]].get
@@ -25,9 +26,13 @@
     val length = terms(27)
     val window = terms(28)
     val end = terms(29)
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
     // The guard fixes the token shape: a third token is the lending currency.
-    val cash = if (CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)) next.value - 1000000L
+    val cash = if (erg) next.value - 1000000L
         else if (next.tokens.size == 3) next.tokens(2)._2 else 0L
+    // Match ZC_Series_PoolMint's genesis precision floor at both renewal steps, so partial redemptions
+    // cannot shrink circulating supply to a handful of units before Cycle 2 deposits reopen.
+    val minSupply = if (erg) 100000000L else 1000000000L
 
     if (length <= 0L || state(0) != 0L) {
         sigmaProp(false)
@@ -43,7 +48,8 @@
         }
         sigmaProp(
             dated && next.tokens == SELF.tokens && next.R4[Coll[Long]].get == state &&
-            SELF.value - next.value <= terms(15) && cash >= terms(7)
+            SELF.value - next.value <= terms(15) && cash >= terms(7) &&
+            2000000000000001L - SELF.tokens(0)._2 >= minSupply
         )
     }
 }

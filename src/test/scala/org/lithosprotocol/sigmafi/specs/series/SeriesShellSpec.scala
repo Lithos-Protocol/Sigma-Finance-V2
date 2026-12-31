@@ -68,6 +68,8 @@ class SeriesShellSpec extends SeriesSuite {
         no("an oracle from the future", fill(w, f, oracle = oracleBox(_, created = w.h + 1)), 1)
         no("another token", fill(w, f, oracle = oracleBox(_, nft = otherBondAsset)), 1)
         no("two of the NFT", fill(w, f, oracle = oracleBox(_, amount = 2L)), 1)
+        yes("epoch 0", fill(w, f, oracle = oracleBox(_, epoch = 0)), 1)
+        no("a negative epoch", fill(w, f, oracle = oracleBox(_, epoch = -1)), 1)
       }
     }
   }

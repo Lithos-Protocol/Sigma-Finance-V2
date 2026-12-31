@@ -134,6 +134,45 @@ class SeriesRenewSpec extends SeriesSuite {
     }
   }
 
+  for (kind <- kinds) property(s"$kind renewal needs at least the mint's minimum circulating units at both steps (SF-02)") {
+    withCtx { ctx =>
+      val w = World(ctx, kind, cycling())
+      val minUnits = if (w.erg) 100000000L else 1000000000L
+      val end = maturity + window
+      val openW = World(ctx, kind, cycling(_.updated(29, end)))
+      def openTx(shares: Long) = renew(w, w.pool(shares = shares), dates(w.terms, 29 -> end), maturity)
+      def nextTx(shares: Long) = renew(openW, openW.pool(shares = shares), SeriesTerms(openW.terms).nextCycle(end).values.toVector, end.toInt)
+
+      accepts(w.runner, openTx(minUnits))
+      rejectsAtSigning(w.runner, openTx(minUnits - 1L))
+      accepts(openW.runner, nextTx(minUnits))
+      rejectsAtSigning(openW.runner, nextTx(minUnits - 1L))
+
+      // Attack reproduction: sole holder burns down to 1 raw unit while withdrawing 0 cash at maturity.
+      def burnToOne(poolIn: InputUTXO, height: Int): InputUTXO = {
+        val delta = w.supply(poolIn) - 1L
+        val after = poolIn.toUTXO.setTokens((poolIn.tokens.head + delta) +: poolIn.tokens.tail: _*)
+        val tx = buildAt(ctx, height, Seq(at(op(poolIn, w.c.depositRedeem), 4, 0),
+          funding(ctx, w.runner, 2, slack, Seq(Token(lpId, delta)))), Seq(after), w.runner.getAddress)
+        output(accepts(w.runner, tx), 0)
+      }
+      val shrunkBeforeOpen = burnToOne(w.poolIn(), maturity)
+      w.supply(shrunkBeforeOpen) shouldBe 1L
+      rejectsAtSigning(w.runner, renew(w, shrunkBeforeOpen.toUTXO, dates(w.terms, 29 -> end), maturity))
+
+      val shrunkInWindow = burnToOne(openW.poolIn(), end.toInt)
+      openW.supply(shrunkInWindow) shouldBe 1L
+      rejectsAtSigning(openW.runner, renew(openW, shrunkInWindow.toUTXO, SeriesTerms(openW.terms).nextCycle(end).values.toVector, end.toInt))
+
+      // Even after shrinking to 1 unit, the holder can still close the pool and withdraw everything.
+      val closeTx = buildAt(ctx, end.toInt, Seq(op(shrunkInWindow, openW.c.depositRedeem),
+        funding(ctx, openW.runner, 3, slack, Seq(Token(lpId, 1L)))),
+        Seq(UTXO(contractOf(openW.runner), shrunkInWindow.value, shrunkInWindow.tokens.drop(2))), openW.runner.getAddress,
+        burn = Seq(Token(lpId, issued), shrunkInWindow.tokens(1)))
+      accepts(openW.runner, closeTx)
+    }
+  }
+
   for (kind <- kinds) property(s"$kind mint: a cycle fits a slow default and at most four times the gap, and starts with no window open") {
     withCtx { ctx =>
       def mints(edit: Vector[Long] => Vector[Long]) = { val w = World(ctx, kind, edit); (w, genesis(w).tx()) }

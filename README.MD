@@ -118,7 +118,7 @@ sbt "runMain org.lithosprotocol.sigmafi.app.SigmaFiCli help"
   `--fill-ratio`, unless `--no-fill-guard`; `--auction-opening <percent>` sets the price its collateral
   is first offered at after maturity, 300% to 600% of the repayment, by default twice what the collateral is worth; `--window <min>:<max> --yield <cap> [--curve ...]`
   makes a window order, whose lender picks the maturity and pays the principal the borrower's curve
-  prices there; up to 30 distinct collateral tokens off-chain so liquidated settlements fit inside
+  prices there; up to 30 distinct collateral tokens, which the order contracts enforce, so liquidated settlements fit inside
   `DutchAuctionVault` under Ergo's 4 KB box limit),
   `cancel-order`, `repay [--from-collateral]`, `recollateralize`, `extinguish` (close a live bond at
   any height by burning all 3 bond units with the circulating unit you hold, unlocking collateral

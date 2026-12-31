@@ -15,12 +15,12 @@ class SeriesRefillSpec extends SeriesSuite {
 
   /** Sells `added` nanoERG to the pool for `paid` SigUSD. */
   private def refill(w: World, in: InputUTXO, added: Long, paid: Long, height: Int = -1, rate: Long = 500000000L,
-                     age: Int = 0, nft: org.ergoplatform.sdk.ErgoId = OracleNFT, oracles: Int = 1,
+                     epoch: Int = 1, age: Int = 0, nft: org.ergoplatform.sdk.ErgoId = OracleNFT, oracles: Int = 1,
                      edit: UTXO => UTXO = identity, extra: Seq[InputUTXO] = Nil): UnsignedTransaction = {
     val h = if (height < 0) w.h else height
     val f = w.order()
     val next = in.toUTXO.addValue(added).setTokens((Seq(in.tokens.head, in.tokens(1)) ++ w.currency(w.cash(in) - paid)): _*)
-    val data = (1 to oracles).map(i => inputAt(oracleBox(f, rate, created = h - age, nft = nft).toUTXO.setCreationHeight(h - age), w.ctx, 30 + i))
+    val data = (1 to oracles).map(i => inputAt(oracleBox(f, rate, epoch = epoch, created = h - age, nft = nft).toUTXO.setCreationHeight(h - age), w.ctx, 30 + i))
     buildAt(w.ctx, h, Seq(at(op(in, w.c.refillErg), 4, 0), funding(w.ctx, w.runner, 9, added.max(0L) + slack, w.currency((-paid).max(0L)))) ++ extra,
       Seq(edit(next)), w.runner.getAddress, dataInputs = data)
   }
@@ -65,6 +65,8 @@ class SeriesRefillSpec extends SeriesSuite {
       rejectsAtSigning(w.runner, refill(w, in, least * 5, 10L, oracles = 0))
       rejectsAtSigning(w.runner, refill(w, in, least * 5, 10L, rate = 0L))
       rejectsAtSigning(w.runner, refill(w, in, least * 5, 10L, rate = -1L))
+      accepts(w.runner, refill(w, in, least * 5, 10L, epoch = 0))
+      rejectsAtSigning(w.runner, refill(w, in, least * 5, 10L, epoch = -1))
       val last = maturity - w.terms(1).toInt
       accepts(w.runner, refill(w, in, least * 5, 10L, height = last - 1))
       rejectsAtSigning(w.runner, refill(w, in, least * 5, 10L, height = last))

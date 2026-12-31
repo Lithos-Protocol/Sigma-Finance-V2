@@ -221,4 +221,38 @@ class SeriesRenewAppSpec extends AnyPropSpec with SeriesAppSupport with Matchers
       w.pool(id).empty shouldBe true
     }
   }
+
+  for (m <- Market.withOracle) property(s"$m renew-series and batch skip a pool with fewer units than the renewal minimum, and deposits refuse >1% rounding loss (SF-02)") {
+    withCtx { ctx =>
+      val w = funded(ctx)
+      val s = renewing(Scene(m))
+      val (e, o) = (executor(ctx), other(ctx))
+      val id = open(w, s)
+      val p0 = w.pool(id)
+      // Shrink circulating supply to 1 raw unit while keeping full cash (as a zero-withdrawal burn would leave).
+      def setSupply(units: Long): Unit = {
+        val cur = w.pool(id)
+        w.chain.unspent.remove(cur.box.id.toString)
+        val toks = cur.box.tokens
+        w.seed(cur.box.toUTXO.setTokens(org.lithosprotocol.sigmafi.mutations.Token(id, Issued - units) +: toks.tail: _*))
+      }
+      // Deposit rounding guard refuses depositing into an inflated 1-unit pool (both direct and queued):
+      // 15 into 20 with 1 unit buys 0 units (too small); 30 buys 1 unit (33% rounding loss > 1%).
+      setSupply(1L)
+      w.no(o, s"deposit-series $id --amount ${s.money(15)}") should include("too small to buy a unit")
+      w.no(o, s"deposit-series $id --amount ${s.money(30)}") should include("unit rounding")
+      w.no(o, s"deposit-series $id --amount ${s.money(30)} --queue") should include("unit rounding")
+
+      // At maturity, renew-series and batch skip a pool under minRenewalUnits, and accept exactly minRenewalUnits.
+      w.at(p0.terms.maturity.toInt)
+      setSupply(minRenewalUnits(m) - 1L)
+      w.no(e, s"renew-series $id") should include("minimum to renew")
+      w.works.exists(_.startsWith("renew-series")) shouldBe false
+      w.prints(e, s"series") should include("too few units left to renew")
+
+      setSupply(minRenewalUnits(m))
+      w.works should contain(s"renew-series $id")
+      w.cli(e, s"renew-series $id")
+    }
+  }
 }

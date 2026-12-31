@@ -66,8 +66,8 @@ class SeriesUnitOfferSpec extends SeriesSuite {
     /** The most a yield of nothing pays for `units` of a claim on `repayment`. */
     def fair(repayment: Long, units: Long = supply): Long =
       (BigInt(repayment) * units / supply).toLong - (if (erg) batchingFee else 0L)
-    def oracle(height: Int, price: Long = w.rate, created: Int = -1, nft: ErgoId = OracleNFT): InputUTXO =
-      inputAt(UTXO(Contract.SIGMA_TRUE, minBox, Seq(Token(nft, 1L)), Seq(ErgoValue.of(price), ErgoValue.of(1)),
+    def oracle(height: Int, price: Long = w.rate, epoch: Int = 1, created: Int = -1, nft: ErgoId = OracleNFT): InputUTXO =
+      inputAt(UTXO(Contract.SIGMA_TRUE, minBox, Seq(Token(nft, 1L)), Seq(ErgoValue.of(price), ErgoValue.of(epoch)),
         Some(if (created < 0) height else created)), ctx, 20)
 
     /**
@@ -432,6 +432,8 @@ class SeriesUnitOfferSpec extends SeriesSuite {
       no("from the future", buy(price = oracle(now, created = now + 1)))
       no("another token", buy(price = oracle(now, nft = markerId)))
       no("a price of nothing", buy(price = oracle(now, price = 0L)))
+      yes("epoch 0", buy(price = oracle(now, epoch = 0)))
+      no("a negative epoch", buy(price = oracle(now, epoch = -1)))
       if (!w.erg) no("a price at which the loan is short", buy(price = oracle(now, price = w.rate * 100)))
     }
   }

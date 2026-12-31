@@ -173,4 +173,65 @@ class ZcSecondReviewSpec extends AnyPropSpec with VaultSaleSupport {
       Try(executor(ctx).sign(tx)).isFailure shouldBe true
     }
   }
+
+  for (kind <- kinds; priced <- Seq(false, true)) property(
+    s"$kind priced=$priced order: fills take at most 30 distinct collateral tokens, while cancel and refund stay open (SF-06)") {
+    withCtx { ctx =>
+      def make(coll: Seq[Token]): Flow = borrowedBy(flow(ctx, kind, collateral = coll), borrowerTree(ctx), priced)
+
+      val atLimit = make(tokens(30))
+      val signed30 = accepts(atLimit.holder, standardFillTx(atLimit))
+      info(s"$kind priced=$priced fill with 30 tokens: cost ${signed30.getCost}")
+
+      val overLimit = make(tokens(31))
+      scriptAllows(standardFillTx(overLimit), 0) shouldBe false
+      rejectsAtSigning(overLimit.holder, standardFillTx(overLimit))
+
+      // Duplicate collateral token IDs are rejected by the order script itself (not just SDK signing).
+      val single = make(Seq(Token(SigUSD, 120L)))
+      scriptAllows(standardFillTx(single), 0) shouldBe true
+      for (dup <- Seq(
+        Seq(Token(SigUSD, 60L), Token(SigUSD, 60L)),
+        Seq(Token(stableToken, 5L), Token(SigUSD, 120L), Token(stableToken, 5L))
+      )) {
+        val f = make(dup)
+        scriptAllows(standardFillTx(f), 0) shouldBe false
+      }
+
+      // Cancel and expiry refund stay open for orders that cannot fill (>30 or duplicate tokens).
+      val cancelOver = buildAt(ctx, overLimit.height,
+        Seq(overLimit.orderIn, funding(ctx, overLimit.owner, 2)),
+        Seq(UTXO(borrowerTree(ctx), overLimit.order.value, overLimit.order.tokens)), overLimit.owner.getAddress)
+      accepts(overLimit.owner, cancelOver)
+
+      val refundOver = buildAt(ctx, overLimit.expiry.toInt,
+        Seq(overLimit.orderIn.withCtxVar(0.toByte, ErgoValue.of(0)), funding(ctx, executor(ctx), 9)),
+        Seq(tagged(borrowerTree(ctx), overLimit.order.value - overLimit.expiryFee, overLimit.orderIn.id, overLimit.order.tokens)),
+        executor(ctx).getAddress)
+      accepts(executor(ctx), refundOver)
+
+      val dupOrder = make(Seq(Token(SigUSD, 60L), Token(SigUSD, 60L)))
+      val cancelDup = buildAt(ctx, dupOrder.height,
+        Seq(dupOrder.orderIn, funding(ctx, dupOrder.owner, 2)),
+        Seq(UTXO(borrowerTree(ctx), dupOrder.order.value, dupOrder.order.tokens)), dupOrder.owner.getAddress)
+      scriptAllows(cancelDup, 0) shouldBe true
+    }
+  }
+
+  property("non-oracle token market order: fills take at most 30 distinct collateral tokens (SF-06)") {
+    withCtx { ctx =>
+      val s = ZcStandardSpecBase.compiled(ctx)
+      val m = StdMarket.Lit
+      def make(coll: Seq[Token]): Flow = {
+        val lent = Seq(Token(m.token.get, 600L))
+        val f0 = flow(ctx, TokenBond, collateral = coll, principalAssets = lent)
+        borrowedBy(f0.copy(order = f0.order.setContract(s.loan(m).order), bond = f0.bond.setContract(s.loan(m).bond)), borrowerTree(ctx))
+      }
+      accepts(lender(ctx), standardFillTx(make(tokens(30))))
+      val over = make(tokens(31))
+      scriptAllows(standardFillTx(over), 0) shouldBe false
+      rejectsAtSigning(over.holder, standardFillTx(over))
+      scriptAllows(standardFillTx(make(Seq(Token(SigUSD, 60L), Token(SigUSD, 60L)))), 0) shouldBe false
+    }
+  }
 }

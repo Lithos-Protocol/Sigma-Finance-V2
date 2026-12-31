@@ -113,7 +113,7 @@
     val price = oracle.R4[Long].get
     val created = oracle.creationInfo._1
     val quoted = oracle.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L } &&
-        price > 0L && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8)
+        price > 0L && oracle.R5[Int].get >= 0 && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8)
 
     if (!genuine || !sound || !quoted || HEIGHT.toLong < poolTerms(6)) {
         sigmaProp(false)

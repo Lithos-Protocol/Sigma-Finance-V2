@@ -455,9 +455,9 @@ Two operational notes on `DutchAuctionVault`:
   never reached this way, and a lend offer should not ask for one.
 - **A vault still on sale** can be pulled from the block where its price is at 110%, with the sale rule in the vault's own variable 8.
 - **Collateral token count vs. 4 KB box limit:** `DutchAuctionVault`'s ErgoTree is 2,416 bytes. Pulled with 30 tokens of the largest amounts it takes 3,833
-  bytes of the 4,096, and 3,866 once a part is sold. The
-  collateral policy and `zcs1` clients cap standard bonds at 30 collateral tokens so a liquidated settlement always
-  fits on `PULL`.
+  bytes of the 4,096, and 3,866 once a part is sold. Both order contracts, the
+  collateral policy, and `zcs1` clients cap standard bonds at 30 distinct collateral tokens so a liquidated settlement always
+  fits on `PULL` and can be signed by standard SDK wallets.
 
 The vault's state is R6: 0 repaid, 1 floor auction open, 2 sold or nothing to sell, 3 paid out in
 kind, 4 excess auction open. Registers are dense, so the mint places R6 to carry R7 and R8, and pins

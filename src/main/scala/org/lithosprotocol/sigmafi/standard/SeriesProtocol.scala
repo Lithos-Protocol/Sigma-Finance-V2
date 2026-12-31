@@ -179,6 +179,12 @@ case class SeriesPool(box: InputUTXO, market: Market, state: Seq[Long], terms: S
     val v = scaledValue(height)
     if (v <= 0) None else Some(BigInt(amount) * supply * Scale / v).filter(_.isValidLong).map(_.toLong)
   }
+  /** Whether a deposit of `amount` at `height` loses more than 1% of its value to unit rounding. */
+  def depositRoundingLoss(amount: Long, height: Long): Boolean = {
+    val v = scaledValue(height)
+    if (v <= 0) true
+    else unitsFor(amount, height).forall(u => BigInt(u) * v * 100 < BigInt(amount) * supply * Scale * 99)
+  }
   /** What `units` are worth on the same line, in the lending currency. */
   def worth(units: Long, height: Long): Long = (scaledValue(height) * units / Scale / supply).toLong
 
@@ -508,6 +514,8 @@ object SeriesProtocol {
   def minimumSeed(m: Market): Long = if (m.token.isEmpty) 100000000L else 1000L
   /** Units the seed gets per raw unit of the currency, so both markets start with fine enough shares. */
   def unitsPerRaw(m: Market): Long = if (m.token.isEmpty) 1L else 1000000L
+  /** Least circulating units a renewing series needs to open a window or start its next cycle (matches PoolMint). */
+  def minRenewalUnits(m: Market): Long = minimumSeed(m) * unitsPerRaw(m)
   def unitDecimals(m: Market): Int = if (m.token.isEmpty) 9 else 8
 
   def formatUnits(n: Long, m: Market): String =

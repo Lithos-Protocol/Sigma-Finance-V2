@@ -127,7 +127,7 @@ A series minted with a cycle length keeps one unit token and runs again after ea
    `W` blocks before the new `K`, and terms 22 and 29 return to 0. The contract works the dates out, so nobody chooses them.
 
 Each step pays its sender at most the sweep fee. Units, slot tokens, rules and all other terms stay the same. A pool with less
-cash than its smallest loan does not renew, and its holders redeem.
+cash than its smallest loan, or fewer circulating units than a mint allows (10^8 in ERG, 10^9 in SigUSD), does not renew, and its holders redeem.
 
 **How long money is held.** Someone who stays is in for one more cycle. The bounds on `L` leave room for the slowest default:
 180 blocks for a loan's own sale, then the series' auction, with a day to spare. If nobody settles the loans or renews in
