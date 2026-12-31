@@ -1,0 +1,14 @@
+{
+    // EXPERIMENTAL pricing rule: every loan pays one simple yield, whatever share of the pool is lent.
+    // See ZC_Series_CurvePricing for when a pricing rule runs and what it may rely on. Both markets.
+    // Pool R5(30) = the yield in bps per 262800 blocks. Pool terms 0, 9, 10 and 11 are not read.
+    // A series without that term, or with a negative one, lends nothing.
+    val terms = SELF.R5[Coll[Long]].get
+    val slot = OUTPUTS(if (getVar[Int](2).isDefined) getVar[Int](5).get else 0)
+    val loan = slot.R8[Coll[Long]].get
+    val blocks = terms(2) - slot.creationInfo._1.toLong
+    val rate = if (terms.size > 30) terms(30) else -1L
+    sigmaProp(rate >= 0L &&
+        (loan(0).toBigInt - loan(1).toBigInt - loan(13).toBigInt) * 2628000000L.toBigInt >=
+            loan(1).toBigInt * rate.toBigInt * blocks.toBigInt)
+}

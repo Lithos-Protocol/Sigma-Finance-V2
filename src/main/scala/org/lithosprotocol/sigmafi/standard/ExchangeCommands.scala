@@ -16,9 +16,14 @@ object ExchangeCommands {
   val DefaultOfferFees = "0.5"
   val DefaultOfferOracleAge = 30L
   val DefaultMaxBlocks = 262800L
-  /** zcs1 client defaults for a Selective or Dutch vault's auction windows, in blocks. Its prices have none. */
-  val DefaultAuctionLength = 720L
-  val DefaultAuctionExpiry = 2160L
+  /**
+   * zcs1 client defaults for a Selective or Dutch vault's auction, the same as a series' own: the loan's sale already offered
+   * the collateral down to 110%, so it starts there, halves every 60 blocks to 80%, and ends after 180.
+   */
+  val DefaultAuctionOpening = 11000L
+  val DefaultAuctionFloor = 8000L
+  val DefaultAuctionLength: Long = SalePricing.Halving
+  val DefaultAuctionExpiry = 180L
   /** zcs1 client defaults for a lot auction: a day's fall, then three days at the floor. */
   val DefaultLotFall = 720L
   val DefaultLotHold = 2160L
@@ -38,7 +43,7 @@ object ExchangeCommands {
     case "mint-shares" => app.submit(app.mintShares(one(a, "request box id")))
     case "cancel-share-request" => app.submit(app.cancelShareRequest(one(a, "request box id")))
     case "pull" => app.submit(app.pull(one(a, "share vault box id")))
-    case "buy-lot" => app.submit(app.buyLot(one(a, "Dutch vault box id")))
+    case "buy-lot" => app.submit(app.buyLot(one(a, "bond asset, share token or vault box id"), app.takeOf(a)))
     case "claim-shares" => app.submit(app.claimShares(one(a, "share token id"), a.opt("amount").map(parseLong(_, "--amount"))))
 
     case "asks" => listAsks(app, a.flag("mine"))
@@ -111,12 +116,10 @@ object ExchangeCommands {
         "plain fractional shares nor any other)")
     }
     val length = a.opt("auction-length").map(parseLong(_, "--auction-length")).getOrElse(DefaultAuctionLength)
-    // zcs1: a client never defaults a price, so the auction's opening and floor are the user's own.
-    def price(key: String): Long = percent(a, key).getOrElse(throw CliError(s"missing --$key <percent of the repayment>: " +
-      "a Selective or Dutch vault auctions a liquidated bond's collateral, and its prices are yours to choose"))
+    val opening = percent(a, "auction-opening").getOrElse(DefaultAuctionOpening)
     val auction = Some(AuctionTerms(
-      price("auction-opening"),
-      price("auction-floor"),
+      opening,
+      percent(a, "auction-floor").getOrElse(math.min(DefaultAuctionFloor, opening)),
       length,
       a.opt("auction-expiry").map(parseLong(_, "--auction-expiry")).getOrElse(math.max(DefaultAuctionExpiry, length)),
       threshold))
@@ -127,7 +130,7 @@ object ExchangeCommands {
       a.opt("share-name"), a.opt("share-description"), decimals, auction)
   }
 
-  private def market(a: Args): Market = a.opt("market").map(n => Market.named(n).getOrElse(
+  private[standard] def market(a: Args): Market = a.opt("market").map(n => Market.named(n).getOrElse(
     throw CliError(s"unknown market $n; known: ${Market.all.mkString(", ")}"))).getOrElse(Market.Erg)
 
   private def expiry(app: StandardApp, a: Args): Long =
@@ -192,6 +195,7 @@ object ExchangeCommands {
 
   private def sellLot(app: StandardApp, a: Args): Prepared = {
     val m = market(a)
+    app.protocol.market(m) // Refuses a market without an oracle.
     val start = app.height.toLong + a.opt("starts-in").map(parseLong(_, "--starts-in")).getOrElse(0L)
     val end = start + a.opt("falls-for").map(parseLong(_, "--falls-for")).getOrElse(DefaultLotFall)
     val expiry = end + a.opt("holds-for").map(parseLong(_, "--holds-for")).getOrElse(DefaultLotHold)
@@ -202,6 +206,7 @@ object ExchangeCommands {
 
   private def offerSpec(app: StandardApp, a: Args): OfferSpec = {
     val m = market(a)
+    app.protocol.market(m) // Refuses a market without an oracle.
     if (m.token.isDefined && a.opt("batcher-fee").isDefined)
       throw CliError("token offers use --batcher-budget for proportional rewards; --refund-fee sets their expiry refund fee")
     if (m.token.isEmpty && Seq("batcher-budget", "min-fill-percent").exists(a.opt(_).isDefined))
@@ -232,7 +237,8 @@ object ExchangeCommands {
       auctionExpiry = a.opt("max-auction-expiry").map(parseLong(_, "--max-auction-expiry")).getOrElse(0L),
       delivery = delivery,
       minFillBps = percent(a, "min-fill-percent").getOrElse(100L),
-      batcherBudget = a.opt("batcher-budget").map(parseErg))
+      batcherBudget = a.opt("batcher-budget").map(parseErg),
+      pooledUnits = !a.flag("no-pooled-units"))
   }
 
   // ═══ LISTINGS ═════════════════════════════════════════════════════════════
@@ -261,26 +267,18 @@ object ExchangeCommands {
       metadataLine(app.shareMetadataIssues(v.shareId))
       val status =
         if (v.holding) "holds the bond unit; pull its settlement once the bond is repaid or liquidated"
-        else if (v.excess) {
-          val m = Market.of(v.currencyToken)
-          app.excessPrice(v, app.height.toLong) match {
-            case Some(p) => s"EXCESS AUCTION OPEN (the floor is already held): the thin lot costs " +
-              s"${m.fold(p.toString)(Units.amount(p, _))} now (`buy-lot ${v.box.id}`), falling to nothing at height " +
-              s"${v.claimableFrom}, when claims take it in kind"
-            case None => s"excess auction over: its price reached zero at height ${v.claimableFrom}; claims take the lot in kind"
-          }
-        } else if (v.auctionOpen) {
-          val m = Market.of(v.currencyToken)
-          val fallEnd = v.auctionStart + v.auctionLength
-          val target = app.lotTarget(v, app.height.toLong)
-          val owe = math.max(0L, target - app.currencyHeld(v))
-          val priceText = m.fold(owe.toString)(Units.amount(owe, _))
-          if (app.height.toLong >= v.claimableFrom)
-            s"AUCTION EXPIRED (still buyable at the floor until the first partial claim): the lot costs $priceText " +
-              s"now (`buy-lot ${v.box.id}`), or holders may claim in kind"
-          else
-            s"AUCTION OPEN: the lot costs $priceText now (`buy-lot ${v.box.id}`), falling to the floor at height " +
-              s"$fallEnd; claims wait for its expiry at height ${v.claimableFrom}"
+        else if (v.auctionOpen && (v.auction.size != 9 || v.halving < 1L)) "MALFORMED auction terms: its lot cannot be bought"
+        else if (v.auctionOpen) {
+          val now = app.height.toLong
+          val price = SalePricing.cost(v.price(now), 0L, if (v.excess) SalePricing.Whole else v.left)
+          val text = Market.of(v.currencyToken).filter(_ => price.isValidLong).fold(price.toString)(Units.amount(price.toLong, _))
+          val over = now >= v.claimableFrom
+          if (v.excess && over) s"excess auction over since height ${v.claimableFrom}; claims take the lot in kind"
+          else if (v.excess) s"EXCESS AUCTION OPEN (the floor is already held): the thin items cost $text now (`buy-lot ${v.shareId}`), " +
+            s"until height ${v.claimableFrom}, when claims take them in kind"
+          else if (over) s"AUCTION EXPIRED (still buyable at the floor until the first partial claim): what is left costs $text now (`buy-lot ${v.shareId}`), " +
+            "or holders may claim in kind"
+          else s"AUCTION OPEN: ${app.percentOf(v.left)} of the lot is left and costs $text now (`buy-lot ${v.shareId}`), in parts too; claims wait for its expiry at height ${v.claimableFrom}"
         } else v.state.map {
           case 0 => "repaid"
           case 1 if !v.dutch => "liquidated: paid in kind"
@@ -305,7 +303,10 @@ object ExchangeCommands {
       println(s"Ask ${a.box.id}  ${a.token.amount} of ${a.token.id}  (${if (fixed) "fixed price" else if (!known) "unknown pricing" else "block yield"}" +
         s"${if (guard.isDefined) ", guarded" else ""}, paid in ${a.market})")
       val price = Try(app.askPrice(a, a.token.amount)._1).toOption
-      val face = price.flatMap(p => app.faceBps(a.token.id, p, a.token.amount))
+      val claim = app.bondOf(a.token.id)
+      // A share of face means something only when the ask is paid in what the bond repays.
+      val face = price.filter(_ => claim.exists { case (asset, _) => app.assetMarket(asset).contains(a.market) })
+        .flatMap(p => app.faceBps(a.token.id, p, a.token.amount))
       val now = app.height.toLong
       println("  price:  " + price.fold("not fillable now (its bond is not live)")(p => s"${Units.amount(p, a.market)} for all") +
         face.fold("")(f => s" (${Units.percent(f)} of face)") +
@@ -319,9 +320,18 @@ object ExchangeCommands {
       }
       println(s"  minimum fill ${a.minFill}; expires at height ${a.expiry}" +
         (if (app.height.toLong >= a.expiry) " (EXPIRED: anyone may refund-ask it)" else ""))
-      app.bondOf(a.token.id).foreach { case (asset, n) =>
+      claim.foreach { case (asset, n) =>
         println(s"  a claim on bond $asset" + (if (n > 1L) s" ($n shares per bond)" else ""))
+        app.liveBondOf(a.token.id).foreach(b => println(s"    it repays ${Units.amount(b.repayment, b.market)} before height ${b.maturity}, on " +
+          s"${Fmt.contents(b.collateralErg, b.collateral)}" + (if (b.market.hasOracle) "" else s"; no oracle prices ${b.market}") + "\n    liquidation: " +
+          app.protocol.ruleOf(b.liqHash).fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload, b.market))))
       }
+      Try(app.seriesOf(a.token.id)).toOption.flatten.foreach { p =>
+        println(s"  units of a series pool, a claim on many loans: series ${p.lpId}" + (if (p.terms.renews) ", which renews" else ""))
+        app.unitNotes(p, a.token.amount, selling = false).foreach(l => println(s"    $l"))
+        app.unknownRules(p.market, p.rules).foreach(r => println(s"    WARNING: it runs a $r this client does not know"))
+      }
+      if (app.unverifiedUnits(a.token.id)) println(s"  WARNING: ${app.fakeUnits(a.token.id)}")
       if (app.unverifiedShares(a.token.id))
         println("  WARNING: a share vault names a bond for this token, but no standard share mint minted it: it claims nothing")
       if (app.isOwnHash(a.sellerHash)) println("  (your ask)")
@@ -333,19 +343,22 @@ object ExchangeCommands {
     if (offers.isEmpty) println("No lend offers.")
     offers.foreach { o =>
       val m = o.market
-      println(s"Offer ${o.box.id}  (${m})" + (if (o.legacy) "  [LEGACY]" else ""))
-      if (o.legacy)
-        println("  NOTE: legacy LendOffer contract (deprecated); still fillable, cancellable and refundable, " +
-          "or cancel and recreate with `create-offer` to migrate to the current contract")
+      println(s"Offer ${o.box.id}  (${m})")
       println(s"  capital ${Units.amount(o.capital, m)} at a simple yield per 262800 blocks of ${o.curve.describe}, or better; " +
         s"bonds maturing in ${o.minBlocks} to ${o.maxBlocks} blocks; minimum price ${Units.amount(o.minPrice, m)}")
       println(s"  oracle-rule bonds at a ratio of at least ${Units.percent(o.floorBps)}, oracle at most ${o.maxAge} blocks old")
       println((if (m.token.isEmpty) s"  batcher fee ${Fmt.erg(o.batcherFee)}"
         else s"  batcher budget ${Fmt.erg(o.batcherBudget)}; total ERG spend budget ${Fmt.erg(o.spendBudget)}; " +
           s"minimum fill ${Units.percent(o.minFillBps)} of original ${Units.amount(o.originalCapital, m)}; " +
-          s"expiry refund fee ${Fmt.erg(o.batcherFee)}") + s"; new-bond fee reserve ${Fmt.erg(o.feeReserve)}" +
+          s"expiry refund fee ${Fmt.erg(o.batcherFee)}") + s"; liquidation fee reserve ${Fmt.erg(o.feeReserve)}" +
         (if (o.terms(10) > 0L) s"; Selective/Dutch shares with an auction floor of at least ${Units.percent(o.terms(9))} " +
           s"and an expiry of at most ${o.terms(10)} blocks" else ""))
+      println("  " + (o.unitRule match {
+        case None => "buys no units of series pools"
+        case Some(r) if r.sameElements(app.series.market(m).unitClaim.hashedValueBytes) =>
+          "also buys units of series pools on the standard rules, by the same terms"
+        case _ => "buys units of series pools by a rule this client does not know, so it does not match them"
+      }))
       if (o.delivers) {
         println(s"  delivers bond units into ${o.fractional.headOption.getOrElse(0L)} shares" +
           AuctionTerms.fromLongs(o.fractional.drop(3)).fold(" (plain fractional)")(t => s" (${t.kind})") +
@@ -415,10 +428,12 @@ object ExchangeCommands {
       scan.skipped.foreach(s => println(s"  $s"))
     }
     if (a.flag("run") && scan.work.nonEmpty) {
-      val log = app.runBatch { command =>
+      def go(command: String): Boolean = {
         println(s"\n> $command")
         run(command)
       }
+      if (!a.flag("refill") && scan.work.exists(_.ownFunds)) println("\nLeft out: refills, which trade this wallet's own ERG. Add --refill to run them.")
+      val log = app.runBatch(go, refill = a.flag("refill"))
       println(s"\n${log.count(_._2)} of ${log.size} built" + (if (a.flag("send")) " and submitted." else "; run with --send to submit them."))
     }
   }

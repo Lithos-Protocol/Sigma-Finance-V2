@@ -1,0 +1,54 @@
+{
+    // Operation 3, var 4 Int pool successor. All slot inputs must belong to this pool.
+    // CONST_VAULT_HASH pins the repayment source for direct pulls.
+    // CONST_REPAYMENT_TOKEN is empty for ERG, otherwise tokens(2) of pool if nonzero.
+    // ASSUMPTIONS: a genuine slot token authenticates each slot's R8. PoolBondSlot
+    // requires the canonical pool for release and checks the burn on a direct pull.
+    // Returning one slot token per input also rules out simultaneously creating a slot successor.
+    // Credit all residual ERG (including released box floors) and actual vault overpayments.
+    val id = SELF.tokens(0)._1
+    val slotHash = SELF.R6[Coll[Byte]].get.slice(32, 64)
+    val slots = INPUTS.filter { (b: Box) => blake2b256(b.propositionBytes) == slotHash }
+    val next = OUTPUTS(getVar[Int](4).get)
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val state = SELF.R4[Coll[Long]].get
+    val valid = slots.forall { (s: Box) =>
+        val direct = s.R9[Byte].get == 0.toByte
+        val position = if (direct) 1 else 0
+        s.R7[Coll[Byte]].get == id &&
+        s.tokens(position) == (SELF.tokens(1)._1, 1L) &&
+        (direct || s.R9[Byte].get == 2.toByte)
+    }
+
+    if (slots.size < 1 || slots.size > 12 || !valid) {
+        sigmaProp(false)
+    } else {
+        val amounts = slots.map { (s: Box) =>
+            val t = s.R8[Coll[Long]].get
+            if (s.R9[Byte].get == 0.toByte) {
+                val sources = INPUTS.filter { (b: Box) =>
+                    b.tokens.size > 0 && b.tokens(0) == (s.tokens(0)._1, 2L) &&
+                    blake2b256(b.propositionBytes) == CONST_VAULT_HASH && b.R5[Byte].get == 0.toByte
+                }
+                val vault = sources(0)
+                val cash = if (erg) 0L else vault.tokens(1)._2
+                (s.value - t(2) - t(3) + vault.value, cash)
+            } else {
+                val cash = if (erg || s.tokens.size == 1) 0L else s.tokens(1)._2
+                (s.value - t(3), cash)
+            }
+        }
+        val nano = amounts.fold(0L, { (a: Long, p: (Long, Long)) => a + p._1 })
+        val tokens = amounts.fold(0L, { (a: Long, p: (Long, Long)) => a + p._2 })
+        val face = slots.fold(0L, { (a: Long, s: Box) => a + s.R8[Coll[Long]].get(0) })
+        val principal = slots.fold(0L, { (a: Long, s: Box) => a + s.R8[Coll[Long]].get(1) })
+        val before = if (SELF.tokens.size == 3) SELF.tokens(2)._2 else 0L
+        val after = if (next.tokens.size == 3) next.tokens(2)._2 else 0L
+        val n = slots.size.toLong
+        sigmaProp(
+            next.tokens(0) == SELF.tokens(0) &&
+            next.value - SELF.value >= nano && after - before >= tokens &&
+            next.R4[Coll[Long]].get == Coll(state(0) - n, state(1) - face, state(2) - principal)
+        )
+    }
+}

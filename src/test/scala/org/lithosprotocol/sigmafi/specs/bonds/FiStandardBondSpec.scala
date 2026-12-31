@@ -786,7 +786,7 @@ class FiStandardBondSpec extends AnyPropSpec with FiStandardSpecBase {
       no(executor(ctx), fiLiquidateTx(w, b, h, data = price))
       no(executor(ctx), fiLiquidateTx(w, b, w.due(1) + grace - 1, data = price))
       // ZC's oracle rule cannot stand in: it reads R9 as 3 Longs, so it never passes on an FI bond.
-      val zcOracle = scripts(ctx).tokenOracle
+      val zcOracle = scripts(ctx).oracle
       no(executor(ctx), fiLiquidateTx(w, fiIn(w, fiBox(w, paid = 1L, liq = zcOracle)), h, ran = zcOracle, data = price))
     }
   }

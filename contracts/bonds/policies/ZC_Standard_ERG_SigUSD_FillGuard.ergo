@@ -2,8 +2,8 @@
     // Standard fill guard for ZC_Standard_Order, the borrower's counterpart of the lend offer's policy.
     // Executed through the order's context var 1 with the ORDER as SELF, on a fill only, when the
     // order's R8 names this expression's hash. A fill otherwise checks nothing about the collateral's
-    // value: an order left open while the price moves could be filled into a bond its rule liquidates
-    // at once, or a block later, for all the collateral. With the guard, the new bond must start
+    // value: an order left open while the price moves could be filled into a bond its rule puts on sale
+    // at once, or a block later, for the repayment and a 10% charge. With the guard, the new bond must start
     // with collateral worth at least a minimum ratio of the repayment at a fresh oracle price, so the
     // order simply cannot be filled while the price is against it.
     //

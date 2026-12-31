@@ -1,0 +1,14 @@
+{
+    // Operation 4, both markets. Var 4 selects the renewed pool.
+    // ASSUMPTIONS: SeriesPoolGuard checks the script, terms, pins, value floor and no R7.
+    // An external input can fund a refresh at the floor. Anyone may take the available bounty.
+    val next = OUTPUTS(getVar[Int](4).get)
+    val stamped = next.creationInfo._1
+    sigmaProp(
+        SELF.creationInfo._1 < HEIGHT - 525600 &&
+        stamped > HEIGHT - 1000 && stamped <= HEIGHT &&
+        next.tokens == SELF.tokens &&
+        next.R4[Coll[Long]].get == SELF.R4[Coll[Long]].get &&
+        next.value >= SELF.value - 10000000L
+    )
+}

@@ -1,0 +1,106 @@
+{
+    // The default SETTLEMENT rule of a series: what a loan's own sale left over is sold in parts, at a falling price.
+    // The slot runs it with itself as SELF, from var 8, whenever a liquidated lot becomes cash: on the pull
+    // of a lot already in the lending currency, and on every purchase of any other lot. Slot R7 names its hash.
+    // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
+    //
+    // WHAT A SETTLEMENT RULE DECIDES
+    // The least a lot sells for, and in which parts.
+    // The slot itself checks that its successor keeps the slot token, terms, ids and R5, and either holds nothing but
+    // the lending currency and goes only to a sweep, or stays on sale. It checks no price and no part: a bad rule can lose the
+    // lot. A rule that never passes delays the lot until the slot's own last resort.
+    //
+    // WHOSE MONEY
+    // All of it is the series'. The borrower's excess went back to them in the loan's own sale (ZC_Standard_VaultSale), which
+    // offered this collateral down to 110% of the repayment and found no buyer for it. So a borrower's outcome does not
+    // depend on who held the loan. Slot R8(12), what is owed, and the borrower's hash in R7 are not read here.
+    //
+    // WHAT IT RELIES ON
+    // Var 0 Int successor.
+    // On a pull (R9 = 0) one genuine liquidated vault with this bond's two units is an input.
+    // R8 = 0 face, 2 pull fee, 3 sweep fee, 4 opening bps, 5 floor bps, 6 blocks for the price to halve,
+    //   7 expiry, 8 fallback length, 9 start. A rule's own parameters end R8.
+    // In the auction state R4 = what is left in billionths and R5 = C, the lending currency held at the pull, both written
+    //   by the slot at the pull. The successor's R4 is this rule's to check.
+    //
+    // CASH LOTS
+    // A loan's sale usually leaves the lending currency alone. Nothing is for sale then, so the pull takes all of it to
+    // cash. In a token market up to 10000000 nanoERG (0.01 ERG) may sit beside the token: it goes to
+    // the series unsold. More than that is worth an auction. A cash lot that somebody put into an auction all the same, which
+    // the slot allows once its vault is 2160 blocks old, is free when that ends, like any other.
+    //
+    // THE PRICE of the whole lot starts at what C is short of the opening, M = face * opening / 10000 - C.
+    // It halves every R8(6) blocks, in a straight line inside each, down to M * floor / opening, and stays there until the
+    // expiry: at t blocks, with k = t / R8(6) and r = t % R8(6), it is M * (2 * R8(6) - r) / (2 * R8(6)) / 2^k.
+    // From the expiry it falls in a straight line from that floor to nothing over the fallback, also when it had not come
+    // down to the floor yet. The mint keeps all of it within 180 blocks, so 2^k stays small. So currency already held counts
+    // towards the opening, and the rest keeps its share of the floor however much is held. C and the parts sold before
+    // the expiry add up to at least face * floor / 10000.
+    // BUYING A PART: x billionths of the original lot cost x / 10^9 of that price, rounded up. Of each thing in the lot,
+    // amount * left after / left before stays, rounded up: what cannot be divided leaves only with everything left.
+    // At least 100000 (0.01%) at a time, unless it is all that is left. What is left is counted, never worked out
+    // from the currency held, so an earlier part makes no later one cheaper. Once the price is nothing only all of it
+    // may be taken: a free part would let anyone move the slot over and over and hold up its sweep.
+    // In a token market all ERG over the slot's own floor is part of the lot.
+    //
+    // ASSUMPTIONS: a lot that already holds the opening in cash is free from the start, so a series should open at 110% or
+    // more, the least a loan's sale raises. After both phases anyone may take what is left without payment,
+    // but never the currency. Every purchase moves the slot, so those pending beside it must be rebuilt.
+    val terms = SELF.R8[Coll[Long]].get
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val next = OUTPUTS(getVar[Int](0).get)
+
+    val unitsOf = { (ts: Coll[(Coll[Byte], Long)]) => ts.fold(0L, {
+        (a: Long, t: (Coll[Byte], Long)) => if (t._1 == CONST_REPAYMENT_TOKEN) a + t._2 else a
+    }) }
+    val othersOf = { (ts: Coll[(Coll[Byte], Long)]) => ts.filter { (t: (Coll[Byte], Long)) => t._1 != CONST_REPAYMENT_TOKEN } }
+
+    if (SELF.R9[Byte].get == 0.toByte) {
+        // Nothing to sell: a cash lot comes in whole. Any other lot goes to auction first.
+        val asset = SELF.tokens(0)._1
+        val source = INPUTS.filter { (b: Box) => b.tokens.size > 0 && b.tokens(0) == (asset, 2L) }(0)
+        val proceeds = source.tokens.slice(1, source.tokens.size)
+        sigmaProp(
+            othersOf(proceeds).size == 0 && (erg || source.value <= 10000000L) &&
+            next.value >= SELF.value - terms(2) + source.value && unitsOf(next.tokens) >= unitsOf(proceeds)
+        )
+    } else {
+        val whole = 1000000000L.toBigInt
+        // The slot's own funding: what its successor must hold, and what a sweep gets back beside the lot.
+        val floorErg = 1000000L + terms(3)
+        val lot = othersOf(SELF.tokens.slice(1, SELF.tokens.size))
+        val rest = othersOf(next.tokens.slice(1, next.tokens.size))
+
+        val left = byteArrayToLong(SELF.R4[Coll[Byte]].get)
+        val selling = next.R9[Byte].get == 1.toByte
+        val remains = if (selling) byteArrayToLong(next.R4[Coll[Byte]].get) else 0L
+        val stays = { (n: Long) => (n.toBigInt * remains.toBigInt + (left - 1L).toBigInt) / left.toBigInt }
+
+        // What is missing to the opening, and the part of it asked now, as a fraction.
+        val opening = terms(4)
+        val floor = terms(5)
+        val halving = terms(6)
+        val missing = terms(0).toBigInt * opening.toBigInt -
+            byteArrayToLong(SELF.R5[Coll[Byte]].get).toBigInt * 10000L.toBigInt
+        val elapsed = HEIGHT.toLong - terms(9)
+        val price = if (missing <= 0L.toBigInt || elapsed >= terms(7) + terms(8)) 0L.toBigInt else {
+            val over = (2L * halving - elapsed % halving).toBigInt
+            val under = 2L.toBigInt * halving.toBigInt * 1L.toBigInt.shiftLeft((elapsed / halving).toInt)
+            val late = elapsed > terms(7)
+            val falling = !late && over * opening.toBigInt >= under * floor.toBigInt
+            val top = if (falling) over else if (late) floor.toBigInt * (terms(7) + terms(8) - elapsed).toBigInt else floor.toBigInt
+            val bottom = (if (falling) under else if (late) opening.toBigInt * terms(8).toBigInt else opening.toBigInt) * 10000L.toBigInt
+            (missing * top + bottom - 1L.toBigInt) / bottom
+        }
+        val paid = if (erg) next.value - SELF.value else unitsOf(next.tokens) - unitsOf(SELF.tokens)
+
+        // The slot lets a successor in cash hold nothing but currency, so only one still on sale is checked for its lot.
+        val kept = !selling || (
+            price > 0L.toBigInt && remains > 0L && left - remains >= 100000L && next.R4[Coll[Byte]].get == longToByteArray(remains) &&
+            next.tokens.size <= rest.size + 2 && rest.size == lot.size &&
+            lot.indices.forall { (i: Int) => rest(i)._1 == lot(i)._1 && rest(i)._2.toBigInt >= stays(lot(i)._2) } &&
+            (erg || (next.value - floorErg).toBigInt >= stays(SELF.value - floorErg))
+        )
+        sigmaProp(kept && paid.toBigInt * whole >= price * (left - remains).toBigInt)
+    }
+}

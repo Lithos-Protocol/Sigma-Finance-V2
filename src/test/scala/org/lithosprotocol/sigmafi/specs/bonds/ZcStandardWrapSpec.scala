@@ -18,7 +18,7 @@ class ZcStandardWrapSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   private val nft: ErgoId = ErgoId.create("dd" * 32)
   private val mintFee: Long = 2000000L
-  private val meta: Seq[String] = Seq("ZCS-Wrap-dddddd", "{\"zcs\":1}", "0")
+  private val meta: Seq[String] = Seq("SigmaFi Wrap Receipt", "{\"zcs\":1}", "0")
 
   private def s(ctx: BlockchainContext) = ZcStandardSpecBase.compiled(ctx)
 
@@ -64,6 +64,12 @@ class ZcStandardWrapSpec extends AnyPropSpec with ZcStandardSpecBase {
         w.vault.setTokens(Token(nft, 1L), Token(w.receipt, 2L))).foreach { bad =>
         rejectsAtSigning(executor(ctx), mintTx(ctx, w, vault = bad))
       }
+      Seq(4, 6).foreach(r => rejectsAtSigning(executor(ctx), mintTx(ctx, w, receipt = w.receiptOut.withRegNum(r, bytesValue("x".getBytes("UTF-8"))))))
+      // A fourth receipt, or the owner's own, in the minter's hands could be burned for the token or strand it.
+      def beside(receipt: UTXO, vault: UTXO) = build(ctx, Seq(w.in), Seq(receipt, vault,
+        UTXO(contractOf(executor(ctx)), minBox, Seq(Token(w.receipt, 1L)))), executor(ctx).getAddress, fee = mintFee - minBox)
+      rejectsAtSigning(executor(ctx), beside(w.receiptOut, w.vault))
+      rejectsAtSigning(executor(ctx), beside(w.receiptOut.setTokens(), w.vault))
       // The vault must hold the wrapped token: kept back, it would not be wrapped at all.
       rejectsAtSigning(executor(ctx), build(ctx, Seq(w.in), Seq(w.receiptOut, w.vault.setTokens(Token(w.receipt, 2L)),
         UTXO(contractOf(executor(ctx)), minBox, Seq(Token(nft, 1L)))), executor(ctx).getAddress, fee = mintFee - minBox))
@@ -97,7 +103,7 @@ class ZcStandardWrapSpec extends AnyPropSpec with ZcStandardSpecBase {
       // A bond holding the receipt as collateral: its liquidation cannot take the capability box along.
       val w = wrap(ctx)
       val receiptBox = Token(w.receipt, 1L)
-      val f = flow(ctx, ErgBond, collateral = Seq(receiptBox))
+      val f = flow(ctx, ErgBond, collateral = Seq(receiptBox), liq = alwaysTrue(ctx))
       val bond = spendOutput(accepts(f.holder, standardFillTx(f)), 1)
       accepts(executor(ctx), standardLiquidationTx(f, liquidationInput(f, bond)))
       rejectsAtSigning(executor(ctx), standardLiquidationTx(f, liquidationInput(f, bond),

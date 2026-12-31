@@ -1,9 +1,11 @@
 {
     // Standard Dutch auction vault.
     // Created only by ZC_Standard_DutchAuctionMint. It is ZC_Standard_FractionalVault with one more step:
-    // when the bond it holds a unit of was LIQUIDATED, the collateral pulled in is sold as one lot
-    // in a Dutch auction for the bond's repayment asset, and share holders are then paid pro rata
+    // when the bond it holds a unit of was LIQUIDATED, the collateral pulled in is sold, in parts, at a
+    // falling price for the bond's repayment asset, and share holders are then paid pro rata
     // in that one currency. When the bond was REPAID it behaves exactly like the standard vault.
+    // A liquidated bond has usually been through its own sale first (ZC_Standard_VaultSale), which returns the
+    // borrower's excess. What comes here is cash, or cash and the collateral nobody bought at 110%.
     // The in-kind threshold decides which liquidations auction: Selective (100) auctions only a lot
     // with some item too thin to split pro rata; Dutch (Long max) auctions every lot.
     // The auction lives here, on the lender's side, so the bond and its liquidation expression are
@@ -29,40 +31,45 @@
     //   in place to carry R7 and R8; Refresh reads it as a Byte even before the pull. After the pull:
     //   0 repaid; 1 auction open, currency short of the floor target; 2 lot sold or nothing to
     //   sell; 3 paid out in kind; 4 excess auction open, the floor target already held
-    // R7: Coll[Long] - (repayment, opening bps, floor bps, length in blocks, expiry in blocks from the
-    //   start, in-kind threshold in raw units, auction start height). The first six are fixed at the
-    //   mint. The start height is 0 until a liquidated pull sets it.
+    // R7: Coll[Long] - (repayment, opening bps, floor bps, blocks for the price to halve, expiry in blocks from
+    //   the start, in-kind threshold in raw units, auction start height). The first six are fixed at the
+    //   mint. The start height is 0 until a pull opens an auction. That pull also adds two values: 7 what is
+    //   left of the lot in billionths, 1000000000 at first, and 8 the currency held at the start, C.
     // R8: Coll[Byte] - the auction currency: the bond's repayment token, EMPTY for ERG
     //
     // THE AUCTION
     // The lot is everything the vault holds that is not the currency:
     //   ERG currency:   every token after the reserve. The vault's nanoERG stays.
     //   token currency: every token that is not the currency, and all nanoERG above 1000000.
-    // The auction sets a TARGET for the currency the vault holds after the sale:
-    //   repayment * bps / 10000, with bps = opening - (opening - floor) * elapsed / length,
-    // where elapsed = HEIGHT - start, capped at length. A buyer takes the lot by bringing the
-    // vault's currency up to the target; currency already held counts towards it. So the lot's
-    // price is the target less what the vault holds, and a collateral that is partly in the
-    // currency already is not asked the whole repayment for the rest. The target only falls, so
-    // a purchase built at one height stays valid later. The vault then holds only the reserve
-    // and the currency, at least the target.
+    // THE PRICE of the whole lot starts at what C is short of the opening, M = repayment * opening / 10000 - C.
+    // It halves every R7(3) blocks, in a straight line inside each, down to M * floor / opening, and stays there: at t
+    // blocks, with k = t / R7(3) and r = t % R7(3), it is M * (2 * R7(3) - r) / (2 * R7(3)) / 2^k. After 40
+    // halvings it stays where it is, if it is not at the floor by then. So currency
+    // already held counts towards the opening, and the rest keeps its share of the floor however much is held.
+    // BUYING A PART: x billionths of the original lot cost x / 10^9 of that price, rounded up. Of each thing in
+    // the lot, amount * left after / left before stays, rounded up: what cannot be divided, such as an NFT, leaves
+    // only with everything left. At least 100000 (0.01%) at a time, unless it is all that is left. What is left is
+    // counted, never worked out from the currency held, so an earlier part makes no later one cheaper.
+    // The price only falls, so a purchase built at one height stays valid while the vault does not move.
+    // With nothing left the vault holds at least repayment * floor / 10000: C and each part add up to that.
     // An auction opens only when some lot item holds fewer raw units than the in-kind threshold:
     // a lot token, or for a token currency the lot's nanoERG. Otherwise every item splits pro
     // rata, and holders are paid in kind.
+    // A settlement in the currency alone opens none: a liquidation rule that sells or splits the collateral leaves
+    // that, and for a token currency the settlement box's ERG beside it. Up to 10000000 nanoERG (0.01 ERG) of it is
+    // not worth the wait of an auction, and holders are paid both assets pro rata.
     // Which auction opens depends on the currency the vault holds after the pull:
     // - Short of the floor target, repayment * floor / 10000 (state 1): the auction above. Its
-    //   price stays above zero throughout, so the lot is never given away. The target stays at the
-    //   floor from the end of the fall until the expiry; claims wait for it.
+    //   price stays above zero throughout, so the lot is never given away. Claims wait for the expiry.
     // - At or above the floor target (state 4, the excess auction): holders already have the floor,
     //   so only the thin items are sold: lot tokens under the threshold, and for a token currency
     //   the nanoERG above 1000000 if that is under the threshold too. Those would otherwise round
     //   away in pro rata claims (typically an NFT or a wrapped position). Every other item stays and
     //   splits pro rata, so one thin item cannot put the rest of the collateral up for a falling
     //   price. With the Dutch threshold every item is thin, so the whole lot is sold, as in state 1.
-    //   Nothing values the thin items, so the price is not measured against the currency held: it
-    //   falls in a straight line from repayment * opening / 10000 to zero over the auction length,
-    //   and a sale must pay more than zero. Once it reaches zero the auction is over: claims open
-    //   and take everything in kind. Holders wait at most the length.
+    //   They go to one buyer, together. Nothing values them, so the price is not measured against the
+    //   currency held: it halves in the same way from repayment * opening / 10000, with no floor. At the
+    //   expiry the auction is over: claims open and take everything in kind.
     //   An opening of 0 opens no excess auction.
     // The case is fixed at the pull and recorded in the state, so nothing later (a refresh's bounty
     // out of an ERG currency, say) can move an auction from one case to the other.
@@ -80,18 +87,20 @@
     //   4 when it is not and the opening is above 0; else 2. For an ERG currency the currency held
     //   is the continuation's whole value. Opening an auction records its start height, within 8
     //   blocks of HEIGHT, since a script cannot pin HEIGHT exactly.
-    // SALE (burned = 0, after the pull, state 1 or 4; anyone). Context var 0: Int continuation index.
-    //   State 1 takes the whole lot; state 4 takes only its thin items. Neither takes currency. The
-    //   continuation holds the reserve, then (token currency) the currency, then every lot token that
-    //   stays, in the vault's order; a state 4 sale keeps a token currency's nanoERG unless it is thin.
-    //   The state becomes 2. State 1: brings the vault's currency up to at least the current target.
-    //   State 4: adds at least the current excess price, strictly before the end of the fall.
+    //   A bond vault that is still on sale lets the units burn once its price is at 110%, and needs its own rule
+    //   in its context var 8 for that (ZC_Standard_BondVault).
+    // SALE (burned = 0, after the pull, state 1 or 4; anyone). Context var 0: Int continuation index, whose R7(7)
+    //   says what is left. State 1 takes a part of the lot or all that is left; state 4 takes its thin items, all
+    //   at once, and leaves 0. Neither takes currency. The continuation holds the reserve, the lot tokens that stay
+    //   in the vault's order, and the currency as one entry; a state 4 sale keeps a token currency's nanoERG unless
+    //   it is thin. The state becomes 2 when nothing is left, else stays 1. The vault's currency grows by
+    //   at least the price; in state 4 only before the expiry.
     // PARTIAL CLAIM (0 < burned < outstanding, after the pull).
     //   Context var 0: Int continuation index; 1: Int payout index, distinct.
     //   As the standard vault, floor(balance * burned / outstanding) of nanoERG and of each token.
-    //   Allowed in states 0, 2 and 3 at once. In state 1 it waits until the auction's expiry, in
-    //   state 4 until the end of its fall; a claim then takes the unsold lot in kind, sets state 3,
-    //   and closes the auction for good, so an unsold lot never locks the vault.
+    //   Allowed in states 0, 2 and 3 at once. In states 1 and 4 it waits until the auction's expiry; a
+    //   claim then takes what is unsold in kind, sets state 3, and closes the auction for good, so an unsold
+    //   lot never locks the vault.
     // FINAL CLAIM (burned = outstanding + N + 1). Context var 1: Int payout index.
     //   Every outstanding share and the reserve are burned; the payout takes everything. Allowed in
     //   any state: before the pull it returns the bond unit, during an auction it takes the lot.
@@ -105,31 +114,32 @@
     //   holders: at most 0.01 ERG per two years.
     //
     // ASSUMPTIONS AND LIMITS
-    // - The lot (state 1) or its thin items (state 4) go whole, to one buyer. There are no partial
-    //   purchases.
+    // - The thin items of state 4 go whole, to one buyer. Every purchase moves the vault, so those pending
+    //   beside it must be rebuilt.
     // - A state 4 sale reads the thin items from the vault as it stands. Tokens never change before
     //   the sale, but a refresh's bounty can lower a token currency's nanoERG by up to 0.01 ERG, and
     //   with it below the threshold that nanoERG is sold as well.
-    // - Share holders wait out a state 1 auction's expiry, or a state 4 auction's length, before they
-    //   can claim in kind. After that the lot can still be bought until the first partial claim:
-    //   at the floor in state 1, and in state 4 never, since its price has reached zero.
+    // - Share holders wait out an auction's expiry before they can claim in kind. After that a state 1 lot can
+    //   still be bought at the floor, until the first partial claim. A state 4 one cannot.
     // - The terms are the minter's choice; a share buyer must read them. A low floor lets the lot
     //   go cheaply; a floor of 0 auctions thin items with no reserve; an opening of 0 means no
     //   auction at all.
     // - The threshold reads raw units, not value: a 100-unit token clears it however little each
     //   unit is worth, and pro rata claims under 1/100 of the shares still round it down.
     // - An excess auction has no price reference: its opening is the bond's opening target, which
-    //   may be below what a rare item is worth, and near the end of the fall it sells for little.
+    //   may be below what a rare item is worth, and near the expiry it sells for little.
     //   It still beats the alternative, where the final claimant takes the item from everyone.
     // - For an ERG currency, the vault's own box minimum and any pull fee left in it count as
     //   currency held. A puller may add nanoERG to lift the vault over the floor target and turn a
-    //   state 1 auction into an excess auction; that only gives holders more of the currency.
-    // - For a token currency (e.g. SigUSD) with the Dutch threshold (Long max), merging the holding
-    //   vault (at least 1000000 above pullFee) and BondVault (at least 1000000) always leaves at
-    //   least 1000000 nanoERG of lot ERG above the box minimum. A liquidation therefore always opens
-    //   an auction (state 1 or 4) even if 100% of collateral was already the currency token, delaying
-    //   partial claims until auction length/expiry (final claim stays open; Selective threshold 100
-    //   is unaffected because 1000000 >= 100).
+    //   state 1 auction into an excess auction. In any currency a buyer in the bond's own sale can do the same, by paying
+    //   more than it asks. Holders then have the floor in cash, which is all it promises, but the rest of the lot no
+    //   longer keeps its own share of the floor: its price goes on halving until the expiry. That only pays whoever does it when
+    //   nobody else buys until then.
+    // - For a token currency (e.g. SigUSD), whoever liquidates may add ERG to the settlement and lift it over
+    //   10000000 nanoERG, which opens an auction with the Dutch threshold. That ERG is the holders', and the
+    //   wait is the one any other lot has.
+    // - A rule that pays the lender the repayment and a 10% charge leaves a vault that never holds a floor
+    //   above 11000: with nothing to sell, holders are simply paid what is there.
     // - Ergo's 4,096-byte max box size caps how many distinct collateral tokens can be pulled into
     //   this ~2.2 KB vault (~44-50 tokens). Clients cap collateral token counts off-chain (e.g. 30).
     // - Whoever pulls picks the start height within 8 blocks, so can open the auction up to 8
@@ -168,7 +178,7 @@
     val burned = numTokenInInputs(shareId) - numTokenInOutputs(shareId)
 
     if (supply.size != 3 || supply(0) < 1L || supply(0) > 1000000000L || reserve != supply(0) + 1L ||
-        supply(1) < 1L || supply(1) > supply(0) || auction.size != 7 || burned < 0L) {
+        supply(1) < 1L || supply(1) > supply(0) || (auction.size != 7 && auction.size != 9) || burned < 0L) {
         sigmaProp(false)
     } else {
         val outstanding = supply(1)
@@ -207,12 +217,11 @@
             } else {
                 val next = OUTPUTS(nextIndex)
                 val nextAuction = next.R7[Coll[Long]].get
-                // What both transitions keep: the script, the share terms and the auction terms.
+                // What both transitions keep: the script and the share terms. Each pins R7 whole.
                 val carried =
                     next.propositionBytes == SELF.propositionBytes &&
                     next.R4[Coll[Byte]].get == bondAsset &&
                     next.R5[Coll[Long]].get == supply &&
-                    nextAuction.size == 7 && nextAuction.slice(0, 6) == auction.slice(0, 6) &&
                     next.R8[Coll[Byte]].get == currency
 
                 if (holding) {
@@ -231,7 +240,8 @@
                         // no token); with a token currency the nanoERG above the box minimum too.
                         val lotTokens = proceeds.filter { (t: (Coll[Byte], Long)) => t._1 != currency }
                         val lotERG = if (paysERG) 0L else next.value - 1000000L
-                        val hasLot = lotTokens.size > 0 || lotERG > 0L
+                        // ERG that came beside nothing but the currency is worth an auction only above 0.01 ERG.
+                        val hasLot = lotTokens.size > 0 || (!paysERG && source.value > 10000000L)
                         // Currency the vault holds once the pull is done.
                         val held = if (paysERG) next.value else proceeds.fold(0L, {
                             (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a
@@ -249,11 +259,12 @@
                             else if (sells && auction(1) > 0L) 4.toByte
                             else 2.toByte
                         val began = nextAuction(6)
-                        val clock = if (state == 1.toByte || state == 4.toByte) {
-                            began >= 1L && began <= HEIGHT.toLong && began >= HEIGHT.toLong - 8L
-                        } else began == 0L
+                        val opened = if (state == 1.toByte || state == 4.toByte) {
+                            began <= HEIGHT.toLong && began >= HEIGHT.toLong - 8L &&
+                            nextAuction == auction.updated(6, began).append(Coll(1000000000L, held))
+                        } else nextAuction == auction
                         sigmaProp(
-                            carried && clock &&
+                            carried && opened &&
                             blake2b256(source.propositionBytes) == CONST_VAULT_HASH &&
                             source.tokens(0)._1 == bondAsset &&
                             numTokenInOutputs(bondAsset) == 0L &&
@@ -264,62 +275,58 @@
                         )
                     }
                 } else {
-                    // Sell the lot at the current auction price
+                    // Sell a part of the lot at the current auction price
                     val state = SELF.R6[Byte].get
                     if (state != 1.toByte && state != 4.toByte) {
                         sigmaProp(false)
                     } else {
-                        val repayment = auction(0)
-                        val openingBps = auction(1)
-                        val floorBps = auction(2)
-                        val length = auction(3)
-                        val threshold = auction(5)
-                        val began = auction(6)
-                        val sinceRaw = HEIGHT.toLong - began
-                        val since = if (sinceRaw < 0L) 0L else if (sinceRaw > length) length else sinceRaw
-                        // The target times 10000 * length, so the comparison needs no division.
-                        val owed = repayment.toBigInt * (openingBps.toBigInt * length.toBigInt -
-                            (openingBps - floorBps).toBigInt * since.toBigInt)
-                        // Currency the vault holds before and after the sale. What it already
-                        // holds is not part of the lot, stays, and counts towards the target.
-                        val before = if (paysERG) SELF.value else assets.fold(0L, {
-                            (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a
-                        })
-                        val after = if (paysERG) {
-                            next.value
-                        } else if (next.tokens.size > 1 && next.tokens(1)._1 == currency) {
-                            next.tokens(1)._2
-                        } else -1L
-                        // State 1 sells the whole lot. State 4 sells only its thin items, those under the
-                        // in-kind threshold: every other lot token stays, and so does a token currency's
-                        // nanoERG unless it is thin too. What stays splits pro rata in the claims.
+                        // State 1 sells the lot in parts. State 4 sells only its thin items, those under the
+                        // in-kind threshold, all at once: every other lot token stays, and so does a token
+                        // currency's nanoERG unless it is thin too. What stays splits pro rata in the claims.
                         val excess = state == 4.toByte
-                        val kept = assets.filter { (t: (Coll[Byte], Long)) =>
-                            excess && t._1 != currency && t._2 >= threshold
+                        val openingBps = auction(1)
+                        val halving = auction(3)
+                        val threshold = auction(5)
+                        val left = auction(7)
+                        val remains = nextAuction(7)
+                        val elapsed = HEIGHT.toLong - auction(6)
+
+                        val unitsOf = { (b: Box) => b.tokens.fold(0L, {
+                            (a: Long, t: (Coll[Byte], Long)) => if (t._1 == currency) a + t._2 else a
+                        }) }
+                        // What must stay of an amount in the lot.
+                        val stays = { (n: Long) =>
+                            if (excess) { if (n >= threshold) n else 0L }
+                            else ((n.toBigInt * remains.toBigInt + (left - 1L).toBigInt) / left.toBigInt).toLong
                         }
-                        val keepsERG = excess && !paysERG && SELF.value - 1000000L >= threshold
-                        // The vault keeps, in this order: the reserve, the currency (token currency), the
-                        // items that stay. With an ERG currency the nanoERG is the currency and stays anyway.
-                        val leftOver = if (paysERG) {
-                            next.tokens == SELF.tokens.slice(0, 1).append(kept)
-                        } else {
-                            next.tokens == SELF.tokens.slice(0, 1).append(Coll((currency, after))).append(kept) &&
-                            next.value >= (if (keepsERG) SELF.value else 1000000L)
-                        }
-                        // State 1: the vault reaches the target. State 4: the buyer adds the excess
-                        // price, repayment * opening * (length - since) / (10000 * length), which
-                        // must still be above zero, so a sale ends strictly before the fall does.
-                        val priced = if (state == 1.toByte) {
-                            after.toBigInt * 10000L.toBigInt * length.toBigInt >= owed
-                        } else {
-                            since < length &&
-                            (after.toBigInt - before.toBigInt) * 10000L.toBigInt * length.toBigInt >=
-                                repayment.toBigInt * openingBps.toBigInt * (length - since).toBigInt
-                        }
+                        val kept = assets.filter { (t: (Coll[Byte], Long)) => t._1 != currency && stays(t._2) > 0L }
+                        val proceeds = next.tokens.slice(1, next.tokens.size)
+                        val rest = proceeds.filter { (t: (Coll[Byte], Long)) => t._1 != currency }
+                        val leftOver =
+                            next.tokens(0) == SELF.tokens(0) && proceeds.size <= rest.size + 1 && rest.size == kept.size &&
+                            kept.indices.forall { (i: Int) =>
+                                rest(i)._1 == kept(i)._1 && rest(i)._2 >= stays(kept(i)._2)
+                            } && (paysERG || next.value - 1000000L >= stays(SELF.value - 1000000L))
+
+                        // The price as a fraction of M in state 1, of the opening in state 4.
+                        val halvings = if (elapsed / halving > 40L) 40L else elapsed / halving
+                        val over = (2L * halving - elapsed % halving).toBigInt
+                        val under = 2L.toBigInt * halving.toBigInt * 1L.toBigInt.shiftLeft(halvings.toInt)
+                        val floored = !excess && over * openingBps.toBigInt < under * auction(2).toBigInt
+                        val top = if (floored) auction(2).toBigInt else over
+                        val bottom = (if (floored) openingBps.toBigInt else under) * 10000L.toBigInt
+                        val base = auction(0).toBigInt * openingBps.toBigInt -
+                            (if (excess) 0L else auction(8)).toBigInt * 10000L.toBigInt
+                        val price = (base * top + bottom - 1L.toBigInt) / bottom
+                        // Currency already held is not part of the lot, and stays.
+                        val paid = (if (paysERG) next.value else unitsOf(next)).toBigInt -
+                            (if (paysERG) SELF.value else unitsOf(SELF)).toBigInt
                         sigmaProp(
-                            carried && nextAuction(6) == began && leftOver &&
-                            next.R6[Byte].get == 2.toByte &&
-                            length >= 1L && after >= before && priced
+                            carried && leftOver && nextAuction == auction.updated(7, remains) &&
+                            next.R6[Byte].get == (if (remains == 0L) 2.toByte else 1.toByte) &&
+                            (remains == 0L || (!excess && remains > 0L && left - remains >= 100000L)) &&
+                            (!excess || elapsed < auction(4)) &&
+                            paid * 1000000000L.toBigInt >= price * (if (excess) 1000000000L else left - remains).toBigInt
                         )
                     }
                 }
@@ -343,13 +350,10 @@
                     } else {
                         val next = OUTPUTS(nextIndex)
                         val state = SELF.R6[Byte].get
-                        // An open auction blocks claims: state 1 until its expiry, state 4 until its
-                        // price reaches zero at the end of the fall. A claim made after that takes
-                        // the unsold lot in kind and closes the auction.
+                        // An open auction blocks claims until its expiry. A claim made after that takes
+                        // what is unsold in kind and closes the auction.
                         val open = state == 1.toByte || state == 4.toByte
-                        val ended = if (state == 4.toByte) HEIGHT.toLong >= auction(6) + auction(3)
-                            else HEIGHT.toLong >= auction(6) + auction(4)
-                        val claimable = !open || ended
+                        val claimable = !open || HEIGHT.toLong >= auction(6) + auction(4)
                         val nextState = if (open) 3.toByte else state
 
                         val paidERG = (SELF.value.toBigInt * burned.toBigInt / outstanding.toBigInt).toLong

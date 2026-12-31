@@ -33,11 +33,14 @@ class SigmaFiCliSpec extends AnyPropSpec with Matchers {
     }
   }
 
-  property("a standard fill's --fee-reserve has the same 0.05 ERG default and floor") {
+  property("a standard fill's --fee-reserve defaults to 0.05 ERG and goes down to 0.005") {
     SigmaFiCli.reserve(fillArgs(), "fee-reserve") shouldBe 50000000L
     SigmaFiCli.reserve(fillArgs("--fee-reserve", "0.2"), "fee-reserve") shouldBe 200000000L
     intercept[CliError](SigmaFiCli.reserve(fillArgs("--fee-reserve", "0.002"), "fee-reserve")).message shouldBe
-      "--fee-reserve must be at least 0.05 ERG"
+      "--fee-reserve must be at least 0.005 ERG"
+    SigmaFiCli.reserve(fillArgs("--fee-reserve", "0.005"), "fee-reserve") shouldBe 5000000L
+    // The first generation keeps its floor.
+    intercept[CliError](SigmaFiCli.batchingFee(fillArgs("--batching-fee", "0.005"))).message shouldBe "--batching-fee must be at least 0.05 ERG"
   }
 
   property("the shell splits a line on whitespace and keeps quoted text together") {

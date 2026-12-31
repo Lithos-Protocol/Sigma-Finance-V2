@@ -3,8 +3,8 @@
 Updated 2026-11-16. Pricing is **fixed** or **yield**, nothing else: NAV (accrued-value) pricing and
 price margins were removed on that date. A yield can move in a straight line between two points in
 time, so an order or ask can rise or fall without updates, and a lend offer bids a yield **curve**
-across maturities. The interpreter and client specs validate these paths offline; none of the new
-paths has been broadcast or tested against a live node. Current trees, hashes and addresses are
+across maturities. The interpreter and client specs validate these paths offline, and
+[the live test](../README.MD#live-test) runs them on mainnet ([coverage](#live-test-coverage)). Current trees, hashes and addresses are
 generated in [ZC_STANDARD_REFERENCE.md](./ZC_STANDARD_REFERENCE.md).
 
 ## Contracts and policies
@@ -92,7 +92,8 @@ paid * (B * L + Y * D) >= F * B * L          i.e.  paid >= F / (1 + yield * D / 
 ```
 
 Products are widened to BigInt; there is no on-chain division, so the boundary is exact to one raw
-unit. The fixed principal or ask floor still binds. Fees are not included.
+unit. The least payment that passes is therefore the quotient rounded up, for each purchase on its own, so splitting
+one into parts never lowers the total. The fixed principal or ask floor still binds. Fees are not included.
 
 - **Rising yield**: the price falls while the box waits. A borrower who wants 8% now but would accept
   12% by expiry posts `--yield 8 --end-yield 12`.
@@ -216,7 +217,9 @@ Lender yield is a lower limit on the return it accepts (a maximum cost). Ignorin
 an ask offering 10% can cross a bid requiring 8%; one offering 6% cannot. For an ERG offer its cost
 includes the batcher fee: `cost = price + batcherFee`. A token offer pays fees separately in ERG,
 with a reward proportional to original capital filled, a proportional total ERG spending cap, and a
-minimum 1% fill of original capital. See [the fee-budget rules](./AUDIT_REVIEW_2026-11-14.md#token-rewards-and-total-erg-protection).
+minimum 1% fill of original capital. A fill's reward is `floor(reward budget × price / original capital)`, and one under
+0.002 ERG refuses the fill. The ERG leaving with it, box funding and reserves included, is at most
+`floor(ERG budget × price / original capital)`.
 Equal rates may fail to match: short durations or small share fills may earn so little interest
 that the batcher fee exceeds it. On a 60-block loan, leaving room for a 0.005 ERG fee on a 0.12 ERG
 repayment takes a yield in the tens of thousands of percent.
@@ -302,7 +305,7 @@ so a holder paid collateral in kind can turn it back into the repayment asset. S
 |---|---|
 | A | Fixed-maturity order at a yield falling from 50% to 20%; Selective shares sold at a yield rising from 5% to 10%, partial wallet fill, repayment and claims |
 | B | On-close order at a 50% yield; recollateralization and repayment from collateral |
-| D/E | A curve offer fills a guarded order whose yield rises from 100000% to 120000%, buys the unit back from an ask falling from 100000% to 80000%, and buys guarded Dutch shares at 400000%; bond D's Dutch vault already holds its floor, so its thin lot sells in an excess auction (state 4) |
+| D/E | A curve offer fills a guarded order whose yield rises from 100000% to 120000%, buys the unit back from an ask falling from 100000% to 80000%, and buys guarded Dutch shares at 400000%; bond D's collateral finds no buyer, and its Dutch vault already holds its floor, so its thin lot sells in an excess auction (state 4) |
 | G | On-close order at 50000%, matched by the batch runner with delivery into Selective shares; final claim un-fractionalizes the unit and `extinguish` closes the live bond directly |
 | K | A rising-yield order refunded at expiry, and a SigUSD yield order cancelled after a refused guarded fill |
 | L | Lot auctions: one bought, one refunded after expiry, one cancelled |
@@ -312,5 +315,4 @@ so a holder paid collateral in kind can turn it back into the repayment asset. S
 The live loans last tens to hundreds of blocks, so yields that leave room for batcher fees are in the
 thousands of percent. Confirmation checks compare actual principal payments with the bond records,
 preserve checks of non-price terms, and verify each ask's committed yield points. `LivePricingSpec`
-executes the actual plan commands offline; the updated plan still needs a user-run node session for
-live evidence.
+executes the actual plan commands offline, and `sbt livetest` runs them on mainnet.

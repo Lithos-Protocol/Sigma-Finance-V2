@@ -1,0 +1,60 @@
+{
+    // PROTOTYPE, tests only. Operation 2 of the accrual experiment. Var 4 Int continuation,
+    // absent only for the terminal burn. Direct spends only: intents are refused.
+    // CONST_REPAYMENT_TOKEN empty for ERG. CONST_ACCRUAL true prices unswept claims on a
+    // straight line from purchase price to face. False prices them at face.
+    // R4 Coll[Long] = count, face, principal, slope, liquidation reserves.
+    // Slope is the sum of floor((face - price) * 10^6 / blocks left at purchase).
+    // All positions share maturity M, so F - slope * (M - h) / 10^6 is the sum of the lines.
+    // Flooring the slope can only raise the value, against the entrant.
+    //
+    // ASSUMPTIONS: the guard preserves terms, identity and shape. A settled but unswept
+    // claim still counts on its line. Reserves are the nominal funding returned by a sweep.
+    val terms = SELF.R5[Coll[Long]].get
+    val state = SELF.R4[Coll[Long]].get
+    val id = SELF.tokens(0)._1
+    val reserve = SELF.tokens(0)._2
+    val issued = 2000000000000001L
+    val supply = issued - reserve
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val index = getVar[Int](4)
+    val closed = !index.isDefined
+    val next = if (closed) SELF else OUTPUTS(index.get)
+    val before = if (erg) SELF.value - 1000000L else if (SELF.tokens.size == 3) SELF.tokens(2)._2 else 0L
+    val after = if (erg) next.value - 1000000L else if (next.tokens.size == 3) next.tokens(2)._2 else 0L
+    val delta = if (closed) supply else next.tokens(0)._2 - reserve
+    val intentHash = SELF.R6[Coll[Byte]].get.slice(64, 96)
+    val direct = INPUTS.forall { (b: Box) => blake2b256(b.propositionBytes) != intentHash }
+    val preserved = next.R4[Coll[Long]].get == state
+
+    if (!direct || !preserved || delta == 0L) {
+        sigmaProp(false)
+    } else if (delta < 0L) {
+        val shares = (-delta).toBigInt
+        val amount = after - before
+        val scale = 1000000L.toBigInt
+        val allowance = if (erg) state(4) + 2000000L * state(0) else 0L
+        val discount = if (CONST_ACCRUAL) state(3).toBigInt * (terms(2) - HEIGHT.toLong).toBigInt else 0L.toBigInt
+        val nav = (before.toBigInt + state(1).toBigInt + allowance.toBigInt) * scale - discount
+        val fair = nav > 0L.toBigInt && shares * nav <= amount.toBigInt * supply.toBigInt * scale
+        // SigUSD entrants also buy into the ERG operating reserve.
+        val backing = (SELF.value - 1000000L).toBigInt + state(4).toBigInt + 3000000L.toBigInt * state(0).toBigInt
+        val funded = erg || (next.value - SELF.value).toBigInt * supply.toBigInt >= shares * backing
+        sigmaProp(HEIGHT.toLong < terms(6) && amount >= terms(13) && fair && funded)
+    } else {
+        val limit = (before.toBigInt * delta.toBigInt / supply.toBigInt).toLong
+        val limitERG = ((SELF.value - 1000000L).toBigInt * delta.toBigInt / supply.toBigInt).toLong
+        val conserved = if (closed) {
+            val total = INPUTS.fold(0L, { (a: Long, b: Box) =>
+                b.tokens.fold(a, { (s: Long, t: (Coll[Byte], Long)) => if (t._1 == id) s + t._2 else s })
+            })
+            val burned = OUTPUTS.forall { (b: Box) =>
+                b.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != id && t._1 != SELF.tokens(1)._1 }
+            }
+            total == issued && burned
+        } else {
+            delta < supply && SELF.value - next.value <= limitERG && (erg || before - after <= limit)
+        }
+        sigmaProp(HEIGHT.toLong >= terms(2) && state == Coll(0L, 0L, 0L, 0L, 0L) && conserved)
+    }
+}

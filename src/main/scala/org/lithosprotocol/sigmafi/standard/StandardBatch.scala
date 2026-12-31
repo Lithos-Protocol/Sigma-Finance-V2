@@ -4,7 +4,7 @@ package standard
 import org.lithosprotocol.sigmafi.app.Protocol._
 import org.lithosprotocol.sigmafi.app._
 import org.ergoplatform.appkit.ErgoValue
-import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, UTXO}
 
 import scala.collection.mutable
 import scala.util.Try
@@ -15,10 +15,18 @@ import scala.util.Try
  * or a liquidation also names its `packBox`: such work shares a transaction with others through `pack`.
  * `agedInputs` marks a bond refresh, whose transaction may spend only boxes at least 60 blocks old (EIP-39), so
  * it packs only with other bond refreshes.
+ * `group` names the boxes of others it serves together, so that one that fails does not hold back the rest.
+ * `ownFunds` marks a trade of the batcher's own ERG rather than a job for a fee, which a batch run leaves out unless asked.
  */
 case class Work(summary: String, command: String, reward: Long, spends: Set[String], packBox: Option[String] = None,
-                agedInputs: Boolean = false) {
+                agedInputs: Boolean = false, ownFunds: Boolean = false, group: Option[WorkGroup] = None) {
   def packable: Boolean = packBox.isDefined
+}
+
+/** Work on several boxes with one command: `command` followed by their ids. `parts` are those ids and the fee each pays. */
+case class WorkGroup(command: String, parts: Seq[(String, Long)]) {
+  def one(id: String): String = s"$command $id"
+  def all: String = s"$command ${parts.map(_._1).mkString(" ")}"
 }
 
 /** A scan's work, and what it passed over because no batcher can serve it, with why. */
@@ -63,12 +71,13 @@ trait StandardBatch extends AppBase { self: StandardApp =>
 
   private[standard] def offerRefund(o: StdOffer): Piece = {
     if (height.toLong < o.expiry) fail(s"the offer expires at height ${o.expiry}; it can be refunded from then on")
-    if (o.batcherFee < 0L || o.batcherFee > o.box.value - MinBox) fail("the offer's fee leaves no box minimum: only its owner can cancel it")
-    val refund = UTXO(Contract(ownerTree(o.ownerHash, o.box, "offer owner")), o.box.value - o.batcherFee, o.box.tokens,
+    if (o.batcherFee < 0L) fail("the offer's fee is negative: only its owner can cancel it")
+    val taken = if (o.batcherFee <= o.box.value - MinBox) o.batcherFee else 0L
+    val refund = UTXO(Contract(ownerTree(o.ownerHash, o.box, "offer owner")), o.box.value - taken, o.box.tokens,
       Seq(bytesValue(o.box.id.getBytes)))
-    Piece(o.box.id.toString, i => o.box.withCtxVar(0.toByte, intValue(i)), Seq(refund), o.batcherFee,
+    Piece(o.box.id.toString, i => o.box.withCtxVar(0.toByte, intValue(i)), Seq(refund), taken,
       s"returns ${Fmt.contents(refund.value, refund.tokens)} to the owner of offer ${o.box.id}, for its " +
-        s"${Fmt.erg(o.batcherFee)} batcher fee")
+        s"${Fmt.erg(taken)} batcher fee")
   }
 
   private[standard] def askRefund(ask: StdAsk): Piece = {
@@ -82,40 +91,71 @@ trait StandardBatch extends AppBase { self: StandardApp =>
 
   private[standard] def lotRefund(lot: StdLot): Piece = {
     if (height.toLong < lot.expiry) fail(s"the lot expires at height ${lot.expiry}; it can be refunded from then on")
-    if (lot.refundFee < 0L || lot.box.value - lot.refundFee < MinBox)
-      fail("the lot's refund fee leaves no box minimum: only its seller can cancel it")
-    val refund = UTXO(Contract(ownerTree(lot.sellerHash, lot.box, "seller")), lot.box.value - lot.refundFee, lot.box.tokens,
+    if (lot.refundFee < 0L) fail("the lot's refund fee is negative: only its seller can cancel it")
+    val taken = if (lot.refundFee <= lot.box.value - MinBox) lot.refundFee else 0L
+    val refund = UTXO(Contract(ownerTree(lot.sellerHash, lot.box, "seller")), lot.box.value - taken, lot.box.tokens,
       Seq(bytesValue(lot.box.id.getBytes)))
-    Piece(lot.box.id.toString, i => lot.box.withCtxVar(0.toByte, intValue(i)), Seq(refund), lot.refundFee,
-      s"returns lot ${lot.box.id} to its seller, for its ${Fmt.erg(lot.refundFee)} refund fee")
+    Piece(lot.box.id.toString, i => lot.box.withCtxVar(0.toByte, intValue(i)), Seq(refund), taken,
+      s"returns lot ${lot.box.id} to its seller, for its ${Fmt.erg(taken)} refund fee")
+  }
+
+  /** The oracle price an early liquidation of `b` reads: None from maturity on, or when the bond has no terms its rule accepts. */
+  private[standard] def liquidationOracle(b: StdBond): Option[OracleState] = protocol.ruleOf(b.liqHash) match {
+    case Some(OracleRatio(_)) if height.toLong < b.maturity && oracleTerms(b.market, b.payload).isDefined =>
+      val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
+      if (height.toLong + 1L - price.created > b.payload(1))
+        fail(s"the oracle price is from height ${price.created}, older than bond ${b.box.id} accepts (${b.payload(1)} blocks)")
+      Some(price)
+    case _ => None
   }
 
   /**
-   * A bond's liquidation: its rule from context var 0, its vault output named in var 1. An oracle-rule bond
-   * before maturity reads the oracle pool as data input 0. Its fee reserve goes to the runner.
+   * The outputs of a liquidation: the lender's vault, and the borrower's part when something is due at once. A vault that
+   * sells also gets the sale rule and its terms. The expressions want every vault stamped now, since a sale's last resort
+   * counts from its stamp.
+   */
+  private def liquidationOutputs(b: StdBond, does: Liquidation): Seq[UTXO] = {
+    def funded(u: UTXO, least: Long): UTXO = u.setValue(math.max(least, minBoxValue(u.setValue(math.max(least, MinBox)))))
+    val tag = bytesValue(b.box.id.getBytes)
+    def vault(ergs: Long, proceeds: Seq[Token], sale: Seq[ErgoValue[_]] = Nil): UTXO = funded(
+      UTXO(protocol.contracts.vault, MinBox, b.box.tokens.head +: proceeds, Seq(tag, ErgoValue.of(1.toByte)) ++ sale, Some(height)), ergs)
+    does match {
+      case s: SettleNow => vault(s.vaultErg, s.proceeds) +:
+        s.back.toSeq.map { case (erg, tokens) => funded(UTXO(Contract(bondBorrowerTree(b)), MinBox, tokens, Seq(tag)), erg) }
+      case StartSale(start) =>
+        bondBorrowerTree(b) // The vault names the borrower's script, so this transaction discloses it to whoever buys.
+        Seq(vault(b.collateralErg, b.collateral, Seq(bytesValue(protocol.contracts.saleRule.hashedValueBytes),
+          longsValue(b.repayment, start, height.toLong, SalePricing.Whole, b.heldRepaymentAsset), bytesValue(b.borrowerHash ++ b.market.tokenBytes))))
+    }
+  }
+
+  /** The bond with its rule in var 0, the vault output's index in var 1 and, when there is one, the borrower's in var 2. */
+  private def liquidationInput(b: StdBond, first: Int, refund: Boolean): InputUTXO = {
+    val rule = protocol.ruleOf(b.liqHash).getOrElse(fail(s"bond ${b.box.id} names a liquidation expression this client does not know"))
+    val input = b.box.withCtxVar(0.toByte, bytesValue(rule.expression.valueBytes)).withCtxVar(1.toByte, intValue(first))
+    if (refund) input.withCtxVar(2.toByte, intValue(first + 1)) else input
+  }
+
+  /**
+   * A liquidation: it starts the sale of a bond's collateral, or settles a bond that needs none. An early one reads the
+   * oracle pool as data input 0. The bond's fee reserve goes to the runner, less what it adds to outputs under their box minimum.
    */
   private[standard] def liquidation(b: StdBond): Piece = {
-    val rule = protocol.ruleOf(b.liqHash).getOrElse(fail(s"bond ${b.box.id} names a liquidation expression this client does not know"))
-    val matured = height.toLong >= b.maturity
-    val reads = rule match {
-      case AtMaturity(_) if !matured => fail(s"bond ${b.box.id} matures at height ${b.maturity}; it can be liquidated from then on")
-      case OracleRatio(_, _) if !matured =>
-        if (b.payload.size < 2) fail(s"bond ${b.box.id} has no oracle terms; it can be liquidated from maturity, height ${b.maturity}")
-        val price = readableOracle(oracleNow.getOrElse(fail("the node's index has no single USD oracle pool box")))
-        val (ratio, age) = (b.payload(0), b.payload(1))
-        if (height.toLong + 1L - price.created > age)
-          fail(s"the oracle price is from height ${price.created}, older than bond ${b.box.id} accepts ($age blocks)")
-        val below = protocol.ruleCover(b, price.price).exists { case (c, d) => c * 10000 < d * ratio }
-        if (!below) fail(s"bond ${b.box.id} is at ${protocol.ruleRatioBps(b, price.price).fold("?")(Units.percent)}, " +
-          s"not below its ${Units.percent(ratio)}; it can be liquidated at maturity, height ${b.maturity}")
-        Some(price)
-      case _ => None
+    val reads = liquidationOracle(b)
+    protocol.liquidationOf(b, height.toLong, reads.map(_.price)) match {
+      case Left(why) => fail(s"bond ${b.box.id}: $why")
+      case Right(does) =>
+        val outputs = liquidationOutputs(b, does)
+        val reward = b.box.value - outputs.map(_.value).sum
+        Piece(b.box.id.toString, i => liquidationInput(b, i, outputs.size > 1), outputs, reward,
+          s"liquidates bond ${b.box.id} (${b.market}), for ${Fmt.erg(reward)} of its fee reserve: " + (does match {
+            case StartSale(start) => s"its collateral goes on sale from ${Units.percent(start)} of the repayment until " +
+              s"${Units.amount(debtOf(b.repayment).toLong, b.market)} is raised (`buy-lot ${b.asset}`)"
+            case s: SettleNow if s.whole => "all the collateral goes to the lender"
+            case s: SettleNow => s"${Fmt.contents(outputs.head.value, s.proceeds)} to the lender" +
+              outputs.lift(1).fold("")(o => s", ${Fmt.contents(o.value, o.tokens)} back to the borrower")
+          }), reads)
     }
-    val vault = UTXO(protocol.contracts.vault, b.box.value - b.feeReserve, b.box.tokens,
-      Seq(bytesValue(b.box.id.getBytes), ErgoValue.of(1.toByte)))
-    Piece(b.box.id.toString,
-      i => b.box.withCtxVar(0.toByte, bytesValue(rule.expression.valueBytes)).withCtxVar(1.toByte, intValue(i)),
-      Seq(vault), b.feeReserve, s"liquidates bond ${b.box.id} (${b.market}), for its ${Fmt.erg(b.feeReserve)} fee reserve", reads)
   }
 
   /**
@@ -161,7 +201,11 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     val boxes = boxIds.distinct.map(unspent)
     boxes.flatMap(protocol.asWrapVault) match {
       case Seq(v) if boxes.size == 1 => wrapRefresh(v)
-      case Seq() => packed(s"Refresh ${boxes.size} box(es)", boxes.map(refreshPiece))
+      case Seq() => boxes.flatMap(series.asPool) match {
+        case Seq(p) if boxes.size == 1 => refreshPool(p)
+        case Seq() => packed(s"Refresh ${boxes.size} box(es)", boxes.map(b => series.asSlot(b).fold(refreshPiece(b))(slotRefresh)))
+        case _ => fail("a series pool is refreshed on its own: refresh each one by itself")
+      }
       case _ => fail("a wrap vault must be its refresh's only input: refresh each one by itself")
     }
   }
@@ -207,7 +251,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
         .orElse(protocol.asBond(box).map(b => if (refreshable(box.input.getCreationHeight.toLong, height.toLong) &&
           (Try(liquidation(b)).isFailure || b.feeReserve == 0L)) refreshPiece(box) else liquidation(b)))
         .orElse((protocol.asSettlement(box) orElse protocol.asShareVault(box)).map(_ => refreshPiece(box)))
-        .getOrElse(fail(s"$id is not a ZC Standard order, offer, ask, lot, bond or vault"))
+        .orElse(seriesOrderRefund(box))
+        .orElse(series.asSlot(box).map(slotRefresh))
+        .getOrElse(fail(s"$id is not a ZC Standard order, offer, ask, lot, bond, vault, series order or series position"))
     }
     packed(s"Pack ${pieces.size} refund(s), liquidation(s) and refresh(es)", pieces)
   }
@@ -252,7 +298,8 @@ trait StandardBatch extends AppBase { self: StandardApp =>
         r.dutch.fold(" (plain fractional)")(_ => AuctionTerms.fromLongs(r.auction).fold(" (Dutch pair)")(a => s" (${a.kind})")),
         s"mint-shares ${r.box.id}", r.mintFee, Set(r.box.id.toString))
     }
-    val settled = settlements().map(s => s.asset -> s).toMap
+    // A vault still on sale is pulled once its price is down to the debt.
+    val settled = settlements().filter(_.collectable(now)).map(s => s.asset -> s).toMap
     shareVaults().filter(v => v.holding && settled.contains(v.bondAsset) && v.pullFee >= 0L && v.pullFee <= v.box.value &&
       alone(v.pullFee) && Try(pull(v.box.id.toString)).isSuccess).foreach { v =>
       work += Work(s"pull the settled bond ${v.bondAsset} into its share vault", s"pull ${v.box.id}", v.pullFee,
@@ -261,14 +308,9 @@ trait StandardBatch extends AppBase { self: StandardApp =>
 
     val liveBonds = self.bonds()
     liveBonds.foreach { b =>
-      val rule = protocol.ruleOf(b.liqHash)
-      val due = rule.isDefined && (now >= b.maturity || ((rule, usableOracle) match {
-        case (Some(OracleRatio(_, _)), Some(o)) if b.payload.size >= 2 =>
-          next - o.created <= b.payload(1) && protocol.ruleCover(b, o.price).exists { case (c, d) => c * 10000 < d * b.payload(0) }
-        case _ => false
-      }))
-      if (due && b.feeReserve > 0L)
-        work += packWork(s"liquidate bond ${b.box.id} (${b.market})", s"liquidate ${b.box.id}", b.feeReserve, b.box.id.toString)
+      // Starting a sale pays the fee reserve. Buying takes the buyer's own money, so it is left to `buy-lot`.
+      Try(liquidation(b)).toOption.filter(_.reward > 0L).foreach(p =>
+        work += packWork(s"liquidate bond ${b.box.id} (${b.market})", s"liquidate ${b.box.id}", p.reward, b.box.id.toString))
     }
 
     // Paid refreshes: anything more than two years old that pays a bounty. A bond that is also due is liquidated
@@ -330,10 +372,16 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     // Shares carry their auction terms in their mint request: one lookup per share token, whatever the offers.
     val mintRequests = mutable.Map.empty[String, Option[StdShareRequest]]
     def mintRequest(shareId: org.ergoplatform.sdk.ErgoId) = mintRequests.getOrElseUpdate(shareId.toString, shareMintRequest(shareId))
+    // Units of a series: its pool and slots are read once, whatever the offers.
+    val unitPools = mutable.Map.empty[String, Option[(SeriesPool, Seq[SeriesPosition])]]
+    def unitPool(token: org.ergoplatform.sdk.ErgoId) =
+      unitPools.getOrElseUpdate(token.toString, Try(seriesOf(token)).toOption.flatten.map(p => p -> positions(p)))
     val taken = mutable.Set.empty[String]
     allOffers.filter(o => next < o.expiry && alone(o.fillFee(o.capital)) && served(o.ownerHash, o.box, "lend offer", "owner"))
       .sortBy(o => (-o.fillFee(o.capital), o.box.id.toString)).foreach { o =>
-        val fromOrders = orderSources.filter(x => x.market == o.market && !taken(x.box.id.toString)).flatMap { original =>
+        type Match = (BigInt, String, Work, () => Prepared)
+        // Anyone can post an offer or an order with any terms, so one that cannot be read is no match, never an end to the scan.
+        val fromOrders: Seq[Match] = orderSources.filter(x => x.market == o.market && !taken(x.box.id.toString)).flatMap { original => Try[Option[Match]] {
           // A window order matches at the maturity zcs1's rule picks for this offer, if any maturity in it suits both.
           val chosen = if (original.window) windowMaturity(o, original, usableOracle) else Some(orderMaturity(original, height.toLong))
           chosen.flatMap { maturity =>
@@ -344,14 +392,15 @@ trait StandardBatch extends AppBase { self: StandardApp =>
             else Some((impliedYield(o, order.repayment, order.principal, 1L, 1L, maturity), order.box.id.toString,
               Work(s"fill order ${order.box.id} from offer ${o.box.id}" + (if (original.window) s" at maturity $maturity" else ""),
                 s"match-offer ${o.box.id} --order ${order.box.id}" + (if (original.window) s" --maturity $maturity" else ""),
-                o.fillFee(order.principal), Set(o.box.id.toString, order.box.id.toString))))
+                o.fillFee(order.principal), Set(o.box.id.toString, order.box.id.toString)),
+              () => matchOrder(o.box.id.toString, order.box.id.toString, chosen.filter(_ => original.window))))
           }
-        }
-        val fromAsks = askSources.filter(a => a.market == o.market && !taken(a.box.id.toString)).flatMap { a =>
-          Try[Option[(BigInt, String, Work)]] {
-            val (asset, whole) = bondOf(a.token.id).get
-            val bond = liveBonds.find(_.asset == asset).get
-            val shares = a.token.id != asset
+        }.toOption.flatten.toSeq }
+        val fromAsks: Seq[Match] = askSources.filter(a => a.market == o.market && !taken(a.box.id.toString)).flatMap { a =>
+          Try[Option[Match]] {
+            val claimed = unitPool(a.token.id).filter(_ => o.unitRule.isDefined)
+              .map { case (p, held) => unitClaim(o, p, held, usableOracle).fold(fail, identity) }
+            val (asset, whole) = claimed.fold(bondOf(a.token.id).get)(c => a.token.id -> c.pool.supply)
             def affordableUnits(u: Long): Boolean = Try(askPrice(a, u)._1).toOption.exists { p =>
               if (o.market.token.isEmpty) {
                 val eff = math.max(p, MinBox)
@@ -377,22 +426,37 @@ trait StandardBatch extends AppBase { self: StandardApp =>
             if (units < 1L || (units < a.minFill && units != a.token.amount)) None
             else {
               val price = if (o.market.token.isEmpty) math.max(askPrice(a, units)._1, MinBox) else askPrice(a, units)._1
-              // As match-offer: shares only when the offer buys them and their auction is inside its bounds.
-              if (shares && mintRequest(a.token.id).forall(req => shareRefusal(o, req).nonEmpty)) None
-              else if (!alone(o.fillFee(price)) || offerRefusal(o, bond, price, units, whole, usableOracle, shares = shares).nonEmpty ||
-                saleGuardRefusal(a, bond, usableOracle).nonEmpty) None
-              else Some((impliedYield(o, bond.repayment, price, units, whole, bond.maturity), a.box.id.toString,
-                Work(s"buy $units of ${a.token.id} from ask ${a.box.id} with offer ${o.box.id}",
-                  s"match-offer ${o.box.id} --ask ${a.box.id}" + (if (units != a.token.amount) s" --amount $units" else ""),
-                  o.fillFee(price), Set(o.box.id.toString, a.box.id.toString))))
+              def found(repayment: Long, maturity: Long): Match =
+                (impliedYield(o, repayment, price, units, whole, maturity), a.box.id.toString,
+                  Work(s"buy $units of ${a.token.id} from ask ${a.box.id} with offer ${o.box.id}",
+                    s"match-offer ${o.box.id} --ask ${a.box.id}" + (if (units != a.token.amount) s" --amount $units" else ""),
+                    o.fillFee(price), Set(o.box.id.toString, a.box.id.toString)),
+                  () => matchAsk(o.box.id.toString, a.box.id.toString, Some(units)))
+              if (!alone(o.fillFee(price))) None
+              else claimed match {
+                case Some(c) => if (unitRefusal(o, c, price, units).nonEmpty) None else Some(found(c.repayment, c.pool.terms.maturity))
+                case None =>
+                  val bond = liveBonds.find(_.asset == asset).get
+                  val shares = a.token.id != asset
+                  // As match-offer: shares only when the offer buys them and their auction is inside its bounds.
+                  if (shares && mintRequest(a.token.id).forall(req => shareRefusal(o, req).nonEmpty)) None
+                  else if (offerRefusal(o, bond, price, units, whole, usableOracle, shares = shares).nonEmpty ||
+                    saleGuardRefusal(a, bond, usableOracle).nonEmpty) None
+                  else Some(found(bond.repayment, bond.maturity))
+              }
             }
           }.toOption.flatten.toSeq
         }
-        (fromOrders ++ fromAsks).sortBy { case (y, id, _) => (-y, id) }.headOption.foreach { case (_, id, w) =>
+        // A match that cannot be built, such as one whose continuation is too large, must not keep the source from other offers.
+        (fromOrders ++ fromAsks).sortBy { case (y, id, _, _) => (-y, id) }.find { case (_, _, _, built) =>
+          !walletAvailable || Try(built()).isSuccess
+        }.foreach { case (_, id, w, _) =>
           work += w
           taken += id
         }
       }
+    // Lend offers chose first, above; a series pool lends to what they left.
+    work ++= seriesWork(orderSources, askSources, taken.toSet, usableOracle)
     BatchScan(work.result(), skipped.values.toSeq)
   }
 
@@ -418,7 +482,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
    * spent at most once, and a command that failed is not tried again. `run` executes a command line and
    * says whether it worked. Returns each command with its outcome.
    */
-  def runBatch(run: String => Boolean, maxRounds: Int = DefaultRounds): Seq[(String, Boolean)] = {
+  def runBatch(run: String => Boolean, maxRounds: Int = DefaultRounds, refill: Boolean = false): Seq[(String, Boolean)] = {
     val spent = mutable.Set.empty[String]
     val failed = mutable.Set.empty[String]
     val log = mutable.ArrayBuffer.empty[(String, Boolean)]
@@ -427,7 +491,7 @@ trait StandardBatch extends AppBase { self: StandardApp =>
     while (progress && round < maxRounds) {
       round += 1
       progress = false
-      val fresh = batchScan().work.filterNot(_.spends.exists(spent.contains))
+      val fresh = batchScan().work.filter(w => refill || !w.ownFunds).filterNot(_.spends.exists(spent.contains))
       val (packable, single) = fresh.partition(_.packable)
       // Bond refreshes may spend only aged boxes (EIP-39), so they pack among themselves.
       val (aged, rest) = packable.partition(_.agedInputs)
@@ -447,7 +511,15 @@ trait StandardBatch extends AppBase { self: StandardApp =>
       packs.foreach { case (command, spends, chunk) =>
         if (!attempt(command, spends) && chunk.size > 1) chunk.filter(w => w.reward > minerFee).foreach(w => attempt(w.command, w.spends))
       }
-      single.foreach(w => attempt(w.command, w.spends))
+      // So is a group, which goes on without those that failed alone.
+      single.foreach { w => w.group match {
+        case None => attempt(w.command, w.spends)
+        case Some(g) =>
+          val left = g.copy(parts = g.parts.filterNot { case (id, _) => failed.contains(g.one(id)) })
+          val ids = g.parts.map(_._1).toSet
+          if (left.parts.map(_._2).sum > minerFee && !attempt(left.all, w.spends -- ids ++ left.parts.map(_._1)) && left.parts.size > 1)
+            left.parts.filter(_._2 > minerFee).foreach { case (id, _) => attempt(g.one(id), w.spends -- ids + id) }
+      }}
     }
     log.result()
   }

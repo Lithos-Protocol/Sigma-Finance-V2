@@ -2,6 +2,8 @@
     // Standard SigmaFi V2 bond vault.
     // Receives every ZC_Standard_Bond settlement. One vault serves every bond: it has no constants.
     // The holder of the circulating bond unit claims the whole box by burning all 3 units.
+    // After a default it may first sell what it holds, by a SALE RULE the bond's liquidation expression named.
+    // This contract holds no auction. It keeps custody around whatever rule R6 names.
     //
     // TOKENS
     // tokens(0): (bond asset, 2) - the reserve the bond carried here. Because supply is exactly 3,
@@ -9,15 +11,35 @@
     //   itself, off-chain and as a data input. A fake vault naming the asset cannot hold the reserve.
     // tokens(1..): settlement proceeds
     //
-    // REGISTERS (enforced by the bond, not read here)
-    // R4: Coll[Byte] - id of the bond box this settles
-    // R5: Byte - settlement path: 0 repaid, 1 liquidated
+    // REGISTERS
+    // R4: Coll[Byte] - id of the bond box this settles (enforced by the bond)
+    // R5: Byte - settlement path: 0 repaid, 1 liquidated (enforced by the bond)
+    // R6: Coll[Byte], only while a liquidated vault sells: blake2b256 of the serialized sale rule. Absent in a
+    //   plain vault. Whatever follows it belongs to the rule. ZC_Standard_VaultSale is the standard one.
+    // R6 is read only when R5 = 1. The bond does not check it, so a repayment may carry anything there, and
+    // reading a register of another type fails: a repayment must stay claimable whatever sits in it.
     //
-    // CLAIM (context var 9 absent)
+    // WHAT EVERY LIQUIDATION EXPRESSION MUST CHECK
+    // R6 of the vault it makes: absent for a plain vault, else exactly its own rule, with that rule's own
+    // registers. The bond pins only the script, the reserve, R4 and R5. An expression that says nothing about
+    // R6 lets whoever sends the liquidation name a rule of their own and take the collateral for nothing.
+    // It must also require a creation height near HEIGHT, or the last resort below could open at once.
+    //
+    // CLAIM (context vars 0 and 9 absent)
     // More of the asset than this box's reserve must be spent, and none may survive: the circulating
     // unit is presented and all 3 units are burned. Outputs are otherwise unconstrained, so a holder
     // may sweep any number of settled bonds in one transaction, and a consuming contract such as
     // ZC_Standard_FractionalVault can direct the proceeds into itself.
+    // A plain vault asks for nothing more. A selling one also needs its rule's consent: var 8 Coll[Byte], the
+    // serialized rule, which runs with this box as SELF and var 0 absent.
+    // LAST RESORT: a selling vault that has not moved for 21600 blocks (about 30 days) is claimed without the
+    // rule, so a rule that never passes cannot trap anything for good.
+    //
+    // PURCHASE (selling vault only). Var 0 Int successor index, var 8 Coll[Byte] the rule, and any the rule reads.
+    // The rule decides what may leave and at what price. This contract requires that the successor has this
+    // script, R4, R5 and the reserve, a creation height within 15 blocks of HEIGHT, and either the same R6, still
+    // selling, or none, a plain vault from then on. So a bad rule can lose the collateral, never the proof of
+    // who is owed, and no purchase can bring the last resort closer.
     //
     // REFRESH (anyone, once the box is more than 525600 blocks, about two years, old)
     // Context var 9: Int successor index. Storage rent lets anyone take a four-year-old box whose
@@ -26,6 +48,7 @@
     // a bounty, never taking it below 1000000 (a box at or under that is renewed for nothing). The
     // successor has this script, the same tokens, R4 and R5 and no more registers, and a creation
     // height within 1000 blocks of HEIGHT. The window and bounty match ZC_Standard_Bond's refresh.
+    // A selling vault left that long becomes a plain one: its last resort has been open for 23 months.
     //
     // ASSUMPTIONS
     // - The asset came from a verified ZC_Standard_Order mint: supply 3, reserve 2. For any other token the
@@ -33,6 +56,7 @@
     // - Value sent here outside a bond settlement is a gift to that asset's holder.
     // - A lost circulating unit strands the proceeds. No timeout or sweep authority exists.
     // - A refresh relies on someone sending it within the two years before rent is due.
+    // - Both parties agreed to the sale rule: the bond names the expression, and the expression names the rule.
 
     def numTokenInOutputs(tokenId: Coll[Byte]): Long = {
         OUTPUTS.fold(0L, { (a: Long, b: Box) =>
@@ -78,6 +102,23 @@
             )
         }
     } else {
-        sigmaProp(numTokenInInputs(asset) > reserve && numTokenInOutputs(asset) == 0L)
+        // The order matters: R6 is not read, and cannot fail, unless R5 says that the bond was liquidated.
+        val selling = SELF.R5[Byte].getOrElse(0.toByte) == 1.toByte && SELF.R6[Coll[Byte]].isDefined
+        val nextIndex = getVar[Int](0)
+        val buying = selling && nextIndex.isDefined
+
+        val step = if (buying) {
+            val next = OUTPUTS(nextIndex.get)
+            next.propositionBytes == SELF.propositionBytes &&
+            next.tokens(0) == SELF.tokens(0) &&
+            next.creationInfo._1 >= HEIGHT - 15 &&
+            next.R4[Coll[Byte]].get == SELF.R4[Coll[Byte]].get &&
+            next.R5[Byte].get == 1.toByte &&
+            (next.R6[Coll[Byte]].isDefined == false || next.R6[Coll[Byte]].get == SELF.R6[Coll[Byte]].get)
+        } else numTokenInInputs(asset) > reserve && numTokenInOutputs(asset) == 0L
+
+        if (!selling || (!buying && SELF.creationInfo._1 < HEIGHT - 21600)) sigmaProp(step)
+        else sigmaProp(step && blake2b256(getVar[Coll[Byte]](8).get) == SELF.R6[Coll[Byte]].get) &&
+            executeFromVar[SigmaProp](8)
     }
 }

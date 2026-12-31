@@ -37,7 +37,7 @@ case class StdLoan(market: Market, principal: Long, repayment: Long, collateralE
                    collateralTokens: Seq[Token], schedule: Schedule, rule: RuleChoice,
                    expiry: Long, expiryFee: Long, requestedMaturity: Option[Long] = None,
                    allowLiquidatable: Boolean = false, fillRatio: Option[Long] = None,
-                   price: Option[OrderPrice] = None)
+                   price: Option[OrderPrice] = None, auctionOpening: Option[Long] = None)
 
 /**
  * The ZC Standard set over a single Ergo node: the CLI's default commands. It builds with the pinned trees
@@ -48,16 +48,25 @@ case class StdLoan(market: Market, principal: Long, repayment: Long, collateralE
 class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, out: String => Unit = println,
                   val protocol: StandardProtocol = new StandardProtocol(), scripts: ScriptBook = new ScriptBook)
   extends AppBase(ctx, node, settings, out, scripts)
-    with StandardShares with StandardAsks with StandardOffers with StandardBatch with StandardWraps {
+    with StandardShares with StandardAsks with StandardOffers with StandardBatch with StandardWraps with StandardSeries
+    with StandardAuctionCheck with StandardSales {
 
   import StandardProtocol._
 
-  protected def nameOf(tree: ErgoTree): Option[String] = protocol.nameOf(tree)
+  protected def nameOf(tree: ErgoTree): Option[String] = protocol.nameOf(tree).orElse(series.nameOf(tree))
 
-  /** The borrower, owner or seller hash in each output's named-script register. */
+  /** The borrower, owner or seller hash in each output's named-script register. A series position names a borrower after its pool. */
   override protected def namedScripts(outputs: Seq[UTXO]): Seq[Array[Byte]] =
     outputs.flatMap { o =>
-      protocol.namedScriptRegister(o.contract.ergoTree).flatMap(r => o.registers.lift(r - 4))
+      def bytes(r: Int): Option[Array[Byte]] = o.registers.lift(r - 4)
+        .flatMap(v => Try(v.getValue.asInstanceOf[sigma.Coll[Byte]].toArray).toOption)
+      val inSeries = if (series.isSlot(o.contract.ergoTree)) bytes(7).filter(_.length == SeriesProtocol.SlotIds).map(SeriesProtocol.borrowerOf)
+        else if (series.isRequest(o.contract.ergoTree)) bytes(7).filter(_.length == SeriesProtocol.RequestHashes).map(_.take(32))
+        else if (series.namesOwner(o.contract.ergoTree)) bytes(4).filter(_.length == 32) else None
+      // A vault on sale names the borrower before the loan's currency.
+      val onSale = if (!sameTree(o.contract.ergoTree, protocol.contracts.vault.ergoTree) || o.registers.size < 5) None
+        else bytes(8).filter(b => b.length == 32 || b.length == 64).map(_.take(32))
+      inSeries ++ onSale ++ protocol.namedScriptRegister(o.contract.ergoTree).flatMap(r => o.registers.lift(r - 4))
         .flatMap(v => Try(v.getValue.asInstanceOf[sigma.Coll[Byte]].toArray).toOption)
         .filter(b => b.length == 32 || (protocol.isShareMint(o.contract.ergoTree) && b.length == 64)).map(_.take(32))
     }
@@ -72,8 +81,9 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
   def bonds(): Seq[StdBond] =
     decoded(node.unspentByTemplateHash(Base16.encode(protocol.bondTemplateHash))).flatMap(protocol.asBond)
 
+  /** Every bond vault, the earlier contract's included: loans of released clients still settle there. */
   def settlements(): Seq[StdSettlement] =
-    decoded(node.unspentByErgoTree(protocol.contracts.vault.ergoTreeHex)).flatMap(protocol.asSettlement)
+    Seq(protocol.contracts.vault.ergoTreeHex, StandardPins.EarlierVault).flatMap(t => decoded(node.unspentByErgoTree(t))).flatMap(protocol.asSettlement)
 
   /** Settled bond vault boxes holding `asset`'s reserve, via an O(1) indexed token lookup. */
   def settlementsOf(asset: ErgoId): Seq[StdSettlement] =
@@ -105,10 +115,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
    * proves nothing.
    */
   def originVerified(bond: StdBond): Boolean =
-    node.boxById(bond.asset.toString).exists { json =>
-      NodeJson.spentBy(json).isDefined &&
-        Try(NodeJson.box(json)).toOption.exists(o => protocol.orderMarket(o.input.getErgoTree).contains(bond.market))
-    }
+    spentOrigin(bond.asset.toString).exists(o => protocol.orderMarket(o.input.getErgoTree).contains(bond.market))
 
   /**
    * A bond asset's bond as its terms stand: the live bond, or once settled, the bond box the settlement
@@ -138,12 +145,13 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       .flatMap(j => Try(NodeJson.box(j)).toOption)
     (outputs.lift(0), outputs.lift(1).flatMap(protocol.asBond)) match {
       case (Some(issuing), Some(first)) =>
-        val expected = StandardMetadata.bond(StandardMetadata.BondFacts.of(first, protocol.ruleOf(first.liqHash)))
+        val facts = StandardMetadata.BondFacts.of(first, protocol.ruleOf(first.liqHash))
+        val expected = StandardMetadata.bond(facts)
         val inputIds = fill.toSeq.flatMap(_.hcursor.downField("inputs").focus.flatMap(_.asArray).getOrElse(Vector.empty))
           .flatMap(_.hcursor.downField("boxId").as[String].toOption).toSet
         val taggedDelivery = issuing.registers.size == 4 && bytesReg(issuing, 7)
           .exists(tag => tag.length == 32 && inputIds.contains(Base16.encode(tag)))
-        metadataIssues(issuing, expected, Seq(expected)) ++
+        metadataIssues(issuing, expected, Seq(expected, StandardMetadata.oldBond(facts))) ++
           (if (!protocol.isShareMint(issuing.input.getErgoTree) && issuing.registers.size > 3 && !taggedDelivery)
             Seq("its issuing box sets R7 to R9, which zcs1 leaves empty") else Seq.empty)
       case _ => Seq("cannot read the fill that minted it")
@@ -237,15 +245,24 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
    */
   def createOrder(loan: StdLoan): Prepared = {
     val m = loan.market
+    if (!m.hasOracle) {
+      if (loan.rule != MaturityChoice || loan.fillRatio.isDefined)
+        fail(s"no oracle prices $m, so a loan in it can only be liquidated from maturity: leave out the oracle rule and its fill guard")
+      if (loan.price.isDefined || loan.schedule.isInstanceOf[MaturityWindow])
+        fail(s"a loan in $m has a fixed principal, and a fixed maturity or a set duration: it takes no yield, curve or window")
+    }
     if (loan.principal <= 0L) fail("the principal must be positive")
     if (loan.repayment <= 0L) fail("the repayment must be positive")
     if (loan.collateralErg < MinBox) fail("the collateral must hold at least 0.001 ERG")
     if (loan.expiryFee < MinBatchingFee) fail(s"the expiry fee must be at least ${Fmt.erg(MinBatchingFee)}")
-    if (loan.collateralTokens.map(_.id).distinct.size != loan.collateralTokens.size) fail("list each collateral token once")
-    if (loan.collateralTokens.size > MaxCollateralTokens)
-      fail(s"at most $MaxCollateralTokens distinct collateral tokens are supported (so a liquidated bond fits " +
-        "inside a Dutch/Selective share vault on pull under Ergo's 4,096-byte box limit)")
+    if (repeatsToken(loan.collateralTokens)) fail("list each collateral token once")
+    val most = maxOrderTokens(m, loan.collateralTokens)
+    if (loan.collateralTokens.size > most)
+      fail(s"at most $most distinct collateral tokens are supported" + (if (most == MaxCollateralTokens) " (so a liquidated bond fits " +
+        "inside a Dutch/Selective share vault on pull under Ergo's 4,096-byte box limit)"
+        else s" here: a bond takes $MaxCollateralTokens, and one place stays free so that you can add $m to it later"))
     if (loan.expiry <= height.toLong + 1L) fail(s"the order's expiry ${loan.expiry} is not above the current height $height")
+    if (myTree.bytes.length > protocol.longestBorrower(m)) fail(longScript(myTree.bytes.length, m))
     val (maturityTerm, mode) = loan.schedule match {
       case FixedMaturity(h) =>
         if (h <= height.toLong + 2L) fail(s"maturity $h is not far enough above the current height $height")
@@ -265,19 +282,29 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         fail("--curve on an order needs --window: a fixed or on-close order has one maturity, so one yield prices it")
       case _ =>
     }
+    loan.auctionOpening.foreach { o =>
+      if (o < SalePricing.MinStart || o > SalePricing.MaxStart) fail(s"a sale at maturity starts at ${Units.percent(SalePricing.MinStart)} to " +
+        s"${Units.percent(SalePricing.MaxStart)} of the repayment, not ${Units.percent(o)}")
+    }
+    val (saleStart, startNotes) = startPrice(loan)
     val (rule, payload) = loan.rule match {
       case MaturityChoice =>
         if (loan.fillRatio.isDefined) fail("a fill guard needs the oracle liquidation rule")
-        (protocol.contracts.maturity, Seq.empty[Long])
+        (protocol.contracts.auctionRule, saleStart.toSeq)
       case OracleChoice(ratio, age) =>
         if (ratio <= 0L) fail("the liquidation ratio must be positive")
+        if (ratio > MaxRatio) fail(s"the liquidation ratio may be at most ${Units.percent(MaxRatio)}: a sale starts at 1.2 times it, and never above " +
+          s"${Units.percent(SalePricing.MaxStart)}, so a higher one would sell your collateral for less than it is worth")
         if (age < 1L || age > 100000L) fail("the oracle age must be 1 to 100000 blocks")
         loan.fillRatio.foreach { f =>
           if (f < ratio) fail(s"the fill guard's ratio ${Units.percent(f)} is under the liquidation ratio " +
             s"${Units.percent(ratio)}: a fill could then start a bond already liquidatable")
         }
-        // The fill guard reads its minimum at payload index 2, after the rule's ratio and oracle age.
-        (protocol.market(m).oracleRule, Seq(ratio, age) ++ loan.fillRatio.toSeq)
+        // The fill guard reads its minimum at payload index 2, after the rule's ratio and oracle age, and the rule
+        // the start price of a sale at maturity at index 3; without a guard, index 2 is only a placeholder.
+        val opening = saleStart.toSeq
+        (protocol.contracts.oracleRule, Seq(ratio, age) ++ (if (opening.isEmpty) loan.fillRatio.toSeq
+          else loan.fillRatio.getOrElse(0L) +: opening))
     }
     val coverNotes = loan.rule match {
       case MaturityChoice => Seq.empty[String]
@@ -291,7 +318,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         val lastFill = math.min(loan.expiry - 1L, h - 2L)
         if (h - lastFill >= (h - height.toLong) / 2L) Seq.empty
         else Seq(s"WARNING: a fill at height $lastFill leaves only ${h - lastFill} blocks to repay; from maturity on " +
-          "anyone may liquidate the bond, sending all the collateral to the lender. An earlier --expires-in leaves more")
+          "your collateral is sold to pay the debt and a 10% charge. An earlier --expires-in leaves more")
       case OnClose(_) | MaturityWindow(_, _) => Seq.empty
     }
     // One asset: an ERG loan's floor never binds; a token loan carries only box minimums beside its token.
@@ -300,7 +327,6 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       case Some(id) => (0L, MinBox, Seq(Token(id, loan.principal)))
     }
     val terms = Seq(loan.repayment, principalErg, floor, maturityTerm, loan.expiry, loan.expiryFee, mode) ++ payload
-    val c = protocol.market(m)
     val line = loan.price.collect { case YieldOrderPrice(startBps, endBps, endHeight) =>
       if (loan.schedule.isInstanceOf[MaturityWindow]) fail("a window order is priced by a curve, not a moving yield")
       val l = YieldLine(height.toLong, startBps, endHeight.getOrElse(loan.expiry), endBps.getOrElse(startBps))
@@ -317,14 +343,16 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       curve
     }
     val windowMax = loan.schedule match { case MaturityWindow(_, hi) => Seq(hi); case _ => Seq.empty[Long] }
-    val pricing = line.map(l => c.yieldOrderPricing -> l.terms).orElse(borrowCurve.map(cv =>
-      c.curveOrderPricing -> (windowMax ++ Seq(cv.maxBps) ++ cv.points.flatMap { case (y, d) => Seq(y, d) })))
+    // Only a market with an oracle has the priced order, its expressions and the guard: `full` refuses any other.
+    def full: MarketContracts = protocol.market(m)
+    val pricing = line.map(l => full.yieldOrderPricing -> l.terms).orElse(borrowCurve.map(cv =>
+      full.curveOrderPricing -> (windowMax ++ Seq(cv.maxBps) ++ cv.points.flatMap { case (y, d) => Seq(y, d) })))
     val coreRegs = Seq(longsValue(terms: _*), tokensValue(principalTokens), bytesValue(hashOf(myTree)), bytesValue(rule.hashedValueBytes))
-    val extraRegs = pricing.fold(loan.fillRatio.map(_ => bytesValue(c.fillGuard.hashedValueBytes)).toSeq) { case (expression, data) =>
+    val extraRegs = pricing.fold(loan.fillRatio.map(_ => bytesValue(full.fillGuard.hashedValueBytes)).toSeq) { case (expression, data) =>
       Seq(byteArraysValue(Seq(expression.hashedValueBytes,
-        if (loan.fillRatio.isDefined) c.fillGuard.hashedValueBytes else Array.emptyByteArray)), longsValue(data: _*))
+        if (loan.fillRatio.isDefined) full.fillGuard.hashedValueBytes else Array.emptyByteArray)), longsValue(data: _*))
     }
-    val order = UTXO(if (pricing.isDefined) c.pricedOrder else c.order,
+    val order = UTXO(if (pricing.isDefined) full.pricedOrder else protocol.loan(m).order,
       addAmount(loan.collateralErg, loan.expiryFee), loan.collateralTokens, coreRegs ++ extraRegs,
       if (pricing.isDefined) Some(height) else None)
     val orderSize = boxSize(order)
@@ -346,12 +374,22 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
           "(zcs1 batchers prefer grid heights, multiples of 21,600)"
       },
       "liquidation: " + (loan.rule match {
-        case MaturityChoice => "from maturity on, all collateral to the lender"
+        case MaturityChoice => "only from maturity on"
         case OracleChoice(r, a) => s"below ${Units.percent(r)} of the repayment at a USD oracle price at most $a blocks old, " +
           "or from maturity on"
-      }),
+      }) + (loan.schedule match {
+        case FixedMaturity(h) => s". Repay before height $h: one block late and your collateral can go on sale"
+        case _ => ". Repay before the bond matures: one block late and your collateral can go on sale" }),
+      s"if unpaid, your collateral is sold in parts until ${owedText(loan.repayment, m)} is raised for the lender, and you get back the rest, as collateral or in $m. " +
+        s"At maturity the price of all of it starts at ${Units.percent(saleStart.getOrElse(SalePricing.MinStart))} of the repayment and halves every ${SalePricing.Halving} blocks" +
+        (loan.rule match {
+          case OracleChoice(r, _) => s"; under the ratio, at ${Units.percent(earlyStart(m, r, loan.collateralTokens))}. You can add collateral before that"
+          case MaturityChoice => "" }) + ". Once it is down to what is owed, the lender may also take what is raised and all that is left. " +
+        "While it is on sale you can buy everything back for what is owed (`buy-lot`)",
       s"expiry: height ${loan.expiry}; from then anyone may return it to you and keep the ${Fmt.erg(loan.expiryFee)} " +
-        "expiry fee, which a fill refunds to you instead") ++ coverNotes ++ termNotes :+
+        "expiry fee, which a fill refunds to you instead") ++ noOracleNotes(m, borrowing = true) ++
+      startNotes ++ unpricedNotes(loan) ++ auctionNotes(m, loan.repayment, loan.collateralErg, loan.collateralTokens) ++
+      sigUsdNotes(m, loan.collateralTokens) ++ bankNotes(m, loan.collateralTokens, refuse = true) ++ coverNotes ++ termNotes :+
       "Output 0 is the order. Cancel it any time before it is filled with `cancel-order <its box id>`."
     val priceNotes = line.toSeq.map { l =>
       val rate = if (l.fixed) s"${Units.percent(l.startBps)} simple yield per 262800 blocks"
@@ -371,10 +409,43 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
   }
 
   /**
+   * Where a sale at maturity should start, when the borrower does not say: at twice what the collateral is worth, between 300%
+   * and 600%, since one buyer may take everything at the start price. None leaves the rule its 300%. Only an oracle gives that
+   * worth: where none does, the borrower is told to set the price. Nothing is read when the loan needs no sale.
+   */
+  private def startPrice(loan: StdLoan): (Option[Long], Seq[String]) = {
+    val m = loan.market
+    val hint = s"WARNING: if your collateral is worth over 150% of the repayment, raise --auction-opening (now ${Units.percent(SalePricing.MinStart)}): " +
+      "one buyer may take all of it at that price"
+    if (!needsBuyer(m, loan.repayment, loan.collateralErg, loan.collateralTokens)) (loan.auctionOpening, Seq.empty)
+    else if (!m.hasOracle) (loan.auctionOpening, if (loan.auctionOpening.isEmpty) Seq(hint) else Seq.empty)
+    else {
+      val worth = Try(oracle()).toOption.flatten.flatMap(o => coverOf(m, loan.collateralErg, loan.collateralTokens, loan.repayment, o.price))
+        .map { case (c, d) => (c * 10000 / d).min(BigInt(Long.MaxValue)).toLong }
+      val start = loan.auctionOpening.orElse(worth.map(w => (BigInt(w) * 2).min(BigInt(SalePricing.MaxStart)).toLong).filter(_ > SalePricing.MinStart))
+      val low = worth.filter(_ > start.getOrElse(SalePricing.MinStart)).map(w => s"WARNING: your collateral is worth ${Units.percent(w)} of the repayment, and a sale at " +
+        s"maturity starts at ${Units.percent(start.getOrElse(SalePricing.MinStart))}: one buyer may take all of it at that price")
+      (start, if (worth.isEmpty && loan.auctionOpening.isEmpty) Seq(hint) else low.toSeq)
+    }
+  }
+
+  /** What tokens no oracle prices mean for a loan that an oracle watches, and what an NFT among them means for any loan. */
+  private def unpricedNotes(loan: StdLoan): Seq[String] = {
+    val foreign = loan.collateralTokens.filterNot(t => loan.market.token.contains(t.id))
+    (if (loan.market.hasOracle && foreign.exists(_.id != Market.SigUsdId)) Seq("NOTE: unpriced tokens don't count toward your ratio or sale price") else Seq.empty) ++
+      (if (foreign.exists(_.amount == 1L)) Seq("WARNING: an NFT sells only as a whole. You may get much less than it is worth") else Seq.empty) ++
+      (loan.rule match {
+        case OracleChoice(r, _) if loan.market == Market.SigUsd && r < SigUsdComfort =>
+          Seq(s"WARNING: SigUSD often trades above $$1, so a loan in it is better with a ratio of at least ${Units.percent(SigUsdComfort)}")
+        case _ => Seq.empty
+      })
+  }
+
+  /**
    * zcs1's cover check for a new oracle order, at the confirmed oracle price. With a fill guard (`fill`), the
    * contract itself refuses a fill under that ratio, so the notes say at what ERG price the order stops filling
    * and warn when it cannot fill now. Without one, an order already below its own ratio is refused unless
-   * `allow`: a fill would start a bond anyone could liquidate at once, sending all the collateral to the lender.
+   * `allow`: a fill would start a bond whose collateral anyone could put on sale at once.
    * Without a readable oracle nothing is checked, and a note says so.
    */
   private def orderCover(m: Market, collateralErg: Long, collateral: Seq[Token], repayment: Long, ratio: Long,
@@ -396,8 +467,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
         val below = c * 10000 < d * ratio
         if (fill.isEmpty && below && !allow)
           fail(s"at the oracle price (ERG at ${usdPerErg(o.price)}) the collateral is $now of the repayment, already under " +
-            s"the order's ${Units.percent(ratio)} ratio: a fill would start a bond anyone could liquidate at once, sending " +
-            "all the collateral to the lender. Add collateral, keep the fill guard, or pass --allow-liquidatable")
+            s"the order's ${Units.percent(ratio)} ratio: a fill would start a bond anyone could liquidate at once, " +
+            "which puts your collateral on sale for the debt and a 10% charge. Add collateral, keep the fill guard, or pass --allow-liquidatable")
         Seq(s"cover now: $now of the repayment at ERG ${usdPerErg(o.price)}" +
           (if (below && fill.isEmpty) s", UNDER its ${Units.percent(ratio)} ratio (--allow-liquidatable)" else "")) ++
           fill.filter(f => c * 10000 < d * f).map(f => s"WARNING: at this price the fill guard refuses every fill: " +
@@ -449,7 +520,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
           val below = protocol.belowOwnRatio(bond, o.price)
           if (below && !allow)
             fail(s"$why at $now of its repayment, under its own ${Units.percent(ratio)} ratio at the oracle price: anyone " +
-              s"could liquidate it at once, sending all the collateral to the lender. $instead; --allow-liquidatable overrides")
+              s"could liquidate it at once, which puts its collateral on sale. $instead; --allow-liquidatable overrides")
           Seq(s"cover: $now of the repayment at ERG ${usdPerErg(o.price)}; its ratio is ${Units.percent(ratio)}" +
             (if (below) " (UNDER it: liquidatable now)" else ""))
       }
@@ -485,9 +556,11 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     val rule = protocol.ruleOf(order.liqHash)
       .getOrElse(fail("the order names a liquidation expression this client does not know"))
     rule match {
-      case OracleRatio(rm, _) if rm != m => fail(s"the order's oracle rule measures a $rm repayment, but it repays in $m")
-      case OracleRatio(_, _) if order.payload.size < 2 =>
-        fail("the order's oracle rule has no ratio or oracle age, so it could never liquidate before maturity")
+      case OracleRatio(_) if !m.hasOracle =>
+        fail(s"the order names the oracle rule, but no oracle prices $m: the bond could only be liquidated from maturity, " +
+          "whatever ratio the order shows, so this client does not fill it")
+      case OracleRatio(_) if oracleTerms(m, order.payload).isEmpty =>
+        fail("the order's oracle rule has no ratio or oracle age it accepts, so it could never liquidate before maturity")
       case _ =>
     }
     val start = height.toLong
@@ -498,13 +571,15 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     guardRefusal(order, prospect, guardOracle).foreach(r => fail(s"the order's fill guard refuses this fill: $r"))
     val coverNotes = coverCheck(prospect, allowLiquidatable, "the bond would start",
       "Wait for the price or for the borrower to cancel") ++
-      order.fillRatio.map(f => s"the order's fill guard (at least ${Units.percent(f)}) runs in this fill").toSeq
-    val borrower = borrowerTree(order.borrowerHash, order.box)
+      order.fillRatio.map(f => s"the order's fill guard (at least ${Units.percent(f)}) runs in this fill").toSeq ++
+      reserveNote(prospect) ++ defaultNotes(prospect) ++ noOracleNotes(m, borrowing = false) ++ auctionNotes(prospect) ++
+      sigUsdNotes(m, order.collateral) ++ bankNotes(m, order.collateral, refuse = false)
+    val borrower = fillBorrower(order)
     val asset = order.box.id
 
     val unit = UTXO(Contract(myTree), MinBox, Seq(Token(asset, 1L)), bondMetadata(order, rule, start, maturity))
     // The order pins the bond's creation height to its start: the recollateralize wait counts from it.
-    val bond = UTXO(protocol.market(m).bond, addAmount(order.collateralErg, feeReserve),
+    val bond = UTXO(protocol.loan(m).bond, addAmount(order.collateralErg, feeReserve),
       Token(asset, 2L) +: order.collateral,
       Seq(bytesValue(asset.getBytes), bytesValue(order.borrowerHash), longsValue(order.terms: _*),
         tokensValue(order.principalTokens), bytesValue(order.liqHash), longsValue(feeReserve, start, maturity)),
@@ -519,12 +594,46 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     val notes = Seq(
       s"lend: ${Units.amount(order.principal, m)}; repaid ${Units.amount(order.repayment, m)} by height $maturity " +
         s"(${maturity - height} blocks)",
-      s"collateral: ${Fmt.contents(order.collateralErg, order.collateral)}; liquidation: ${describeRule(rule, order.payload)}",
+      s"collateral: ${Fmt.contents(order.collateralErg, order.collateral)}; liquidation: ${describeRule(rule, order.payload, m)}",
       s"You also fund a ${Fmt.erg(feeReserve)} liquidation fee reserve: it pays whoever liquidates, and goes to " +
         "the vault on repayment.",
       s"Your bond asset is $asset. Claim the bond's payout with `claim $asset`.") ++ windowNote ++ coverNotes
     prepare(s"Fill order $orderId", plan(Seq(orderInput(order)), Seq(unit, bond, principal), minted = Some(asset),
       dataInputs = guardOracle.map(_.box).toSeq), notes)
+  }
+
+  /** What a lender is owed after a default, in words. */
+  private[standard] def owedText(repayment: Long, m: Market): String = {
+    val owed = debtOf(repayment)
+    val rounded = if (BigInt(repayment) * SalePricing.ChargeBps % 10000 == 0) "" else ", rounded up"
+    if (owed.isValidLong) s"${Units.amount(owed.toLong, m)} (the repayment and a 10% charge$rounded)" else "the repayment and a 10% charge"
+  }
+
+  /** What a lender, or whoever buys their claim, gets when the loan is not repaid. */
+  private[standard] def defaultNotes(b: StdBond): Seq[String] =
+    if (!needsBuyer(b.market, b.repayment, b.collateralErg, b.collateral)) Seq.empty
+    else Seq(s"if unpaid: ${owedText(b.repayment, b.market)} from the sale of the collateral, or what it raised and the collateral that is left")
+
+  /** What each side of a loan in a market without an oracle must know (docs/ZC_STANDARD_OFFCHAIN.md). Empty in the others. */
+  private[standard] def noOracleNotes(m: Market, borrowing: Boolean): Seq[String] =
+    if (m.hasOracle) Seq.empty
+    else if (borrowing) Seq(
+      s"WARNING: you must hold $m again before maturity to repay. It may be costly or impossible to find by then, and a loan " +
+        "not repaid costs you the collateral: you get back only what its sale leaves, and nothing if no buyer comes",
+      s"WARNING: a use that locks the $m you borrow, such as a permit, must release it before maturity")
+    else Seq(
+      s"WARNING: no oracle prices $m. A fall in the collateral's price never triggers a liquidation, so your protection is " +
+        "the collateral as it stands now, and this client cannot tell you what it is worth",
+      s"WARNING: if nobody buys the collateral after a default, you get it instead of $m")
+
+  /** A warning when the lender's fee reserve is worth more than lend offers and series accept: it comes off the charge a default brings. */
+  private def reserveNote(bond: StdBond): Seq[String] = {
+    if (!bond.market.hasOracle) return if (bond.feeReserve <= 0L) Seq.empty else Seq(s"whoever liquidates keeps the " +
+      s"${Fmt.erg(bond.feeReserve)} fee reserve. Check that it is worth much less than the 10% charge, which this client cannot measure in ${bond.market}")
+    val price = if (bond.market.token.isEmpty) Some(1L) else Try(oracle()).toOption.flatten.map(_.price)
+    if (!price.exists(protocol.reserveOverLimit(bond, _))) Seq.empty
+    else Seq(s"WARNING: the ${Fmt.erg(bond.feeReserve)} fee reserve is worth more than 5% of this loan's repayment. Whoever liquidates " +
+      "keeps the reserve, so it comes off the 10% charge a default brings you. Lend offers and series refuse such a bond")
   }
 
   /** A new bond unit's zcs1 metadata, as EIP-4 registers, from the order and the fill's heights. */
@@ -558,6 +667,9 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (o.terms(6) != 0L && o.terms(6) != 1L && !(o.terms(6) == 2L && o.priced))
       fail("the order has an unknown maturity mode")
     if (o.expiryFee < MinBatchingFee || o.expiryFee > o.box.value - MinBox) fail("the order's expiry fee is out of bounds")
+    if (repeatsToken(o.collateral)) fail("the order's collateral lists a token twice, which this client cannot sign for, so it could " +
+      "not settle the loan: it does not fill the order")
+    if (o.collateral.size > MaxCollateralTokens) fail(s"the order carries ${o.collateral.size} collateral tokens, over the $MaxCollateralTokens the order contract allows")
     if (height.toLong + 1L >= o.expiry) fail(s"the order expired at height ${o.expiry}")
     if (o.onClose && o.terms(3) < 30L) fail("the order's duration is under the 30-block minimum")
     if (o.terms(6) == 0L && o.terms(3) <= height.toLong + 2L) fail(s"the order matures at ${o.terms(3)}, too close to fill")
@@ -570,10 +682,12 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (settled.isEmpty) fail(s"no vault box holds $assetId: its bond has not been repaid or liquidated yet")
     val unit = walletBoxes.find(_.tokens.exists(_.id == asset)).getOrElse(fail(s"this wallet does not hold bond asset $assetId"))
     val burned = settled.map(_.box.tokens.head.amount).sum + unit.tokens.filter(_.id == asset).map(_.amount).sum
-    prepare(s"Claim bond asset $assetId", sweep(settled.map(_.box) :+ unit, burn = Seq(Token(asset, burned))),
+    prepare(s"Claim bond asset $assetId", sweep(settled.map(collecting) :+ unit, burn = Seq(Token(asset, burned))),
       Seq(s"Claims ${settled.size} vault box(es) holding " +
         s"${Fmt.contents(settled.map(_.box.value).sum, settled.flatMap(_.proceeds))}" +
-        (if (settled.exists(_.liquidated)) " (liquidated)" else " (repaid)") + s", and burns all $burned units."))
+        (if (settled.exists(_.liquidated)) " (liquidated)" else " (repaid)") + s", and burns all $burned units.") ++
+        settled.flatMap(_.sale).map(s => s"this ends the sale: ${raisedText(s)}, and you take the collateral that is left with it. " +
+          "Without a claim it stays on sale at that price"))
   }
 
   // ═══ BORROWER: REPAY AND RECOLLATERALIZE ══════════════════════════════════
@@ -647,6 +761,9 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
       if (!bond.market.token.contains(t.id))
         fail(s"the bond does not hold ${t.id}: it only takes more of its own tokens, or its repayment token")
     }
+    if (bond.collateral.size + appended.size > MaxCollateralTokens)
+      fail(s"the bond already holds ${bond.collateral.size} collateral tokens, and no lend offer takes one with over $MaxCollateralTokens: add ERG, or " +
+        "more of a token it holds")
     val grown = bond.box.tokens.map(t => addTokens.find(_.id == t.id).fold(t)(a => Token(t.id, addAmount(t.amount, a.amount))))
     val successor = UTXO(bond.box.contract, addAmount(bond.box.value, addErg), grown ++ appended,
       bond.box.registers, Some(height))
@@ -680,7 +797,8 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
   // ═══ EXECUTOR ═════════════════════════════════════════════════════════════
 
   /**
-   * Liquidate bonds in one batch. Each runs its rule from context var 0 and names its vault output in var 1.
+   * Liquidate bonds in one batch: put their collateral on sale, or settle those that need no buyer. Each runs its rule from
+   * context var 0 and names its vault output in var 1.
    * An oracle-rule bond before maturity reads the oracle pool as a data input. This wallet keeps the fee
    * reserves, less the miner fee.
    */
@@ -711,6 +829,16 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     }.getOrElse(fail(s"cannot find bond ${b.box.id}'s borrower script: neither the box's creating transaction nor " +
       s"the fill that minted ${b.asset} carries it"))
 
+  /** The script a fill of `o` pays, refused when it is longer than the order's contract accepts. */
+  private[standard] def fillBorrower(o: StdOrder): ErgoTree = {
+    val tree = borrowerTree(o.borrowerHash, o.box)
+    if (tree.bytes.length > protocol.longestBorrower(o.market)) fail(longScript(tree.bytes.length, o.market))
+    tree
+  }
+
+  private def longScript(bytes: Int, m: Market): String = s"the borrower's script is $bytes bytes, over the " +
+    s"${protocol.longestBorrower(m)} a loan in $m allows: a longer one could leave no room to return its collateral"
+
   private[standard] def ownerTree(hash: Array[Byte], box: InputUTXO, who: String): ErgoTree = scriptOf(hash, box, who)
 
   /**
@@ -727,17 +855,18 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
   private[standard] def discloses(hash: Array[Byte], box: InputUTXO): Boolean =
     Try(treeFor(hash, box, Seq.empty)).toOption.flatten.isDefined
 
-  def describeRule(rule: LiquidationRule, payload: Seq[Long]): String = rule match {
-    case AtMaturity(_) => "at maturity"
-    case OracleRatio(_, _) if payload.size >= 2 =>
-      s"below ${Units.percent(payload(0))} at an oracle price at most ${payload(1)} blocks old, or at maturity"
-    case OracleRatio(_, _) => "oracle rule without terms: at maturity only"
+  def describeRule(rule: LiquidationRule, payload: Seq[Long], m: Market): String = rule match {
+    case OracleRatio(_) if !m.hasOracle => s"on sale from maturity only: its oracle rule has no price for $m"
+    case AtMaturity(_) => "on sale from maturity"
+    case OracleRatio(_) => oracleTerms(m, payload).fold("oracle rule without terms it accepts: on sale from maturity only") { case (ratio, age) =>
+      s"on sale below ${Units.percent(ratio)} at an oracle price at most $age blocks old, or from maturity"
+    }
   }
 }
 
-/** Amounts in a market's own unit: ERG with 9 decimals, SigUSD with 2. */
+/** Amounts in a market's own unit, with its decimals: 9 for ERG, 2 for SigUSD, none for SigRSV. */
 object Units {
-  def decimals(m: Market): Int = if (m.token.isEmpty) 9 else 2
+  def decimals(m: Market): Int = m.decimals
 
   def amount(raw: Long, m: Market): String =
     (BigDecimal(raw) / BigDecimal(10).pow(decimals(m))).bigDecimal.stripTrailingZeros.toPlainString + " " + m.name

@@ -50,7 +50,8 @@ class ZcStandardProbeSpec extends AnyPropSpec with ContractSpecBase {
       pins(s.dutchVault, s.vault.hashedPropBytes) shouldBe true
       pins(s.fractionalMint, s.fractionalVault.hashedPropBytes) shouldBe true
       pins(s.wrapMint, s.wrapVault.hashedPropBytes) shouldBe true
-      Market.all.foreach { m =>
+      Seq(s.auctionRule, s.oracleRule).foreach(r => pins(r, s.saleRule.hashedValueBytes) shouldBe true)
+      Market.withOracle.foreach { m =>
         withClue(s"$m: ") {
           val c = s.market(m)
           pins(c.bond, s.vault.hashedPropBytes) shouldBe true
@@ -59,12 +60,12 @@ class ZcStandardProbeSpec extends AnyPropSpec with ContractSpecBase {
           pins(c.pricedOrder, c.bond.hashedPropBytes) shouldBe true
           pins(c.dutchMint, s.dutchVault.hashedPropBytes) shouldBe true
           pins(c.dutchMint, c.bond.hashedPropBytes) shouldBe true
-          pins(c.policy, c.oracleRule.hashedValueBytes) shouldBe true
+          pins(c.policy, s.oracleRule.hashedValueBytes) shouldBe true
           pins(c.yieldPricing, c.bond.hashedPropBytes) shouldBe true
           pins(c.guardedYieldPricing, c.bond.hashedPropBytes) shouldBe true
           // The repayment token is compiled into every per-market script of a token market.
           m.token.foreach { id =>
-            Seq(c.bond, c.order, c.offer, c.saleOrder, c.pricedAsk, c.dutchMint, c.oracleRule, c.policy, c.lotAuction,
+            Seq(c.bond, c.order, c.offer, c.saleOrder, c.pricedAsk, c.dutchMint, c.policy, c.lotAuction,
               c.fillGuard, c.pricedOrder, c.yieldOrderPricing,
               c.yieldPricing, c.guardedYieldPricing, c.curveOrderPricing)
               .foreach(t => pins(t, id.getBytes) shouldBe true)

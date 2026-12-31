@@ -34,10 +34,7 @@ trait StandardWraps extends AppBase { self: StandardApp =>
    * exactly 3 and locks 2 in the vault. Off chain this needs one lookup; a contract checks the request's bytes.
    */
   def wrapVerified(receipt: ErgoId): Boolean =
-    nodeApi.boxById(receipt.toString).exists { json =>
-      NodeJson.spentBy(json).isDefined &&
-        Try(NodeJson.box(json)).toOption.exists(b => sameTree(b.input.getErgoTree, protocol.contracts.wrapMint.ergoTree))
-    }
+    spentOrigin(receipt.toString).exists(b => sameTree(b.input.getErgoTree, protocol.contracts.wrapMint.ergoTree))
 
   /**
    * Put `amount` of a token this wallet holds (all of it by default) into a wrap request. The request funds the

@@ -81,7 +81,7 @@ class FiStandardPotHomeSpec extends AnyPropSpec with FiStandardSharesSpecBase {
     // Another ZC bond, and another FI bond at a coupon date below its ratio, each with the unit among its collateral.
     val zcBond = home(UTXO(scripts(ctx).ergBond, 3000000000L, Seq(Token(outerAsset, 2L)) ++ one,
       Seq(bytesValue(outerAsset.getBytes), bytesValue(hashOf(otherTree(ctx))), longsValue(4000000000L, 3000000000L, 4000000000L, w.maturity, w.maturity, 0L, 0L),
-        Protocol.tokensValue(Seq.empty), bytesValue(scripts(ctx).maturity.hashedValueBytes), longsValue(batchingFee, w.start.toLong, h + 5000L))), w.start)
+        Protocol.tokensValue(Seq.empty), bytesValue(scripts(ctx).auction.hashedValueBytes), longsValue(batchingFee, w.start.toLong, h + 5000L))), w.start)
     val ow = outer(ctx, h)
     val fiBond = fiIn(ow, fiBox(ow, tokens = Token(outerAsset, 2L) +: (ow.collateral ++ one)))
 

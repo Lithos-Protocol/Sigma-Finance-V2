@@ -1,10 +1,15 @@
 package org.lithosprotocol.sigmafi
 package specs.harness
 
+import org.ergoplatform.{ErgoLikeContext, ErgoLikeInterpreter}
 import org.ergoplatform.appkit._
+import org.ergoplatform.appkit.impl.UnsignedTransactionImpl
 import org.ergoplatform.sdk.ErgoId
 import org.scalatest.matchers.should.Matchers
 import org.lithosprotocol.sigmafi.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
+import sigma.data.{AvlTreeData, AvlTreeFlags, TrivialProp}
+import org.ergoplatform.validation.ValidationRules
+import sigma.VersionContext
 
 import java.math.BigInteger
 import java.util.logging.{Level, Logger => JLogger}
@@ -150,6 +155,28 @@ trait ContractSpecBase extends Matchers {
       case Failure(ex) =>
         fail(s"expected the contract to accept this spend, but it was rejected: ${ex.getMessage}", ex)
     }
+
+  /**
+   * Whether the script of input `index` alone allows `tx`, with no signature. For two cases signing cannot reach: a box
+   * that lists one token id twice, which the node allows but the SDK refuses to balance, and an input beside one whose
+   * own script the node would skip for storage rent. A script that throws refuses.
+   */
+  protected def scriptAllows(tx: UnsignedTransaction, index: Int): Boolean = {
+    val t = tx.asInstanceOf[UnsignedTransactionImpl]
+    val state = t.getStateContext
+    val boxes = t.getBoxesToSpend.asScala.map(_.box).toIndexedSeq
+    val interpreter = new ErgoLikeInterpreter { override type CTX = ErgoLikeContext }
+    def context = new ErgoLikeContext(
+      AvlTreeData(state.previousStateDigest, AvlTreeFlags(insertAllowed = true, updateAllowed = true, removeAllowed = true), 32),
+      state.sigmaLastHeaders, state.sigmaPreHeader, t.getDataBoxes.asScala.toIndexedSeq, boxes, t.getTx, index,
+      t.getTx.inputs(index).extension, ValidationRules.currentSettings, 1000000L, 0L, 3.toByte)
+    Try(VersionContext.withVersions(3, 3)(interpreter.fullReduction(boxes(index).ergoTree, context).value)) match {
+      case Success(TrivialProp.TrueProp) => true
+      case Success(TrivialProp.FalseProp) => false
+      case Success(other) => fail(s"the script asks for a signature: $other")
+      case Failure(_) => false
+    }
+  }
 
   /** The spend must be rejected. Takes the tx by name — some negatives fail during build. */
   protected def rejects(prover: ErgoProver, tx: => UnsignedTransaction): Throwable =

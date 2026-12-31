@@ -1,0 +1,183 @@
+{
+    // PROTOTYPE, tests only. A deposit order that fills only when every unswept position of the
+    // pool was a live loan at the end of the previous block. The proof can span a chain of
+    // transactions in one block. Needs no pool change: it enters through the direct deposit path.
+    //
+    // R4 Coll[Byte] owner tree hash. R5 Coll[Byte] = series share id ++ slot token id, both
+    // verified by the owner before posting. R6 Coll[Long] = minimum shares, fill fee, refund fee,
+    // expiry height, mode (0 any block, 1 Lithos producer only).
+    // R7 Coll[Byte] = last bond asset id checked, empty at posting.
+    // R8 Coll[Long] = height of the check, live positions counted, 1 once this box was created
+    // beside the pool by a sweep. (0, 0, 0) at posting.
+    // ERG deposit: value less fee and 1000000. Token deposit: tokens(0), ERG above the fee
+    // funds the reserve contribution and the rest returns.
+    //
+    // Var 0 Byte: 0 check live loans, 3 join a sweep, 1 fill, 2 refund, absent cancels beside an
+    // owner input. A block runs any number of checks, then any number of sweeps, then the fill.
+    // Var 1 Int: input index of the lead order. The lead does the shared work once. Lead only:
+    // var 2 Int = positions M in this transaction, data inputs 0..M-1 slots, M..2M-1 their bonds.
+    // var 3 Coll[Byte] = getMany proof under the parent UTXO root (sweep, fill) of the swept
+    // vaults and cash slots in input order, then the pool box unless it is linked.
+    // vars 4, 5, 6 Int = beacon, emission config and Holding data inputs (mode 1).
+    // Outputs: an order at input I continues or is delivered at output I. On a fill the pool
+    // or sweep the pool is input 0. On a fill its successor is output 0.
+    //
+    // WHY A CHAIN IS SOUND
+    // - Strictly increasing asset ids make every counted position distinct with constant state.
+    // - A data input existed at the end of the parent block or is created in this one. A settled
+    //   bond cannot become live again, so a live bond seen here was live at the parent.
+    // - The pool box is proven in the parent state, or linked to it through sweeps this order
+    //   joined. Its count is exact, so counted == count leaves no unchecked position.
+    // - A joined sweep proves that each position it removes was already settled at the parent, so
+    //   none of them is among the live ones counted. Without that proof a loan repaid and swept
+    //   in this block could stand in for an unswept one.
+    // - Progress counts only at the height that produced it. Other orders accept the lead's
+    //   result only from the same starting state, which each owner created at zero.
+    // ASSUMPTIONS: a slot token exists only in a genuine slot or the guard, so its holder needs
+    // no script check. The bond script separates a live loan from its two-unit vault. A check
+    // says nothing about collateral health or a settlement in this same block.
+    val op = getVar[Byte](0).getOrElse(-1.toByte)
+    val owner = SELF.R4[Coll[Byte]].get
+    val terms = SELF.R6[Coll[Long]].get
+    val self = CONTEXT.selfBoxIndex
+    val h = HEIGHT.toLong
+
+    if (op == -1.toByte) {
+        sigmaProp(INPUTS.exists { (b: Box) => b.id != SELF.id && blake2b256(b.propositionBytes) == owner })
+    } else if (op == 2.toByte) {
+        val refund = OUTPUTS(self)
+        sigmaProp(h >= terms(3) && blake2b256(refund.propositionBytes) == owner &&
+            refund.R4[Coll[Byte]].get == SELF.id && refund.tokens == SELF.tokens &&
+            refund.value >= SELF.value - terms(2))
+    } else {
+        val filling = op == 1.toByte
+        val sweeping = op == 3.toByte
+        val first = getVar[Int](1).get
+        val lead = INPUTS(first)
+        val leading = first == self
+        val ids = SELF.R5[Coll[Byte]].get
+        val none = ids.slice(0, 0)
+        val fresh = Coll(0L, 0L, 0L)
+        val progress = if (SELF.R8[Coll[Long]].get(0) == h) SELF.R8[Coll[Long]].get else fresh
+        val last = if (progress(0) == h) SELF.R7[Coll[Byte]].get else none
+        val leadProgress = if (lead.R8[Coll[Long]].get(0) == h) lead.R8[Coll[Long]].get else fresh
+        val leadLast = if (leadProgress(0) == h) lead.R7[Coll[Byte]].get else none
+        val counted = progress(1)
+        val linked = progress(2) == 1L
+        val birth = SELF.creationInfo._2.slice(0, 32)
+        val group = (filling || sweeping || (op == 0.toByte && !linked)) && h < terms(3) &&
+            lead.propositionBytes == SELF.propositionBytes && lead.R5[Coll[Byte]].get == ids &&
+            CONTEXT.getVarFromInput[Byte](first.toShort, 0.toByte).getOrElse(-1.toByte) == op &&
+            CONTEXT.getVarFromInput[Int](first.toShort, 1.toByte).getOrElse(-1) == first &&
+            lead.R6[Coll[Long]].get(4) == terms(4) && leadProgress == progress && leadLast == last &&
+            (!linked || lead.creationInfo._2.slice(0, 32) == birth)
+
+        // Live positions named by this transaction.
+        val size = if (leading && !sweeping) getVar[Int](2).getOrElse(0) else 0
+        val slots = CONTEXT.dataInputs.slice(0, size)
+        val bonds = CONTEXT.dataInputs.slice(size, 2 * size)
+        val assets = slots.map { (s: Box) => s.tokens(0)._1 }
+        val live = size >= 0 && (size == 0 || {
+            val tree = bonds(0).propositionBytes
+            val marker = (ids.slice(32, 64), 1L)
+            val numbers = assets.map { (a: Coll[Byte]) => byteArrayToBigInt(a) }
+            blake2b256(tree) == CONST_BOND_HASH && slots.size == size && bonds.size == size &&
+            (counted == 0L || numbers(0) > byteArrayToBigInt(last)) &&
+            slots.indices.forall { (i: Int) =>
+                val s = slots(i)
+                val b = bonds(i)
+                s.tokens(1) == marker && s.R9[Byte].get == 0.toByte &&
+                b.tokens(0) == (assets(i), 2L) && b.propositionBytes == tree &&
+                (i == 0 || numbers(i) > numbers(i - 1))
+            }
+        })
+        val total = counted + size.toLong
+
+        // The pool this order tracks, checked once by the lead of a sweep or fill.
+        val pool = if (filling || sweeping) INPUTS(0) else SELF
+        val tracked = !leading || !(filling || sweeping) || {
+            val state = pool.R4[Coll[Long]].get
+            val slotHash = pool.R6[Coll[Byte]].get.slice(32, 64)
+            val settled = if (sweeping) INPUTS.filter { (b: Box) =>
+                val hash = blake2b256(b.propositionBytes)
+                hash == CONST_VAULT_HASH || (hash == slotHash && b.R9[Byte].get == 2.toByte)
+            } else INPUTS.slice(0, 0)
+            val known = linked && pool.creationInfo._2.slice(0, 32) == birth
+            val proving = settled.map { (b: Box) => b.id } ++ (if (known) Coll[Coll[Byte]]() else Coll(pool.id))
+            (sweeping || total == state(0)) && ((filling && state(0) == 0L) || proving.size == 0 ||
+                CONTEXT.LastBlockUtxoRootHash.getMany(proving, getVar[Coll[Byte]](3).get)
+                    .forall { (v: Option[Coll[Byte]]) => v.isDefined })
+        }
+        val genuine = !(filling || sweeping) || (self > 0 &&
+            blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
+            pool.tokens(0)._1 == ids.slice(0, 32) && pool.tokens(0)._2 > 1000000000000000L &&
+            pool.tokens(1)._1 == ids.slice(32, 64))
+
+        if (!group || !live || !genuine || !tracked) {
+            sigmaProp(false)
+        } else if (!filling) {
+            val next = OUTPUTS(self)
+            val leadNext = OUTPUTS(first)
+            sigmaProp(
+                next.propositionBytes == SELF.propositionBytes && next.value == SELF.value &&
+                next.tokens == SELF.tokens && next.R4[Coll[Byte]].get == owner &&
+                next.R5[Coll[Byte]].get == ids && next.R6[Coll[Long]].get == terms &&
+                next.R9[Coll[Byte]].isDefined == false &&
+                next.R7[Coll[Byte]].get == leadNext.R7[Coll[Byte]].get &&
+                next.R8[Coll[Long]].get == leadNext.R8[Coll[Long]].get &&
+                (!leading || (if (sweeping) {
+                    next.R7[Coll[Byte]].get == last && next.R8[Coll[Long]].get == Coll(h, counted, 1L)
+                } else {
+                    size > 0 && next.R7[Coll[Byte]].get == assets(size - 1) &&
+                    next.R8[Coll[Long]].get == Coll(h, total, 0L)
+                }))
+            )
+        } else {
+            val nextPool = OUTPUTS(0)
+            val out = OUTPUTS(self)
+            val state = pool.R4[Coll[Long]].get
+            val reserve = pool.tokens(0)._2
+            val supply = (2000000000000001L - reserve).toBigInt
+            val erg = CONST_REPAYMENT_TOKEN == none
+            val scale = 1000000L.toBigInt
+
+            // The pool's own accrual price, floored for this owner alone.
+            val cash = if (erg) pool.value - 1000000L else if (pool.tokens.size == 3) pool.tokens(2)._2 else 0L
+            val allowance = if (erg) state(4) + 2000000L * state(0) else 0L
+            val nav = (cash.toBigInt + state(1).toBigInt + allowance.toBigInt) * scale -
+                state(3).toBigInt * (pool.R5[Coll[Long]].get(2) - h).toBigInt
+            val amount = if (erg) SELF.value - terms(1) - 1000000L else SELF.tokens(0)._2
+            val shares = (amount.toBigInt * supply * scale / nav).toLong
+            val backing = (pool.value - 1000000L).toBigInt + state(4).toBigInt + 3000000L.toBigInt * state(0).toBigInt
+            val change = if (erg) 1000000L
+                else SELF.value - terms(1) - ((shares.toBigInt * backing + supply - 1.toBigInt) / supply).toLong
+            val paid = shares > 0L && shares >= terms(0) && out.value >= change &&
+                (!erg || SELF.tokens.size == 0) &&
+                blake2b256(out.propositionBytes) == owner && out.R4[Coll[Byte]].get == SELF.id &&
+                out.tokens == Coll((ids.slice(0, 32), shares))
+
+            val shared = if (leading) {
+                val issued = INPUTS.indices.fold(0L, { (a: Long, i: Int) =>
+                    if (INPUTS(i).propositionBytes == SELF.propositionBytes) a + OUTPUTS(i).tokens(0)._2 else a
+                })
+                // The checks LithosDex V2's fee box uses, plus the producer co-spend of its settlement.
+                val producer = terms(4) == 0L || {
+                    val beacon = CONTEXT.dataInputs(getVar[Int](4).get)
+                    val config = CONTEXT.dataInputs(getVar[Int](5).get)
+                    val holding = CONTEXT.dataInputs(getVar[Int](6).get)
+                    val hash = holding.R8[Coll[Byte]].get
+                    beacon.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
+                    blake2b256(beacon.propositionBytes) == CONST_GATE_HASH &&
+                    beacon.creationInfo._1 == HEIGHT &&
+                    config.tokens(0) == (CONST_CONFIG_NFT, 1L) &&
+                    blake2b256(holding.propositionBytes) == config.R7[Coll[Byte]].get &&
+                    holding.creationInfo._2 == beacon.creationInfo._2.slice(0, 32) ++ Coll(0.toByte, 0.toByte) &&
+                    holding.R7[Coll[Long]].get == Coll(h, h, 0L) &&
+                    INPUTS.exists { (b: Box) => blake2b256(b.propositionBytes) == hash }
+                }
+                reserve - nextPool.tokens(0)._2 == issued && producer
+            } else true
+            sigmaProp(paid && shared)
+        }
+    }
+}

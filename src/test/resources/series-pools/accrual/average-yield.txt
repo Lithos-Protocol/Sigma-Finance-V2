@@ -1,0 +1,27 @@
+    // Average rate over the utilization this purchase uses. J is the integral of the kinked
+    // curve scaled by D = 2 * T * K * (10000 - K) * 10^4 with T = cash + principal after the
+    // trade and K the kink. Splits at one height sum to the same interest or more.
+    val base = cash.toBigInt + principal.toBigInt
+    val k = terms(9).toBigInt
+    val rest = (10000L - terms(9)).toBigInt
+    val kink = base * k
+    val rBase = terms(0).toBigInt
+    val rOpt = terms(10).toBigInt
+    val rMax = terms(11).toBigInt
+    val two = 2L.toBigInt
+    val area = { (x: BigInt) =>
+        if (x <= kink) rest * (two * rBase * kink * x + (rOpt - rBase) * x * x)
+        else {
+            val z = x - kink
+            rest * (rBase + rOpt) * kink * kink + two * rOpt * z * kink * rest + (rMax - rOpt) * z * z * k
+        }
+    }
+    val used = principal.toBigInt * 10000L.toBigInt
+    val yielded = area(used) - area(state(2).toBigInt * 10000L.toBigInt)
+    val unit = two * kink * rest * 10000L.toBigInt * 2628000000L.toBigInt
+    // terms(22) is a fixed charge per loan in the lending currency. ERG also adds execution fees.
+    val fixed = terms(22) + (if (erg) terms(3) + terms(14) + terms(15) else 0L)
+    val clears = used <= base * terms(12).toBigInt &&
+        (face.toBigInt - price.toBigInt - fixed.toBigInt) * unit >= yielded * blocks.toBigInt
+    sigmaProp(source && eligible && slotValid && updated && conserved && clears)
+}

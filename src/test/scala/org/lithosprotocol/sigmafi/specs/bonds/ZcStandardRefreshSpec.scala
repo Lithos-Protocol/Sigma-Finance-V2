@@ -26,7 +26,7 @@ class ZcStandardRefreshSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   /** A bond maturing `blocks` after the mocked height, filled; its creation height is its start. */
   private def longBond(ctx: BlockchainContext, blocks: Long, kind: Kind = ErgBond): (Flow, InputUTXO, InputUTXO) = {
-    val f = flow(ctx, kind, fixedMaturity = ctx.getHeight.toLong + blocks)
+    val f = flow(ctx, kind, fixedMaturity = ctx.getHeight.toLong + blocks, liq = alwaysTrue(ctx))
     val fill = accepts(f.holder, standardFillTx(f))
     (f, spendOutput(fill, 1), spendOutput(fill, 0))
   }
@@ -149,23 +149,24 @@ class ZcStandardRefreshSpec extends AnyPropSpec with ZcStandardSpecBase {
       val h0 = f.height
       val at = h0 + Age + 1
       val repayment = 7000000000L
-      // An ERG-currency vault in an excess auction (state 4) that began 10 blocks ago and falls for 500.
-      val auction = longsValue(repayment, 20000L, 15000L, 500L, 2160L, Long.MaxValue, at - 10L)
+      // An ERG-currency vault in an excess auction (state 4) that began 10 blocks ago and halves every 500.
+      def terms(start: Long, held: Long = 10500000000L) = longsValue(repayment, 20000L, 15000L, 500L, 2160L, Long.MaxValue, start, 1000000000L, held)
+      val auction = terms(at - 10L)
       val vault = UTXO(exchange(ctx).dutchVault, 10500000000L, Seq(Token(share, 101L), Token(collateralToken, 100L)),
         Seq(bytesValue(f.asset.getBytes), longsValue(100L, 100L, pullFee), ErgoValue.of(4.toByte), auction,
           bytesValue(Array.emptyByteArray)), Some(h0))
       val in = inputAt(vault, ctx, 0)
       val ok = vault.subValue(Bounty).setCreationHeight(at)
-      Seq(ok.withRegNum(6, ErgoValue.of(1.toByte)), ok.withRegNum(7, longsValue(repayment, 20000L, 15000L, 500L, 2160L,
-        Long.MaxValue, at)), ok.withRegNum(9, bytesValue(Array[Byte](1)))).foreach { bad =>
+      Seq(ok.withRegNum(6, ErgoValue.of(1.toByte)), ok.withRegNum(7, terms(at)), ok.withRegNum(7, terms(at - 10L, ok.value)), ok.withRegNum(9, bytesValue(Array[Byte](1)))).foreach { bad =>
         rejectsAtSigning(executor(ctx), refreshTx(ctx, in, bad, at))
       }
       val refreshed = spendOutput(accepts(executor(ctx), refreshTx(ctx, in, ok, at)), 0)
-      // The excess price 20 blocks in, whatever the vault now holds: 7 ERG * 200% * 480 / 500.
-      val price = ceilDiv(BigInt(repayment) * 20000L * 480L, BigInt(10000L) * 500L)
+      // The excess price 20 blocks in, whatever the vault now holds: 7 ERG * 200% * 980 / 1000.
+      val price = ceilDiv(BigInt(repayment) * 20000L * 980L, BigInt(10000L) * 1000L)
       def sale(paid: Long): UnsignedTransaction = {
         val v = refreshed.toUTXO
-        val sold = v.copy(value = refreshed.value + paid, tokens = Seq(v.tokens.head), registers = v.registers.updated(2, ErgoValue.of(2.toByte)))
+        val sold = v.copy(value = refreshed.value + paid, tokens = Seq(v.tokens.head), registers = v.registers.updated(2, ErgoValue.of(2.toByte))
+          .updated(3, longsValue(repayment, 20000L, 15000L, 500L, 2160L, Long.MaxValue, at - 10L, 0L, 10500000000L)))
         buildAt(ctx, (at - 10 + 20), Seq(refreshed.withCtxVar(0.toByte, ErgoValue.of(0)), funding(ctx, executor(ctx), 9)),
           Seq(sold), executor(ctx).getAddress)
       }

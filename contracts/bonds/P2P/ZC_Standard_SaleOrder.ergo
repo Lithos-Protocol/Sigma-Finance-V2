@@ -54,8 +54,11 @@
     // - Any batcher fee beyond SELF.value (spent on a full fill or expiry refund) is the buyer's to set.
 
     val sellerHash = SELF.R4[Coll[Byte]].get
+    // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+    // without running its script, so its presence would not show that its owner agreed.
     val sellerAuth = INPUTS.exists { (b: Box) =>
-        b.id != SELF.id && blake2b256(b.propositionBytes) == sellerHash
+        b.id != SELF.id && blake2b256(b.propositionBytes) == sellerHash &&
+        b.creationInfo._1 > HEIGHT - 1051200
     }
 
     if (sellerAuth) {

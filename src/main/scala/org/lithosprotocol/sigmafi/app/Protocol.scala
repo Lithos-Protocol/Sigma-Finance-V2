@@ -203,6 +203,9 @@ object Protocol {
   final val DisclosureVar: Byte = 64
 
   def hashOf(tree: ErgoTree): Array[Byte] = Blake2b256.hash(tree.bytes)
+
+  /** Blocks from a box's creation height after which the node lets anyone spend it for storage rent, script unread. */
+  val StorageRentAge: Int = 1051200
   def templateHash(tree: ErgoTree): Array[Byte] = Blake2b256.hash(tree.template)
   def sameTree(a: ErgoTree, b: ErgoTree): Boolean = java.util.Arrays.equals(a.bytes, b.bytes)
 

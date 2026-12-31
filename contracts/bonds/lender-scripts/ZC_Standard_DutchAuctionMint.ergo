@@ -36,10 +36,10 @@
     //   3 auction opening price and 4 auction floor price, in basis points of the bond's repayment
     //     (15000 = 150%). 0 <= floor <= opening <= 1000000. Prices are relative so that a lend
     //     offer can set them without knowing which bond it will buy.
-    //   5 auction length in blocks, 1..1000000. The vault's currency target falls in a straight
-    //     line from the opening to the floor over this many blocks and then stays at the floor.
+    //   5 blocks for the auction's price to halve, 1..1000000. It falls from the opening until it reaches
+    //     the floor and then stays there. The lot sells in parts.
     //     When the vault already holds the floor target, an excess auction sells only the items under
-    //     the threshold, its price falling from the opening to zero over the same length instead.
+    //     the threshold, its price halving in the same way with no floor.
     //     See ZC_Standard_DutchAuctionVault: an opening of 0 never opens an auction, and a floor of 0
     //     auctions thin items with no reserve.
     //   6 auction expiry in blocks from the auction's start, length..1000000. The lot stays on
@@ -52,8 +52,11 @@
     // R9: Coll[Coll[Byte]] - the share token's EIP-4 (name, description, decimals), exactly 3 items
     //
     // VALUE
-    // As the standard mint: the vault gets at least 1000000 nanoERG plus the pull fee, the share
-    // output at least 1000000 nanoERG, and together at least SELF.value minus the mint fee.
+    // As the standard mint: the vault gets at least 1000000 nanoERG plus the pull fee and at least
+    // SELF.value minus the mint fee minus 1000000 nanoERG, and the share output gets at least
+    // 1000000 nanoERG. Pinning the vault's floor directly guarantees that every nanoERG funded
+    // above 2000000 + pullFee + mintFee lands in the vault as its refresh reserve, and a minter
+    // cannot divert that reserve into OUTPUTS(0).
     //
     // MINT (anyone)
     // Context var 0: Int data-input index of the box holding (bond asset, 2): the bond's state box.
@@ -167,7 +170,7 @@
                 val vaultValid =
                     blake2b256(vault.propositionBytes) == CONST_DUTCH_VAULT_HASH &&
                     vault.value - pullFee >= 1000000L &&
-                    vault.value + shareOut.value >= SELF.value - mintFee &&
+                    vault.value >= SELF.value - mintFee - 1000000L &&
                     vault.tokens == Coll((SELF.id, shares + 1L), bondUnit) &&
                     vault.R4[Coll[Byte]].get == bondUnit._1 &&
                     vault.R5[Coll[Long]].get == Coll(shares, shares, pullFee) &&
@@ -179,8 +182,11 @@
             }
         }
     } else {
+        // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+        // without running its script, so its presence would not show that its owner agreed.
         val ownerAuth = INPUTS.exists { (b: Box) =>
-            b.id != SELF.id && blake2b256(b.propositionBytes) == ownerHash
+            b.id != SELF.id && blake2b256(b.propositionBytes) == ownerHash &&
+            b.creationInfo._1 > HEIGHT - 1051200
         }
         sigmaProp(ownerAuth)
     }

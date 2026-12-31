@@ -1,0 +1,44 @@
+{
+    // Operation 5, both markets, though only a SigUSD pool can pass. Var 4 selects the pool's successor.
+    // A SigUSD pool pays its loans' boxes, reserves and fees in ERG. Anyone may sell it more: they add
+    // nanoERG and take at most its oracle value in SigUSD plus the premium terms(26). Taking none is a gift.
+    //
+    // R5 terms read: 1 minimum blocks, 2 maturity, 8 max oracle age, 25 ERG target, 26 premium bps.
+    // A paid refill never lifts the ERG above the target, and stops when the series can lend no more:
+    // from then on ERG has no use to the pool, and holders should not pay a premium for it.
+    // 10000000 nanoERG is the least a refill adds, so nobody can occupy the pool box for nothing.
+    //
+    // ASSUMPTIONS
+    // The pool guard checks the script, terms, pins and token shape, and admits no slot or intent.
+    // SigUSD is taken as $1 with 100 raw units per USD, as the collateral policy takes it. If it trades
+    // under that by more than the premium, nobody refills for payment and only gifts remain.
+    // An oracle price that lags the market costs holders at most that lag on the ERG bought, which the
+    // target bounds. Each loan repays its own execution fees in SigUSD, so those fees cannot be farmed;
+    // its liquidation reserve and slot ERG return in ERG at sweep, so with a large reserve and high
+    // premium they can temporarily reopen refill capacity while the loan is live.
+    val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
+    val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
+    val next = OUTPUTS(getVar[Int](4).get)
+    val terms = SELF.R5[Coll[Long]].get
+    if (SELF.tokens.size != 3 || SELF.tokens(2)._1 != sigUSD || next.tokens.size != 3) {
+        sigmaProp(false)
+    } else {
+        val added = next.value - SELF.value
+        val paid = SELF.tokens(2)._2 - next.tokens(2)._2
+        val kept = next.tokens(0) == SELF.tokens(0) && next.tokens(1) == SELF.tokens(1) &&
+            next.R4[Coll[Long]].get == SELF.R4[Coll[Long]].get
+        val fair = if (paid == 0L) true else {
+            val oracles = CONTEXT.dataInputs.filter { (b: Box) =>
+                b.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L }
+            }
+            val oracle = oracles(0)
+            val rate = oracle.R4[Long].get
+            val created = oracle.creationInfo._1
+            oracles.size == 1 && rate > 0L && oracle.R5[Int].get >= 0 && created <= HEIGHT && HEIGHT.toLong - created.toLong <= terms(8) &&
+            HEIGHT.toLong < terms(2) - terms(1) && next.value - 1000000L <= terms(25) &&
+            paid.toBigInt * rate.toBigInt * 10000L.toBigInt <=
+                added.toBigInt * 100L.toBigInt * (10000L + terms(26)).toBigInt
+        }
+        sigmaProp(kept && added >= 10000000L && paid >= 0L && fair)
+    }
+}

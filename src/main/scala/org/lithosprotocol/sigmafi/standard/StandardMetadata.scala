@@ -27,6 +27,29 @@ object StandardMetadata {
   /** The `note` field of every description. */
   val Verify = "Verify on chain."
 
+  /**
+   * Every token of one kind has the same plain name, but a series' units: they are fungible and meet in DEX pools, so
+   * theirs ends in the series' code. What sets two others apart is the description and the token id, so show the terms
+   * beside a name. Anyone can mint a token with any of these names: a name proves nothing.
+   */
+  val BondName = "ZC Bond Unit"
+  val ShareName = "ZC Bond Shares"
+  val SeriesName = "ZC Pool Series"
+  val SeriesSlotName = "ZC Pooled Bond Series Slot"
+  val WrapName = "SigmaFi Wrap Receipt"
+
+  /**
+   * A series' code: the start of its slot token's id, which only its pool and slots hold. The unit's own id cannot
+   * serve, since it is the hash of the mint request that holds the name.
+   */
+  def seriesCode(slotToken: ErgoId): String = id6(slotToken).toUpperCase
+  def seriesName(slotToken: ErgoId): String = s"$SeriesName #${seriesCode(slotToken)}"
+
+  /** Names zcs1 wrote until December 2026, which tokens made then keep. Readers accept them; nothing writes them. */
+  def oldBond(f: BondFacts): Seq[String] = s"ZCS-Bond-Unit-${id6(f.asset)}" +: bond(f).tail
+  def oldShares(m: Market, auction: Option[AuctionTerms], bond: Option[BondFacts]): Seq[String] =
+    ("ZCS-Bond-Shares" + bond.fold("")(b => s"-${id6(b.asset)}")) +: shares(m, auction, bond).tail
+
   /** A JSON field: its key, and its value already written as JSON. */
   type Field = (String, String)
 
@@ -58,7 +81,7 @@ object StandardMetadata {
   /** The fields naming a bond's liquidation rule. */
   def ruleText(rule: Option[LiquidationRule], payload: Seq[Long], liqHash: Array[Byte]): Seq[Field] = rule match {
     case Some(AtMaturity(_)) => Seq("rule" -> str("maturity"))
-    case Some(OracleRatio(_, _)) if payload.nonEmpty => Seq("rule" -> str("oracle"), "ratio" -> percent(payload.head))
+    case Some(OracleRatio(_)) if payload.nonEmpty => Seq("rule" -> str("oracle"), "ratio" -> percent(payload.head))
     case _ => Seq("rule" -> str("other"), "ruleHash" -> str(Base16.encode(liqHash).take(8)))
   }
 
@@ -69,7 +92,7 @@ object StandardMetadata {
 
   /** A bond unit's (name, description, decimals). */
   def bond(f: BondFacts): Seq[String] = Seq(
-    s"ZCS-Bond-Unit-${id6(f.asset)}",
+    BondName,
     json(Seq("zcs" -> Version, "type" -> str("bond unit"), "market" -> str(f.market.name)) ++ terms(f) ++
       Seq("note" -> str(Verify))),
     BondDecimals)
@@ -87,10 +110,10 @@ object StandardMetadata {
     val what = bond.fold(Seq("market" -> str(m.name), "via" -> str("lend offer")))(b =>
       Seq("bond" -> str(id6(b.asset)), "market" -> str(m.name)) ++ terms(b))
     val sale = auction.toSeq.map(a => "auction" ->
-      json(Seq("from" -> percent(a.openingBps), "to" -> percent(a.floorBps), "blocks" -> a.length.toString,
+      json(Seq("from" -> percent(a.openingBps), "to" -> percent(a.floorBps), "blocks" -> a.halving.toString,
         "expiry" -> a.expiry.toString) ++ (if (a.selective) Seq("threshold" -> a.threshold.toString) else Seq.empty)))
     Seq(
-      "ZCS-Bond-Shares" + bond.fold("")(b => s"-${id6(b.asset)}"),
+      ShareName,
       json(head ++ what ++ sale ++ Seq("note" -> str(Verify))),
       ShareDecimals)
   }
@@ -100,9 +123,28 @@ object StandardMetadata {
    * wrapped token, which the receipt's holder takes back by burning it.
    */
   def receipt(wrapped: ErgoId, amount: Long): Seq[String] = Seq(
-    s"ZCS-Wrap-${id6(wrapped)}",
+    WrapName,
     json(Seq("zcs" -> Version, "type" -> str("wrap receipt"), "token" -> str(wrapped.toString),
       "amount" -> amount.toString, "note" -> str(Verify))),
+    "0")
+
+  /** A series' heights. One that renews moves them every cycle, so its tokens say how long a cycle is instead. */
+  private def dates(t: SeriesTerms): Seq[Field] =
+    if (t.renews) Seq("renews" -> t.cycle.toString)
+    else Seq("maturity" -> t.maturity.toString, "cutoff" -> t.cutoff.toString) ++
+      (if (t.lendFrom == 0L) Nil else Seq("lendFrom" -> t.lendFrom.toString))
+
+  /** Units of a series pool: what they claim, and the heights a holder needs. */
+  def series(m: Market, t: SeriesTerms, slotToken: ErgoId): Seq[String] = Seq(
+    seriesName(slotToken),
+    json(Seq("zcs" -> Version, "type" -> str("series unit"), "market" -> str(m.name)) ++ dates(t) ++
+      Seq("note" -> str(Verify))),
+    SeriesProtocol.unitDecimals(m).toString)
+
+  /** The token a series marks its loans with: one unit sits beside each, and the pool holds the rest. */
+  def seriesSlot(m: Market, t: SeriesTerms): Seq[String] = Seq(
+    SeriesSlotName,
+    json(Seq("zcs" -> Version, "type" -> str("series slot"), "market" -> str(m.name)) ++ dates(t).take(1) ++ Seq("note" -> str(Verify))),
     "0")
 
   /** The metadata as EIP-4 register bytes. */

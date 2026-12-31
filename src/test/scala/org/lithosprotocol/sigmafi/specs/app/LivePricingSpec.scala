@@ -17,16 +17,20 @@ class LivePricingSpec extends AnyPropSpec with StandardSpecSupport {
     var state = LiveState.fresh(chain = true, maturityBlocks = 40).bind("token" -> collateralToken.toString,
       "T0" -> w.h.toString, "M" -> (w.h + 40).toString, "V" -> (w.h + LivePlan.WindowMaturityBlocks).toString)
     val node = new FakeNode(w.chain, p)
+    var now: Int = w.h
     def exec(id: String): Unit = {
-      var captured: Option[Prepared] = None
-      val app = new StandardApp(w.ctx, node, AppSettings(), _ => (), protocol) {
-        override def submit(prepared: Prepared): Option[String] = { captured = Some(prepared); None }
-      }
-      val line = LivePlan.fill(step(id).command, state.vars).right.get
-      StandardCommands.dispatch(app, node, Args.parse(Args.tokenize(line)), hasApiKey = true)
-      val signed = w.run(p, captured.get)
+      val signed = run(LivePlan.fill(step(id).command, state.vars).right.get)
       state = state.bindAs(id, step(id).binds.map(b => b.name -> signed.getOutputsToSpend.get(b.output).getId.toString))
       withClue(s"$id: ")(LiveChecks.verify(step(id), state, node, protocol) shouldBe None)
+    }
+    def run(line: String): org.ergoplatform.appkit.SignedTransaction = {
+      var captured: Option[Prepared] = None
+      val app = new StandardApp(w.ctx, node, AppSettings(), _ => (), protocol) {
+        override def height: Int = now
+        override def submit(prepared: Prepared): Option[String] = { captured = Some(prepared); None }
+      }
+      StandardCommands.dispatch(app, node, Args.parse(Args.tokenize(line)), hasApiKey = true)
+      withClue(s"> $line: ")(w.run(p, captured.get))
     }
   }
 
@@ -80,6 +84,32 @@ class LivePricingSpec extends AnyPropSpec with StandardSpecSupport {
       bondV.principal should be > erg("0.1")
       bondV.repayment shouldBe erg("0.12")
       Seq("V4", "V5", "V6", "O4", "V7", "V8", "V9", "V10").foreach(r.exec)
+    }
+  }
+
+  property("C's Dutch vault auctions a whole lot in parts, D's only the thin tokens, and a matured bond's collateral is sold or split") {
+    withCtx { ctx =>
+      val w = new World(ctx)
+      val p = borrower(ctx)
+      w.fund(p, erg("10"), Token(collateralToken, 10000L))
+      val first = w.oracle(500000000L, w.h)
+      val r = new Run(w, p)
+      Seq("C1", "C2", "C4", "C5", "C9", "C10", "D1", "D2", "D3", "D4", "H1", "H2", "O1", "E1", "E2", "E7", "E8").foreach(r.exec)
+      r.now = r.state.vars("M").toInt
+      w.oracle(500000000L, r.now)
+      w.chain.unspent.remove(first.id.toString)
+      // C6 packs a refund beside this; here bond C goes alone.
+      val sale = r.run(LivePlan.fill("liquidate {bondC}", r.state.vars).right.get).getOutputsToSpend.get(0).getId.toString
+      r.state = r.state.bindAs("C6", Seq("saleC" -> sale))
+      LiveChecks.verify(step("C6"), r.state, r.node, protocol) shouldBe None
+      Seq("D9", "E13", "H3", "C7", "H4").foreach(r.exec)
+      def vault(name: String) = protocol.asSettlement(NodeJson.box(r.node.boxById(r.state.vars(name)).get)).get
+      vault("saleC").collectable(r.now) shouldBe false
+      Seq("H4b", "H6", "E12", "E16").foreach(r.exec)
+      r.now += 92
+      Seq("saleC", "saleD").foreach(n => vault(n).collectable(r.now) shouldBe true)
+      Seq("C11", "C12b", "C13", "C14", "D5", "D7", "D8").foreach(r.exec)
+      w.tokens(p)(collateralToken) shouldBe 10000L
     }
   }
 

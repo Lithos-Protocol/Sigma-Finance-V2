@@ -1,0 +1,125 @@
+{
+    // Accrual series genesis. Spend at input 0 to mint, no context required.
+    // CONST_POOL_GUARD_HASH, CONST_SLOT_HASH, CONST_INTENT_HASH pin the three trees.
+    // CONST_REPAYMENT_TOKEN empty for ERG. Otherwise tokens(1) holds all seed capital.
+    // R4 to R6 = the slot token's EIP-4 name, description, decimals. Posting this box issues that token,
+    //   so wallets read its name here. Display only: nothing below reads them.
+    // R7 Coll[Byte] = creator script hash ++ expression hashes: collateral policy ++ pricing rule ++
+    //   settlement rule.
+    // R9 Coll[Coll[Byte]] = the LP token's EIP-4 name, description, decimals.
+    // R8 Coll[Long] = mint fee, token-market ERG reserve (zero for ERG), then the pool terms:
+    //  0 base bps, 1 minimum blocks, 2 maturity, 3 fill fee, 4 liquidation reserve,
+    //  5 collateral floor bps, 6 deposit cutoff, 7 min fill, 8 max oracle age,
+    //  9 kink bps, 10 kink rate, 11 full rate, 12 utilization cap, 13 min deposit,
+    //  14 pull fee, 15 sweep fee, 16 opening bps, 17 floor bps, 18 blocks for the auction's price to halve,
+    //  19 floor expiry, 20 fallback duration, 21 maximum collateral token count,
+    //  22 first lending height (0 lends at once), 23 fixed charge per loan in the lending
+    //  currency, 24 liquidation charge in bps of face, which the collateral of every loan must cover and which a
+    //  settlement rule that refunds the borrower may keep,
+    //  25 ERG up to which a token pool buys ERG with its currency, 26 the premium it pays in bps.
+    //  25 and 26 are zero in an ERG pool, which has nothing to refill.
+    //  27 cycle length in blocks (0 for a pool that closes after maturity), 28 withdrawal window between cycles,
+    //  29 the open window's end, 0 at the mint. ZC_Series_Renew moves 2, 6, 22 and 29. Nothing moves the rest.
+    //  30 on: up to 8 parameters for rules that need more than the terms above. A pricing rule counts from
+    //  30 up and a settlement rule from the end down, so two rules need not claim the same one.
+    //  Rates are bps per 262800 blocks. 5 and 8 are where the collateral policy reads them. 0, 9, 10 and 11
+    //  belong to the default pricing rule and 16 to 20 to the default settlement rule. 16, 19 and 20 also
+    //  set the slot's last resort. All keep their bounds under any rule.
+    //
+    //  4 is at least 5000000 nanoERG. It pays whoever liquidates a loan, and is the least a bought bond may carry,
+    //  so no series can be opened whose loans nobody is paid to liquidate.
+    //
+    // ASSUMPTIONS
+    // Creator verifies the three expressions and fees, chooses metadata and discloses its script.
+    // Only an owner co-spend may cancel, and only when no LP units are minted. A request whose
+    // schedule has passed can no longer mint, so cancelling is then its only exit.
+    // tokens(0) holds Long.MaxValue of a separate slot token issued when posting.
+    // No extra unit of that id can exist. Transfer every unit to the pool, with one
+    // later moving to each genuine slot and returning at sweep. LP issuance is 2N+1.
+    // ERG seed excludes BOTH box floors so the initial LP price is one nanoERG.
+    // Deposits stop with at least a quarter of the life still to run: late money shares the losses
+    // with little time to earn. An auction and its fallback last at most 180 blocks together, about six
+    // hours. A loan's own sale before it takes at most 152 blocks to reach 110%, so no creator can make a default
+    // hold everyone's money for more than 12 hours, as long as someone sends each step.
+    // A cycle is at most four times the gap from cutoff to maturity, which keeps that quarter in later cycles. It also
+    // fits that gap, 180 blocks for a loan's own sale, this pool's auction, a window, 720 blocks to spare, and another
+    // window of deposits. So a default settled on time never makes a renewal skip a cycle.
+
+    val hashes = SELF.R7[Coll[Byte]].get
+    val creator = hashes.slice(0, 32)
+    val minted = OUTPUTS.fold(0L, { (a: Long, b: Box) =>
+        b.tokens.fold(a, { (n: Long, t: (Coll[Byte], Long)) =>
+            if (t._1 == SELF.id) n + t._2 else n
+        })
+    })
+    if (minted == 0L) {
+        // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+        // without running its script, so its presence would not show that its owner agreed.
+        val owner = INPUTS.exists { (b: Box) =>
+            b.id != SELF.id && blake2b256(b.propositionBytes) == creator &&
+            b.creationInfo._1 > HEIGHT - 1051200
+        }
+        sigmaProp(owner)
+    } else {
+        val config = SELF.R8[Coll[Long]].get
+        val terms = config.slice(2, config.size)
+        val rules = hashes.slice(32, 128)
+        val metadata = SELF.R9[Coll[Coll[Byte]]].get
+        val fee = config(0)
+        val ergReserve = config(1)
+        val paysERG = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+        val seed = if (paysERG) SELF.value - fee - 2000000L else SELF.tokens(1)._2
+        val shares = if (paysERG) seed else seed * 1000000L
+        val issue = OUTPUTS(0)
+        val pool = OUTPUTS(1)
+        val reserve = 2000000000000001L - shares
+
+        val now = HEIGHT.toLong
+        val schedule = terms.size >= 30 && terms.size <= 38 && terms(1) >= 30L && terms(2) <= 2147483647L &&
+            now < terms(6) && terms(2) - terms(6) >= terms(1) &&
+            (terms(2) - terms(6)) * 4L >= terms(2) - now &&
+            (terms(22) == 0L || (now < terms(22) && terms(22) < terms(6)))
+        val rates = terms(0) >= 0L && terms(0) <= terms(10) &&
+            terms(10) <= terms(11) && terms(11) <= 1000000L &&
+            terms(9) >= 1L && terms(9) < 10000L && terms(9) <= terms(12) && terms(12) <= 10000L
+        val limits = terms(3) >= 2000000L && terms(3) <= 1000000000L &&
+            terms(4) >= 5000000L && terms(4) <= 1000000000L && terms(5) > 0L && terms(5) <= 1000000L &&
+            terms(7) >= 1L && terms(8) >= 1L && terms(8) <= 100000L && terms(13) >= 1L &&
+            terms(14) >= 2000000L && terms(14) <= 1000000000L &&
+            terms(15) >= 2000000L && terms(15) <= 1000000000L && terms(21) >= 1L && terms(21) <= 30L &&
+            terms(23) >= 0L && terms(23) <= 1000000000000L && terms(24) >= 0L && terms(24) <= 5000L &&
+            (if (paysERG) terms(25) == 0L && terms(26) == 0L
+             else terms(25) >= 0L && terms(25) <= 100000000000L && terms(26) >= 0L && terms(26) <= 1000L)
+        val auction = terms(17) >= 0L && terms(17) <= terms(16) && terms(16) <= 1000000L &&
+            terms(18) >= 1L && terms(18) <= terms(19) &&
+            terms(20) >= 1L && terms(19) + terms(20) <= 180L
+        val gap = terms(2) - terms(6)
+        val cycle = terms(29) == 0L && (if (terms(27) == 0L) terms(28) == 0L
+            else terms(28) >= 720L && terms(27) <= gap * 4L &&
+                terms(27) >= gap + terms(28) * 2L + 180L + terms(19) + terms(20) + 720L)
+        val capital = if (paysERG) {
+            SELF.tokens.size == 1 && ergReserve == 0L && seed >= 100000000L &&
+            pool.tokens.size == 2 && pool.value == seed + 1000000L
+        } else {
+            SELF.tokens.size == 2 && SELF.tokens(1)._1 == CONST_REPAYMENT_TOKEN &&
+            seed >= 1000L && ergReserve >= 1000000L && pool.value >= ergReserve &&
+            SELF.value - fee - 1000000L == ergReserve &&
+            pool.tokens.size == 3 && pool.tokens(2) == SELF.tokens(1)
+        }
+        val issuance = INPUTS(0).id == SELF.id && minted == 2000000000000001L &&
+            shares >= 1L && shares <= 1000000000000000L && fee >= 2000000L &&
+            hashes.size == 128 && blake2b256(issue.propositionBytes) == creator &&
+            issue.value >= 1000000L && issue.tokens == Coll((SELF.id, shares)) &&
+            metadata.size == 3 && issue.R4[Coll[Byte]].get == metadata(0) &&
+            issue.R5[Coll[Byte]].get == metadata(1) && issue.R6[Coll[Byte]].get == metadata(2)
+        val initialized = SELF.tokens(0)._2 == 9223372036854775807L &&
+            SELF.tokens(0)._1 != CONST_REPAYMENT_TOKEN && pool.tokens(1) == SELF.tokens(0) &&
+            blake2b256(pool.propositionBytes) == CONST_POOL_GUARD_HASH &&
+            pool.tokens(0) == (SELF.id, reserve) && pool.R4[Coll[Long]].get == Coll(0L, 0L, 0L, 0L, 0L) &&
+            pool.R5[Coll[Long]].get == terms &&
+            pool.R6[Coll[Byte]].get == rules.slice(0, 32).append(CONST_SLOT_HASH).append(CONST_INTENT_HASH)
+                .append(rules.slice(32, 96)) &&
+            pool.R7[Coll[Byte]].isDefined == false
+        sigmaProp(schedule && rates && limits && auction && cycle && capital && issuance && initialized)
+    }
+}

@@ -7,7 +7,7 @@ import org.lithosprotocol.sigmafi.standard._
 import org.ergoplatform.appkit.ErgoProver
 import org.scalatest.LoneElement
 import org.scalatest.propspec.AnyPropSpec
-import org.lithosprotocol.sigmafi.mutations.{Token, UTXO}
+import org.lithosprotocol.sigmafi.mutations.{InputUTXO, Token, UTXO}
 
 /** Shares, asks, lend offers and the batch scan, end to end on an in-memory chain (see StandardSpecSupport). */
 class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElement {
@@ -139,7 +139,7 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
     }
   }
 
-  property("Dutch shares: a liquidated bond's lot opens an auction anyone buys, and holders then claim the currency") {
+  property("Dutch shares: what a bond's sale left opens an auction anyone buys, and holders then claim the currency") {
     withCtx { ctx =>
       val w = new World(ctx)
       val (b, l, e) = (borrower(ctx), lender(ctx), executor(ctx))
@@ -154,15 +154,15 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
       w.run(e, w.app(e).mintShares(req.box.id.toString))
 
       w.oracle(500000000L, w.h)
-      w.run(e, w.app(e).liquidate(Seq(bond.box.id.toString)))
+      unsold(w, bond, e)
       w.run(e, w.app(e).pull(w.app(e).shareVault(req.shareId).get.box.id.toString))
       val open = w.app(e).shareVault(req.shareId).get
       open.auctionOpen shouldBe true
       open.auctionStart shouldBe w.h.toLong
-      refused(w.app(l).claimShares(req.shareId.toString, Some(10L))) should include("holds until its expiry")
+      refused(w.app(l).claimShares(req.shareId.toString, Some(10L))) should include("runs until its expiry")
 
-      // 150% of the 6 ERG repayment at the start of the auction.
-      w.app(e).lotTarget(open, w.h.toLong) shouldBe erg("9")
+      // 150% of the 6 ERG repayment at the start of the auction, less what the vault holds.
+      open.price(w.h.toLong) shouldBe erg("9") - open.box.value
       w.run(e, w.app(e).buyLot(open.box.id.toString))
       w.tokens(e).get(SigUsd) shouldBe Some(1000L)
       val sold = w.app(e).shareVault(req.shareId).get
@@ -175,6 +175,16 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
     }
   }
 
+  /** `bond`'s collateral after a sale in which nobody bought anything, down to 110%: started 60 blocks ago, at a price 36 blocks from it. */
+  private def unsold(w: World, bond: StdBond, by: org.ergoplatform.appkit.ErgoProver): Unit = {
+    val signed = w.run(by, w.app(by).liquidate(Seq(bond.box.id.toString)))
+    val made = InputUTXO(signed.getOutputsToSpend.get(0))
+    val sale = protocol.asSettlement(made).flatMap(_.sale).get
+    refused(w.app(by).pull(w.app(by).shareVaults().head.box.id.toString)) should include("is on sale")
+    w.chain.unspent.remove(made.id.toString)
+    w.seed(made.toUTXO.withRegNum(7, longsValue(sale.repayment, sale.start, sale.began - sale.collectableFrom + w.h, sale.left, sale.own)))
+  }
+
   property("Dutch shares in SigUSD: the lot is bought with SigUSD, the buyer takes the collateral and ERG, and holders claim SigUSD") {
     withCtx { ctx =>
       val w = new World(ctx)
@@ -182,7 +192,7 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
       w.fund(b, erg("20"), Token(collateralToken, 50L))
       w.fund(l, erg("20"), Token(SigUsd, 600L))
       w.fund(e, erg("1"), Token(SigUsd, 2000L))
-      // 2 ERG and 50 unpriced tokens against a 7.00 SigUSD repayment, liquidated below 150%.
+      // 2 ERG and 50 unpriced tokens against a 7.00 SigUSD repayment, on sale below 150%.
       val bond = w.liveBond(loan(Market.SigUsd, principal = 600L, repayment = 700L, collateralErg = erg("2"),
         collateral = Seq(Token(collateralToken, 50L)), rule = OracleChoice(15000L, 30L))(w), l)
       w.run(l, w.app(l).fractionalize(bond.asset.toString, terms(100L, Some(AuctionTerms(15000L, 9000L, 500L, 500L, StandardProtocol.DutchThreshold)))))
@@ -192,27 +202,31 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
 
       // At 0.5 ERG per USD the 2 ERG are worth $4, under 150% of $7.
       w.oracle(500000000L, w.h)
-      w.run(e, w.app(e).liquidate(Seq(bond.box.id.toString)))
+      unsold(w, bond, e)
       w.run(e, w.app(e).pull(w.app(e).shareVault(req.shareId).get.box.id.toString))
       val open = w.app(e).shareVault(req.shareId).get
       // The vault holds no SigUSD, so it is short of the floor and the auction opens.
       open.auctionOpen shouldBe true
       open.currencyToken shouldBe Some(SigUsd)
-      w.app(e).currencyHeld(open) shouldBe 0L
+      open.held shouldBe 0L
       open.box.value shouldBe erg("2") + MinBox
 
-      // 150% of the 700 raw SigUSD repayment at the start of the auction.
-      w.app(e).lotTarget(open, w.h.toLong) shouldBe 1050L
+      // 150% of the 700 raw SigUSD repayment at the start of the auction. A fifth first, then the rest.
+      open.price(w.h.toLong) shouldBe 1050
       val e0 = w.nano(e)
+      w.run(e, w.app(e).buyLot(open.box.id.toString, TakePart(2000L)))
+      w.tokens(e).get(SigUsd) shouldBe Some(2000L - 210L)
+      w.tokens(e).get(collateralToken) shouldBe Some(10L)
+      // The box the first purchase spent still leads to the vault.
       w.run(e, w.app(e).buyLot(open.box.id.toString))
       w.tokens(e).get(SigUsd) shouldBe Some(2000L - 1050L)
       w.tokens(e).get(collateralToken) shouldBe Some(50L)
       // Everything above the box minimum was part of the lot: the buyer takes the 2 ERG too.
-      w.nano(e) shouldBe e0 + erg("2") - org.ergoplatform.appkit.Parameters.MinFee
+      w.nano(e) shouldBe e0 + erg("2") - 2 * org.ergoplatform.appkit.Parameters.MinFee
       val sold = w.app(e).shareVault(req.shareId).get
       sold.state shouldBe Some(2.toByte)
       sold.box.value shouldBe MinBox
-      w.app(e).currencyHeld(sold) shouldBe 1050L
+      sold.held shouldBe 1050L
       sold.assets shouldBe Seq(Token(SigUsd, 1050L))
 
       w.run(l, w.app(l).claimShares(req.shareId.toString, None))
@@ -352,7 +366,7 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
       val stale = w.seedFrom(o, UTXO(protocol.market(Market.Erg).offer, erg("2"), Seq.empty,
         Seq(bytesValue(hashOf(w.app(o).myTree)),
           longsValue(0L, 1L, 262800L, fee, reserve, 13000L, w.h.toLong, 1L, 30L, 0L, 0L),
-          bytesValue(protocol.market(Market.Erg).policy.hashedValueBytes), longsValue(), textsValue(), bytesValue(Array.empty[Byte]))))
+          bytesValue(StandardProtocol.offerRules(protocol.market(Market.Erg).policy, None)), longsValue(), textsValue(), bytesValue(Array.empty[Byte]))))
       val o0 = w.nano(o)
       w.run(e, w.app(e).refundOffer(stale.id.toString))
       w.nano(o) shouldBe o0 + erg("2") - fee
@@ -447,9 +461,9 @@ class StandardExchangeAppSpec extends AnyPropSpec with StandardSpecSupport with 
       // An order past its expiry, a matured bond, and an offer with an order it would fill.
       w.seedFrom(b, UTXO(protocol.market(Market.Erg).order, erg("3") + fee, Seq(Token(collateralToken, 7L)),
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h.toLong, fee, 0L), tokensValue(Seq.empty),
-          bytesValue(hashOf(w.app(b).myTree)), bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(hashOf(w.app(b).myTree)), bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       w.bond(Market.Erg, org.ergoplatform.sdk.ErgoId.create("c1" * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
       w.run(o, w.app(o).createOffer(offerSpec(w)))
       w.run(b, w.app(b).createOrder(oracleLoan(w, 40L)))
 

@@ -19,3 +19,9 @@ project/metals.sbt
 /sigmafi-livetest.json
 /sigmafi-livetest.json.tmp
 /sigmafi-livetest.log
+/sigmafi-livetest-series.json
+/sigmafi-livetest-series.json.tmp
+/sigmafi-livetest-series.log
+/sigmafi-livetest-lit.json
+/sigmafi-livetest-lit.json.tmp
+/sigmafi-livetest-lit.log

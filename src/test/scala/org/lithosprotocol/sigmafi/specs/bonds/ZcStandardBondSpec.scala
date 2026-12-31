@@ -16,7 +16,7 @@ class ZcStandardBondSpec extends AnyPropSpec with ZcStandardSpecBase {
     withCtx { ctx =>
       val s = scripts(ctx)
       Seq(s.vault, s.ergBond, s.tokenBond, s.ergOrder, s.tokenOrder, s.fractionalVault, s.fractionalMint,
-        s.maturity, s.ergOracle, s.tokenOracle)
+        s.auction, s.oracle)
         .foreach(_.ergoTree.version shouldBe 3)
     }
   }
@@ -473,130 +473,29 @@ class ZcStandardBondSpec extends AnyPropSpec with ZcStandardSpecBase {
 
   // ═══ LIQUIDATION ══════════════════════════════════════════════════════════
 
+  // What each rule allows is in ZcStandardLiquidationSpec. This is what the bond enforces around any rule.
   for (kind <- Seq[Kind](ErgBond, TokenBond)) {
-    property(s"$kind: maturity liquidation carries the reserve and all collateral to the vault") {
+    property(s"$kind: whatever the rule allows, a liquidation carries the reserve to a tagged, marked vault") {
       withCtx { ctx =>
-        val f = flow(ctx, kind)
+        val f = flow(ctx, kind, liq = alwaysTrue(ctx))
         val fill = filled(f)
         val bond = liquidationInput(f, spendOutput(fill, 1))
-        rejectsAtSigning(executor(ctx), standardLiquidationTx(f, bond, height = f.maturity.toInt - 1))
         val settled = accepts(executor(ctx), standardLiquidationTx(f, bond))
         val vault = settled.getOutputsToSpend.get(0)
         vault.getTokens.get(0).getValue.longValue shouldBe 2L
         vault.getRegisters.get(1) shouldBe ErgoValue.of(1.toByte)
-        vault.getValue shouldBe f.collateralValue
         accepts(f.holder, standardClaimTx(f, spendOutput(settled, 0), spendOutput(fill, 0)))
 
         val out = proceedsBox(f, bond)
-        val bad = Seq(out.subValue(1L), out.setTokens(Token(f.asset, 2L)), out.setContract(otherTree(ctx)),
-          out.withRegNum(4, bytesValue(originOrderId)), out.withRegNum(5, ErgoValue.of(0.toByte)))
+        val bad = Seq(out.setContract(otherTree(ctx)), out.setTokens(Token(f.asset, 1L) +: f.collateral: _*),
+          out.setTokens(f.collateral: _*), out.withRegNum(4, bytesValue(originOrderId)), out.withRegNum(5, ErgoValue.of(0.toByte)))
         bad.foreach(o => rejectsAtSigning(executor(ctx), standardLiquidationTx(f, bond, out = o)))
         // An expression the borrower never agreed to, however permissive, is not run.
-        rejectsAtSigning(executor(ctx), standardLiquidationTx(f, bond.setCtxVars(
-          ContextVar.of(0.toByte, liqVar(alwaysTrue(ctx))), ContextVar.of(1.toByte, ErgoValue.of(0)))))
+        val agreed = flow(ctx, kind)
+        val live = spendOutput(filled(agreed), 1)
+        rejectsAtSigning(executor(ctx), standardLiquidationTx(agreed, live.withCtxVar(0.toByte, liqVar(alwaysTrue(ctx)))
+          .withCtxVar(1.toByte, ErgoValue.of(0))))
       }
-    }
-  }
-
-  private def oracleFlow(ctx: BlockchainContext, collateralValue: Long, collateral: Seq[Token] = Seq.empty,
-                         principalValue: Long = 0L, principalAssets: Seq[Token] = Seq(Token(SigUSD, 800L)),
-                         kind: Kind = TokenBond, repayment: Long = 800L,
-                         extra: Seq[Long] = Seq(15000L, 30L)): Flow =
-    flow(ctx, kind, collateralValue = collateralValue, collateral = collateral,
-      principalValue = principalValue, principalAssets = principalAssets, repayment = repayment,
-      extra = extra, liq = oracleRuleOf(ctx, kind))
-
-  private def oracleBond(f: Flow): InputUTXO = liquidationInput(f, spendOutput(filled(f), 1))
-
-  property("oracle: liquidates strictly below the borrower ratio, at any data-input position") {
-    withCtx { ctx =>
-      // The debt is the repayment: 800 raw SigUSD is $8; at 0.5 ERG per USD, 150% is exactly 6 ERG.
-      val f = oracleFlow(ctx, 6000000000L - 1L)
-      val bond = oracleBond(f)
-      val oracle = oracleBox(f)
-      val decoy = inputAt(UTXO(org.lithosprotocol.sigmafi.mutations.Contract.SIGMA_TRUE, minBox), ctx, 21)
-      Seq(Seq(oracle), Seq(decoy, oracle), Seq(oracle, decoy)).foreach { data =>
-        accepts(executor(ctx), standardLiquidationTx(f, bond, data = data, height = f.height))
-      }
-      Seq(6000000000L, 6000000001L).foreach { collateralERG =>
-        val healthy = oracleFlow(ctx, collateralERG)
-        rejectsAtSigning(executor(ctx), standardLiquidationTx(healthy, oracleBond(healthy),
-          data = Seq(oracleBox(healthy)), height = healthy.height))
-      }
-    }
-  }
-
-  property("oracle: mixed ERG and SigUSD collateral is valued against the repayment at one price") {
-    withCtx { ctx =>
-      // A token loan carries no more than a box minimum of nanoERG beside its one principal token.
-      val equal = oracleFlow(ctx, 4000000000L, Seq(Token(SigUSD, 400L)), 0L, Seq(Token(SigUSD, 400L)))
-      rejectsAtSigning(executor(ctx), standardLiquidationTx(equal, oracleBond(equal),
-        data = Seq(oracleBox(equal)), height = equal.height))
-      val under = oracleFlow(ctx, 4000000000L, Seq(Token(SigUSD, 399L)), 0L, Seq(Token(SigUSD, 400L)))
-      accepts(executor(ctx), standardLiquidationTx(under, oracleBond(under),
-        data = Seq(oracleBox(under)), height = under.height))
-      val ergLoan = oracleFlow(ctx, 2000000000L, Seq(Token(SigUSD, 799L)), 4000000000L, Seq.empty,
-        kind = ErgBond, repayment = 4000000000L)
-      accepts(executor(ctx), standardLiquidationTx(ergLoan, oracleBond(ergLoan),
-        data = Seq(oracleBox(ergLoan)), height = ergLoan.height))
-    }
-  }
-
-  property("oracle: stale, future, missing, ambiguous or malformed data never liquidates before maturity") {
-    withCtx { ctx =>
-      val f = oracleFlow(ctx, 6000000000L - 1L, extra = Seq(40000L, 30L))
-      val bond = oracleBond(f)
-      def at(data: Seq[InputUTXO]): UnsignedTransaction = standardLiquidationTx(f, bond, data = data, height = f.height)
-      accepts(executor(ctx), at(Seq(oracleBox(f, created = f.height - 30))))
-      rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f, created = f.height - 31))))
-      rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f, created = f.height + 1))))
-      rejectsAtSigning(executor(ctx), at(Seq.empty))
-      rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f, nft = otherBondAsset))))
-      rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f, amount = 2L))))
-      rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f), inputAt(oracleBox(f).toUTXO, ctx, 21))))
-      Seq(0L, -1L).foreach(price => rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f, price = price)))))
-      rejectsAtSigning(executor(ctx), at(Seq(oracleBox(f, epoch = -1))))
-    }
-  }
-
-  property("oracle: missing or invalid ratio parameters block early liquidation but not maturity") {
-    withCtx { ctx =>
-      Seq(Seq.empty[Long], Seq(40000L), Seq(0L, 30L), Seq(-1L, 30L), Seq(40000L, 0L),
-        Seq(40000L, 100001L)).foreach { extra =>
-        val f = oracleFlow(ctx, 6000000000L - 1L, extra = extra)
-        val bond = oracleBond(f)
-        rejectsAtSigning(executor(ctx), standardLiquidationTx(f, bond, data = Seq(oracleBox(f)), height = f.height))
-        rejectsAtSigning(executor(ctx), standardLiquidationTx(f, bond, height = f.maturity.toInt - 1))
-        accepts(executor(ctx), standardLiquidationTx(f, bond))
-      }
-    }
-  }
-
-  property("oracle: recollateralizing up to the ratio stops a liquidation that was open") {
-    withCtx { ctx =>
-      val f = oracleFlow(ctx, 6000000000L - 1L)
-      val bond = spendOutput(filled(f), 1)
-      val at = f.height + recollateralizeWait
-      val oracle = Seq(oracleBox(f, created = at))
-      accepts(executor(ctx), standardLiquidationTx(f, liquidationInput(f, bond), data = oracle, height = at))
-      // One nanoERG lifts it to exactly the ratio, which is not below it.
-      val grown = accepts(f.owner, recollateralizeTx(f, bond, bond.toUTXO.addValue(1L), at))
-      rejectsAtSigning(executor(ctx), standardLiquidationTx(f, liquidationInput(f, spendOutput(grown, 0)),
-        data = oracle, height = at))
-    }
-  }
-
-  property("oracle: the wait leaves a borrower one dodged liquidation, not one per block") {
-    withCtx { ctx =>
-      val f = oracleFlow(ctx, 6000000000L - 2L)
-      val bond = spendOutput(filled(f), 1)
-      val at = f.height + recollateralizeWait
-      val oracle = Seq(oracleBox(f, created = at))
-      // One nanoERG leaves it below the ratio but moves the box, voiding the pending liquidation.
-      val dodged = spendOutput(accepts(f.owner, recollateralizeTx(f, bond, bond.toUTXO.addValue(1L), at)), 0)
-      // The liquidator rebuilds against the new box, and the borrower cannot move it again in time.
-      rejectsAtSigning(f.owner, recollateralizeTx(f, dodged, dodged.toUTXO.addValue(1L), at + 1))
-      accepts(executor(ctx), standardLiquidationTx(f, liquidationInput(f, dodged), data = oracle, height = at + 1))
     }
   }
 

@@ -126,7 +126,7 @@ class StandardAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElem
 
       // Also works at/after maturity (without needing liquidate + claim).
       val matured = w.bond(Market.Erg, ErgoId.create("e1" * 32), erg("3"), Seq(Token(collateralToken, 7L)), erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
       w.fund(b, MinBox, Token(ErgoId.create("e1" * 32), 1L))
       w.run(b, w.app(b).extinguish(matured.id.toString))
       w.app(b).bonds() shouldBe empty
@@ -175,20 +175,24 @@ class StandardAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElem
       w.fund(e, erg("1"))
       val asset = ErgoId.create("a1" * 32)
       val due = w.bond(Market.Erg, asset, erg("3"), Seq(Token(collateralToken, 5L)), erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h.toLong, moved = w.h - 100)
       val live = w.bond(Market.Erg, ErgoId.create("a2" * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h + 100L, moved = w.h - 100)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h + 100L, moved = w.h - 100)
       refused(w.app(b).repay(due.id.toString)) should include("repayment is closed")
       refused(w.app(e).liquidate(Seq(live.id.toString))) should include("can be liquidated from then on")
 
       w.run(e, w.app(e).liquidate(Seq(due.id.toString)))
       val settled = w.app(e).settlements().loneElement
       settled.liquidated shouldBe true
-      settled.box.value shouldBe erg("3")
+      // The 3 ERG cover the 2 ERG repayment and its 10% charge: the lender gets that and the borrower the rest.
+      settled.box.value shouldBe erg("2.2")
+      settled.proceeds shouldBe empty
+      w.nano(b) shouldBe erg("20") + erg("0.8")
+      w.tokens(b).get(collateralToken) shouldBe Some(5L)
       // The holder of the circulating unit claims it.
       w.fund(e, MinBox, Token(asset, 1L))
       w.run(e, w.app(e).claim(asset.toString))
-      w.tokens(e).get(collateralToken) shouldBe Some(5L)
+      w.tokens(e).get(collateralToken) shouldBe None
     }
   }
 
@@ -203,11 +207,11 @@ class StandardAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElem
       // Offline signing runs the scripts at the context's own height h, where a node would include the
       // transaction at h + 1 at the earliest. The app plans for h + 1, so these bonds rest one block more.
       val ergBond = w.bond(Market.Erg, ErgoId.create("b1" * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 60)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 60)
       val rested = w.bond(Market.SigUsd, ErgoId.create("b2" * 32), erg("3"), Seq(Token(collateralToken, 5L)), 700L,
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 70, principal = 600L)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 70, principal = 600L)
       val tooSoon = w.bond(Market.Erg, ErgoId.create("b3" * 32), erg("3"), Seq.empty, erg("2"),
-        protocol.contracts.maturity, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 58)
+        protocol.contracts.auctionRule, start = w.h - 100L, maturity = w.h + 1000L, moved = w.h - 58)
 
       refused(w.app(b).recollateralize(tooSoon.id.toString, erg("1"), Seq.empty)) should include(s"from height ${w.h + 2}")
       refused(w.app(l).recollateralize(ergBond.id.toString, erg("1"), Seq.empty)) should include("only the borrower")
@@ -246,7 +250,7 @@ class StandardAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElem
       val expired = w.seedFrom(b, UTXO(protocol.market(Market.Erg).order, erg("3") + erg("0.005"), Seq(Token(collateralToken, 7L)),
         Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h.toLong, erg("0.005"), 0L),
           tokensValue(Seq.empty), bytesValue(hashOf(borrowerTree)),
-          bytesValue(protocol.contracts.maturity.hashedValueBytes))))
+          bytesValue(protocol.contracts.auctionRule.hashedValueBytes))))
       refused(w.app(e).fillOrder(expired.id.toString, reserve)) should include("expired")
       val before = w.nano(b)
       w.run(e, w.app(e).refundOrder(expired.id.toString))
@@ -266,12 +270,12 @@ class StandardAppSpec extends AnyPropSpec with StandardSpecSupport with LoneElem
         w.seed(UTXO(protocol.market(Market.Erg).order, erg("3"), Seq.empty,
           Seq(longsValue(erg("2"), erg("1"), erg("2"), w.h + 1000L, w.h + 500L, erg("0.005"), 0L),
             tokensValue(principalTokens), bytesValue(hashOf(borrowerTree)), bytesValue(rule))))
-      refused(w.app(l).fillOrder(order(Seq(Token(SigUsd, 1L)), protocol.contracts.maturity.hashedValueBytes).id.toString,
+      refused(w.app(l).fillOrder(order(Seq(Token(SigUsd, 1L)), protocol.contracts.auctionRule.hashedValueBytes).id.toString,
         reserve)) should include("does not lend and repay in ERG alone")
       refused(w.app(l).fillOrder(order(Seq.empty, Array.fill(32)(7.toByte)).id.toString, reserve)) should
         include("does not know")
       refused(w.app(l).fillOrder(order(Seq.empty,
-        protocol.market(Market.SigUsd).oracleRule.hashedValueBytes).id.toString, reserve)) should include("measures a SigUSD")
+        protocol.contracts.oracleRule.hashedValueBytes).id.toString, reserve)) should include("has no ratio or oracle age")
     }
   }
 }

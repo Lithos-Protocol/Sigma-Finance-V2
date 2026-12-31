@@ -19,11 +19,13 @@ object StandardCommands {
   def dispatch(app: StandardApp, node: NodeApi, a: Args, hasApiKey: Boolean,
                run: String => Boolean = _ => false): Unit = a.command.get match {
     case c if ExchangeCommands.Commands.contains(c) => ExchangeCommands.dispatch(app, a, run)
+    case c if SeriesCommands.Commands.contains(c) => SeriesCommands.dispatch(app, a)
 
     case "info" => info(app, node, hasApiKey)
     case "orders" => listOrders(app, node, a.flag("mine"))
     case "bonds" => listBonds(app, node, a.flag("mine"), a.flag("liquidatable"))
     case "claims" => listClaims(app, node)
+    case "sales" => listSales(app, node, a.flag("mine"))
 
     case "create-order" => app.submit(app.createOrder(loan(a, app)))
     case "cancel-order" => app.submit(app.cancelOrder(one(a, "order box id")))
@@ -48,9 +50,18 @@ object StandardCommands {
 
   private def loan(a: Args, app: StandardApp): StdLoan = {
     if (a.opt("principal-token").isDefined)
-      throw CliError("a ZC Standard loan is lent in its market's asset: use --market SigUSD --principal <amount>")
+      throw CliError("a ZC Standard loan is lent in its market's asset: use --market <name> --principal <amount>")
     val market = a.opt("market").map(n => Market.named(n).getOrElse(
       throw CliError(s"unknown market $n; known: ${Market.all.mkString(", ")}"))).getOrElse(Market.Erg)
+    if (!market.hasOracle) {
+      if (a.opt("liquidation").exists(_.toLowerCase != "maturity") ||
+        Seq("ratio", "oracle-age", "fill-ratio").exists(a.opt(_).isDefined) || a.flag("no-fill-guard") || a.flag("allow-liquidatable"))
+        throw CliError(s"no oracle prices $market, so a loan in it can only be liquidated from maturity: --liquidation oracle, " +
+          "--ratio, --oracle-age, --fill-ratio, --no-fill-guard and --allow-liquidatable do not apply")
+      if (Seq("yield", "curve", "window", "end-yield", "end-height", "end-in").exists(a.opt(_).isDefined))
+        throw CliError(s"a loan in $market has a fixed principal and repayment: give --maturity, --term or --duration, and no " +
+          "--yield, --curve, --window or --end-*")
+    }
     // zcs1: a fixed maturity snaps to the 21,600-block grid unless --exact-maturity keeps it.
     val asked = SigmaFiCli.schedule(a, app.height)
     val schedule = asked match {
@@ -116,6 +127,7 @@ object StandardCommands {
       },
       allowLiquidatable = a.flag("allow-liquidatable"),
       fillRatio = fillRatio,
+      auctionOpening = a.opt("auction-opening").map(percentToBps(_, "auction-opening")),
       price = windowPrice.orElse {
         val (endBps, endHeight) = ExchangeCommands.yieldEnd(app, a)
         a.opt("yield").map(s => YieldOrderPrice(ExchangeCommands.nonNegativeBps(s), endBps, endHeight))
@@ -142,15 +154,20 @@ object StandardCommands {
     }
     show("BondVault", c.vault)
     Market.all.foreach { m =>
-      show(s"Bond ($m)", c.market(m).bond)
-      show(s"Order ($m)", c.market(m).order)
-      show(s"PricedOrder ($m)", c.market(m).pricedOrder)
+      show(s"Bond ($m)", c.loan(m).bond)
+      show(s"Order ($m)", c.loan(m).order)
+      if (m.hasOracle) show(s"PricedOrder ($m)", c.market(m).pricedOrder)
     }
     println(s"Bond template hash:  ${Base16.encode(app.protocol.bondTemplateHash)}")
     println(s"Order template hash: ${Base16.encode(app.protocol.orderTemplateHash)}")
     println(s"PricedOrder template hash: ${Base16.encode(app.protocol.pricedOrderTemplateHash)}")
     app.protocol.rules.foreach(r => println(s"Liquidation ${r.name}: ${Base16.encode(r.expression.hashedValueBytes)}"))
     println("Every pinned tree, with addresses: docs/ZC_STANDARD_REFERENCE.md")
+    Market.withOracle.foreach { m =>
+      show(s"Series pool ($m)", app.series.market(m).guard)
+      show(s"Series mint ($m)", app.series.market(m).mint)
+    }
+    println(s"Series pool template hash: ${app.series.poolTemplate}; every series tree: docs/ZC_SERIES_POOLS_REFERENCE.md")
     if (hasApiKey) println(s"Wallet address: ${app.myAddress}")
   }
 
@@ -181,7 +198,7 @@ object StandardCommands {
         case None => s"height ${o.terms(3)} (${o.terms(3) - app.height} blocks from now)"
       }))
       println(s"  collateral:  ${Fmt.contents(o.collateralErg, o.collateral)}")
-      println(s"  liquidation: ${app.protocol.ruleOf(o.liqHash).fold(app.protocol.ruleName(o.liqHash))(app.describeRule(_, o.payload))}")
+      println(s"  liquidation: ${app.protocol.ruleOf(o.liqHash).fold(app.protocol.ruleName(o.liqHash))(app.describeRule(_, o.payload, m))}")
       o.guardHash.foreach { h =>
         println("  fill guard:  " + (if (!app.protocol.isFillGuard(h, m)) "UNKNOWN: this client cannot fill it"
           else o.fillRatio.fold("MALFORMED: no fill can pass it")(f => s"fills only at ${Units.percent(f)} cover or more")))
@@ -199,8 +216,8 @@ object StandardCommands {
     val now = app.height.toLong
     val next = now + 1L
     def oracleBelow(b: StdBond): Boolean = (app.protocol.ruleOf(b.liqHash), oracle) match {
-      case (Some(OracleRatio(_, _)), Some(o)) if b.payload.size >= 2 =>
-        next - o.created <= b.payload(1) && app.protocol.ruleCover(b, o.price).exists { case (c, d) => c * 10000 < d * b.payload(0) }
+      case (Some(OracleRatio(_)), Some(o)) if b.payload.size >= 2 =>
+        next - o.created <= b.payload(1) && app.protocol.belowOwnRatio(b, o.price)
       case _ => false
     }
     def canLiquidate(b: StdBond): Boolean = app.protocol.ruleOf(b.liqHash).isDefined && (now >= b.maturity || oracleBelow(b))
@@ -212,15 +229,15 @@ object StandardCommands {
       val m = b.market
       println(s"Bond ${b.box.id}  bond asset ${b.asset}  ($m)")
       println(s"  repay:       ${Units.amount(b.repayment, m)} " +
-        (if (now >= b.maturity) s"(matured at ${b.maturity}: liquidatable)"
+        (if (now >= b.maturity) s"(matured at ${b.maturity}: ${maturedText(app, b, now)} with `liquidate ${b.box.id}`)"
         else s"before height ${b.maturity} (${b.maturity - app.height} blocks left)"))
       println(s"  principal:   ${Units.amount(b.principal, m)}; started at height ${b.start}")
       println(s"  collateral:  ${Fmt.contents(b.collateralErg, b.collateral)}; lender fee reserve ${Fmt.erg(b.feeReserve)}")
       val rule = app.protocol.ruleOf(b.liqHash)
-      println(s"  liquidation: ${rule.fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload))}")
+      println(s"  liquidation: ${rule.fold(app.protocol.ruleName(b.liqHash))(app.describeRule(_, b.payload, m))}")
       (rule, oracle) match {
-        case (Some(OracleRatio(_, _)), Some(o)) =>
-          println(s"  ratio now:   ${app.protocol.ruleRatioBps(b, o.price).fold("?")(Units.percent)} at the oracle price from " +
+        case (Some(OracleRatio(_)), Some(o)) if m.hasOracle =>
+          println(s"  ratio now:   ${app.protocol.ratioBps(b, o.price).fold("?")(Units.percent)} at the oracle price from " +
             s"height ${o.created}" + (if (oracleBelow(b)) " (BELOW its ratio: liquidatable)" else ""))
         case _ =>
       }
@@ -232,9 +249,34 @@ object StandardCommands {
       if (b.collateral.size > StandardProtocol.MaxCollateralTokens)
         println(s"  WARNING: carries ${b.collateral.size} distinct collateral tokens (over the ${StandardProtocol.MaxCollateralTokens}-token " +
           "cap for Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit)")
-      if (app.isOwnHash(b.borrowerHash)) println("  (you are its borrower)")
+      if (app.isOwnHash(b.borrowerHash)) {
+        println("  (you are its borrower)")
+        borrowerWarnings(app, b, now, oracle).foreach(w => println(s"  $w"))
+      }
       if (app.walletAvailable && app.walletHolds(b.asset)) println("  (you hold its bond asset)")
     }
+  }
+
+  /** What anyone may do with a matured bond. */
+  private def maturedText(app: StandardApp, b: StdBond, now: Long): String = app.protocol.liquidationOf(b, now, None) match {
+    case Right(s: StartSale) => s"anyone may put its collateral on sale from ${Units.percent(s.start)} of the repayment"
+    case Right(_: SettleNow) => "anyone may settle it"
+    case Left(why) => why
+  }
+
+  /** Blocks before maturity at which a borrower is reminded, about three days, and how near its ratio a loan is called close. */
+  private val DueSoon = 2160L
+  private val CloseBps = 1000L
+
+  /** What a borrower should do about their loan now: there is no grace period, and a loan under its ratio can be sold at once. */
+  private def borrowerWarnings(app: StandardApp, b: StdBond, now: Long, oracle: Option[OracleState]): Seq[String] = {
+    val left = b.maturity - now
+    val ratio = for { own <- app.protocol.ownRatio(b); o <- oracle; at <- app.protocol.ratioBps(b, o.price) } yield (own, at)
+    (if (left <= 0L) Seq("WARNING: your loan is past due and your collateral can go on sale at any moment")
+    else if (left <= DueSoon) Seq(s"WARNING: your loan is due at height ${b.maturity}, in about ${math.max(1L, left / 30L)} hour(s). Repay early: a slow block can make you late")
+    else Seq.empty) ++
+      ratio.toSeq.collect { case (own, at) if left > 0L && at < own + CloseBps =>
+        s"WARNING: your collateral is close to ${Units.percent(own)}. Add more (`recollateralize`) or repay" }
   }
 
   private def listClaims(app: StandardApp, node: NodeApi): Unit = {
@@ -242,8 +284,41 @@ object StandardCommands {
     val claimable = app.settlements().filter(s => app.walletHolds(s.asset))
     if (claimable.isEmpty) println("Nothing to claim.")
     claimable.foreach { s =>
-      println(s"Bond asset ${s.asset}: ${Fmt.contents(s.box.value, s.proceeds)} " +
-        s"(${if (s.liquidated) "liquidated" else "repaid"}). Claim with: claim ${s.asset}")
+      println(s"Bond asset ${s.asset}: ${Fmt.contents(s.box.value, s.proceeds)} (${if (s.liquidated) "liquidated" else "repaid"}). " +
+        (if (!s.collectable(app.height.toLong)) app.waiting(s)
+        else s.sale.fold("")(x => s"Not all of it is sold: ${app.raisedText(x)}. Collect it as it is, or leave it on sale. ") + s"Claim with: claim ${s.asset}"))
+    }
+  }
+
+  /** Everything a default left for sale: loans' own sales, then Dutch vaults' and series' auctions. */
+  private def listSales(app: StandardApp, node: NodeApi, mine: Boolean): Unit = {
+    indexStatus(node).foreach(System.err.println)
+    val now = app.height.toLong
+    def cost(n: BigInt, m: Market) = if (n.isValidLong) Units.amount(n.toLong, m) else n.toString
+    val loans = app.loanSales().filter { case (v, s) => !mine || app.isOwnHash(s.borrowerHash) || (app.walletAvailable && app.walletHolds(v.asset)) }
+    val shares = app.shareVaults().filter(v => v.auctionOpen && v.auction.size == 9 && v.halving > 0L && (!mine || (app.walletAvailable && app.walletHolds(v.shareId))))
+    val slots = if (mine) Nil else app.auctioningSlots()
+    if (loans.isEmpty && shares.isEmpty && slots.isEmpty) println("Nothing is on sale.")
+    loans.foreach { case (v, s) =>
+      println(s"Bond ${v.asset}  (${s.market}, vault ${v.box.id})")
+      println(s"  for sale: ${Fmt.contents(s.lotErg, s.lot)}, ${app.percentOf(s.left)} of the lot")
+      println(s"  ${app.saleText(s)}")
+      println(s"  buy with: buy-lot ${v.asset}" + (if (app.isOwnHash(s.borrowerHash)) s"   (you are its borrower: that buys everything back)" else ""))
+      if (app.walletAvailable && app.walletHolds(v.asset)) println("  (you hold its bond asset)")
+    }
+    shares.foreach { v =>
+      val m = Market.of(v.currencyToken)
+      println(s"Shares ${v.shareId}  (${m.fold("unknown currency")(_.name)}, vault ${v.box.id})")
+      println(s"  for sale: ${Fmt.contents(v.lotErg, v.lot)}" + (if (v.excess) ", of which only the thin items sell" else s", ${app.percentOf(v.left)} of the lot"))
+      m.foreach(x => println(s"  on sale: all of it costs ${cost(SalePricing.cost(v.price(now), 0L, if (v.excess) SalePricing.Whole else v.left), x)} now; ends at height ${v.claimableFrom}"))
+      println(s"  buy with: buy-lot ${v.shareId}")
+    }
+    slots.foreach { s =>
+      println(s"Series position ${s.box.id}  (${s.market}, series ${s.lpId})")
+      println(s"  for sale: ${Fmt.contents(s.lotErg, s.lot)}, ${app.percentOf(s.left)} of the lot")
+      println("  on sale: " + app.salePrice(s).fold(s"by a rule this client does not know until ${s.auctionEnd}")(p =>
+        s"all of it costs ${cost(p, s.market)} now; free from height ${s.auctionEnd}"))
+      println(s"  buy with: buy-slot ${s.box.id}")
     }
   }
 }

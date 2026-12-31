@@ -22,6 +22,10 @@ import scala.util.{Failure, Success, Try}
  * every change, and resumes where it stopped.
  *
  *   sbt "livetest [node options] [--no-chain] [--maturity-blocks <n>] [--state <file>] [--log <file>]"
+ *
+ * `--series` walks the series pool plan (SeriesLivePlan) instead, with its own progress file and log; `--sigusd` adds
+ * its SigUSD track and `--renew` a series that renews once. `--lit` walks the plan of a market without an oracle (LitLivePlan). `sbt livetest-series` and
+ * `sbt livetest-lit` are the short forms.
  */
 object LiveTest {
 
@@ -60,18 +64,25 @@ object LiveTest {
     }
 
   def main(args: Array[String]): Unit = {
-    var stateFile = "sigmafi-livetest.json"
-    var logFile = "sigmafi-livetest.log"
+    if (args.contains("--lit") && args.exists(Set("--series", "--sigusd", "--renew"))) {
+      System.err.println("--lit is a live test of its own: run it without --series, --sigusd and --renew")
+      sys.exit(1)
+    }
+    val script: LiveScript = if (args.contains("--lit")) LitLivePlan else if (args.contains("--series")) new SeriesLivePlan(args.contains("--sigusd"), args.contains("--renew")) else LivePlan
+    var stateFile = script.defaultFile + ".json"
+    var logFile = script.defaultFile + ".log"
     var chain = true
-    var maturity = LivePlan.DefaultMaturityBlocks
+    var maturity = script.defaultMaturityBlocks
     val rest = Vector.newBuilder[String]
     var it = args.toList
     while (it.nonEmpty) it match {
       case "--state" :: f :: tail => stateFile = f; it = tail
       case "--log" :: f :: tail => logFile = f; it = tail
       case "--no-chain" :: tail => chain = false; it = tail
+      case ("--series" | "--sigusd" | "--renew" | "--lit") :: tail => it = tail
       case "--maturity-blocks" :: n :: tail =>
-        maturity = Try(n.toInt).filter(_ >= 20).getOrElse { System.err.println("--maturity-blocks takes 20 or more"); sys.exit(1) }
+        maturity = Try(n.toInt).filter(_ >= script.leastMaturityBlocks)
+          .getOrElse { System.err.println(s"--maturity-blocks takes ${script.leastMaturityBlocks} or more"); sys.exit(1) }
         it = tail
       case x :: tail => rest += x; it = tail
       case Nil =>
@@ -91,9 +102,9 @@ object LiveTest {
     System.setErr(err)
     Console.withOut(out) {
       Console.withErr(err) {
-        println(s"\n===== SigmaFi live test, ${java.time.LocalDateTime.now().withNano(0)} =====")
+        println(s"\n===== ${script.name}, ${java.time.LocalDateTime.now().withNano(0)} =====")
         new LiveRunner(new SigmaFiCli.Session(launch), launch, new File(stateFile), chain, maturity, outTee, errTee,
-          logFile).shell()
+          logFile, script).shell()
       }
     }
     log.close()
@@ -112,13 +123,13 @@ final class Tee(sinks: OutputStream*) extends OutputStream {
   override def flush(): Unit = sinks.foreach(_.flush())
 }
 
-/** Runs LivePlan through one SigmaFi CLI session. */
+/** Runs a plan through one SigmaFi CLI session. */
 class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOption: Boolean, maturityOption: Int,
-                 outTee: Tee, errTee: Tee, logFile: String) {
+                 outTee: Tee, errTee: Tee, logFile: String, script: LiveScript = LivePlan) {
 
   import LivePlan._
 
-  private val plan = LivePlan.steps
+  private val plan = script.steps
   private val byId = plan.map(s => s.id.toLowerCase -> s).toMap
   private val protocol = new StandardProtocol()
   private val in = new Scanner(System.in)
@@ -172,9 +183,12 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
         case BoxKind.Offer => protocol.asOffer(b).map(_.expiry)
         case BoxKind.Ask => protocol.asAsk(b).map(_.expiry)
         case BoxKind.Lot => protocol.asLot(b).map(_.expiry)
+        case BoxKind.SeriesOrder => SeriesProtocol.pinned.asIntent(b).map(_.expiry)
+          .orElse(SeriesProtocol.pinned.asProtected(b).map(_.expiry))
       }
     }
     def bond(id: String): Option[StdBond] = box(id).flatMap(protocol.asBond)
+    def vault(id: String): Option[StdSettlement] = box(id).flatMap(protocol.asSettlement)
   }
 
   private sealed trait TxState
@@ -288,6 +302,7 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     case Gate.Expired(_, b) => Seq(b)
     case Gate.Unexpired(_, b) => Seq(b)
     case Gate.Recollateralizable(b) => Seq(b)
+    case Gate.Collectable(b) => Seq(b)
     case Gate.Reached(h) => Seq(h)
     case Gate.Before(h) => Seq(h)
     case Gate.QuietBatch(bs) => bs
@@ -299,6 +314,7 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     case BoxKind.Offer => "offer"
     case BoxKind.Ask => "ask"
     case BoxKind.Lot => "lot"
+    case BoxKind.SeriesOrder => "series order"
   }
 
   /** The gate's verdict, or None when it is open. A height counts once the chain is at it: the node wallet signs there. */
@@ -320,6 +336,11 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
       case Gate.Recollateralizable(b) => look.bond(vr(b)).map(_.recollateralizableFrom) match {
         case Some(h) if v.reached(h) => None
         case Some(h) => Some(Waiting(s"bond ${short(vr(b))} can take collateral from height $h", Some(h)))
+        case None => unread(vr(b))
+      }
+      case Gate.Collectable(b) => look.vault(vr(b)) match {
+        case Some(x) if x.collectableFrom.forall(v.reached(_)) => None
+        case Some(x) => Some(Waiting(s"the sale in ${short(vr(b))} is down to 110% at height ${x.collectableFrom.get}", x.collectableFrom))
         case None => unread(vr(b))
       }
       case Gate.Reached(h) =>
@@ -505,18 +526,20 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     say("\nChecking the node, the wallet and the oracle before anything is submitted...")
     val pre = Try(session.withStandard(launch, mempool = false) { (app, _) =>
       (app.networkType, app.myAddress.toString, app.walletBoxes.map(_.value).sum, Try(app.oracle()).toOption.flatten,
-        app.height)
+        app.height, script.minimumToken.map { case (m, _) => app.walletBoxes.flatMap(_.tokens).filter(t => m.token.contains(t.id)).map(_.amount).sum })
     })
     pre match {
       case Failure(e) =>
         SigmaFiCli.report(e)
         false
-      case Success((network, address, balance, oracle, height)) =>
+      case Success((network, address, balance, oracle, height, held)) =>
         val problems = Seq(
           if (network != NetworkType.MAINNET) Some("the live test needs mainnet: the oracle rule reads the mainnet USD oracle pool")
           else None,
-          if (balance < parseErg(MinimumBalance)) Some(s"the wallet's spendable boxes hold ${Fmt.erg(balance)}; " +
-            s"the live test wants at least $MinimumBalance ERG") else None,
+          if (balance < parseErg(script.minimumBalance)) Some(s"the wallet's spendable boxes hold ${Fmt.erg(balance)}; " +
+            s"the live test wants at least ${script.minimumBalance} ERG") else None,
+          for ((m, least) <- script.minimumToken; has <- held if has < least) yield
+            s"the wallet holds ${Units.amount(has, m)}; the loans in $m want at least ${Units.amount(least, m)}",
           if (oracle.isEmpty) Some("the node's index has no single USD oracle pool box") else None).flatten
         if (problems.nonEmpty) {
           problems.foreach(p => say(s"Cannot start: $p."))
@@ -541,13 +564,11 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
              |Wallet $address holds ${Fmt.erg(balance)}. Height $height; the oracle price is $age blocks old.
              |
              |The live test submits about $txs transactions on MAINNET from this wallet, which is borrower, lender,
-             |seller, buyer and batcher throughout. Loans are 0.1 ERG. At most about 3.2 ERG sits in contracts at
-             |once, and all of it comes back to this wallet; the cost is the miner fees, about ${txs + 10} x 0.001 ERG.
-             |The setup mints $TokenAmount "$TokenName" tokens (worthless test collateral).
+             |seller, buyer and batcher throughout. The setup mints $TokenAmount "$TokenName" tokens (worthless
+             |test collateral).
              |
-             |Bonds D and E mature ${state.maturityBlocks} blocks after the setup. Bond B is recollateralized 60 blocks
-             |after its fill (the contract's wait), so the whole run takes about 70 blocks, roughly 2.5 hours.
-             |`skip B3` finishes about an hour sooner. Mempool chaining: ${if (state.chain) "on" else "off"}.
+             |${script.briefing(txs, state.maturityBlocks).replace("\n", "\n|")}
+             |Mempool chaining: ${if (state.chain) "on" else "off"}.
              |Progress is saved in ${file.getPath}; everything printed also goes to $logFile.
              |""".stripMargin)
         print("Type yes to start submitting transactions: ")
@@ -566,16 +587,19 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
 
   private var walletChecked = false
 
-  /** A resumed run must act as the wallet address it started with. */
+  /**
+   * No step runs, not even a listing, until the node answers for its wallet: a launch without the right API key would
+   * otherwise record failures that outlast it. A resumed run must also act as the address it started with.
+   */
   private def sameWallet(): Boolean = walletChecked || {
-    state.address match {
-      case None => walletChecked = true
-      case Some(started) =>
-        Try(session.withStandard(launch, mempool = false)((app, _) => app.myAddress.toString)) match {
-          case Success(now) if now == started => walletChecked = true
-          case Success(now) => say(s"This run started as $started, but the wallet now acts as $now. Pass --address $started.")
-          case Failure(e) => SigmaFiCli.report(e)
-        }
+    Try(session.withStandard(launch, mempool = false)((app, _) => app.myAddress.toString)) match {
+      case Success(now) if state.address.forall(_ == now) => walletChecked = true
+      case Success(now) => state.address.foreach(started =>
+        say(s"This run started as $started, but the wallet now acts as $now. Pass --address $started."))
+      case Failure(e) =>
+        SigmaFiCli.report(e)
+        say("The live test needs the node's wallet, so no step has run. Start it with --api-key <key> (or SIGMAFI_API_KEY), " +
+          "and --wallet-pass <pass> if the wallet is locked.")
     }
     walletChecked
   }
@@ -585,14 +609,14 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     if (!state.started && !start()) return
     say(s"\n[${s.id}] ${s.title}")
     explain(s)
-    say(s"> (node wallet) POST /wallet/transaction/send: 1 asset issue and $SplitBoxes payments to this wallet")
+    say(s"> (node wallet) POST /wallet/transaction/send: 1 asset issue and ${script.splitBoxes} payments to this wallet")
     val sent = Try(session.withStandard(launch, mempool = false) { (app, node) =>
       val me = Json.fromString(app.myAddress.toString)
       val issue = Json.obj("address" -> me, "ergValue" -> Json.fromLong(parseErg(SplitValue)),
         "amount" -> Json.fromLong(TokenAmount), "name" -> Json.fromString(TokenName),
         "description" -> Json.fromString(TokenDescription), "decimals" -> Json.fromInt(0))
       val pay = Json.obj("address" -> me, "value" -> Json.fromLong(parseErg(SplitValue)), "assets" -> Json.arr())
-      node.walletTransactionSend(issue +: Seq.fill(SplitBoxes)(pay), app.minerFee)
+      node.walletTransactionSend(issue +: Seq.fill(script.splitBoxes)(pay), app.minerFee)
     })
     sent match {
       case Failure(e) =>
@@ -600,12 +624,11 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
         set(s.id)(ss => ss.copy(attempts = ss.attempts + 1))
         finish(s, Failed, s"the node wallet did not send it: ${e.getMessage}")
       case Success(txId) =>
-        state = state.bind("T0" -> v.height.toString, "M" -> (v.height + state.maturityBlocks).toString,
-          "V" -> (v.height + LivePlan.WindowMaturityBlocks).toString)
+        val heights = script.heights(v.height, state.maturityBlocks)
+        state = state.bind(heights.map { case (name, h) => name -> h.toString }: _*)
         set(s.id)(ss => ss.copy(status = InFlight, txs = Vector(txId), attempts = ss.attempts + 1, ranAt = Some(v.height),
           command = Some("POST /wallet/transaction/send")))
-        say(s"[${s.id}] submitted: $txId. T0 = ${v.height}; bonds D and E mature at M = ${v.height + state.maturityBlocks}; " +
-          s"window bond V at V = ${v.height + LivePlan.WindowMaturityBlocks}")
+        say(s"[${s.id}] submitted: $txId. Heights: ${heights.map { case (name, h) => s"$name = $h" }.mkString(", ")}")
         if (!readSetup(txId)) say(s"[${s.id}] the token id is read once the transaction confirms")
     }
   }
@@ -633,7 +656,7 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
   def shell(): Unit = {
     say(LiveTest.Usage)
     if (state.started) status()
-    else say("Not started. `next` or `auto` runs the read-only listings first, then checks the wallet and asks before " +
+    else say("Not started. `next` or `auto` runs the read-only listings first, then checks the balance and the oracle and asks before " +
       "the first transaction.")
     var open = true
     while (open) {
@@ -912,7 +935,11 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
     val commands = session.withStandard(launch, state.chain) { (app, _) =>
       val next = app.height.toLong + 1L
       val mine: Array[Byte] => Boolean = app.isOwnHash
-      val settled = app.settlements().map(_.asset).toSet
+      val vaults = app.settlements()
+      // A sale nobody has to wait out: whoever holds the claim, or owes the loan, may buy what ends it.
+      val (ready, onSale) = vaults.partition(_.collectable(app.height.toLong))
+      val settled = ready.map(_.asset).toSet
+      onSale.filter(v => app.walletHolds(v.asset) || v.sale.exists(s => mine(s.borrowerHash))).map(v => s"buy-lot ${v.asset}") ++
       app.orders().filter(o => mine(o.borrowerHash)).map(o => s"cancel-order ${o.box.id}") ++
         app.offers().filter(o => mine(o.ownerHash)).map(o => s"cancel-offer ${o.box.id}") ++
         app.asks().filter(a => mine(a.sellerHash)).map(a => s"cancel-ask ${a.box.id}") ++
@@ -924,9 +951,19 @@ class LiveRunner(session: SigmaFiCli.Session, launch: Args, file: File, chainOpt
           if (v.holding && settled.contains(v.bondAsset)) s"pull ${v.box.id}" else s"claim-shares ${v.shareId}") ++
         app.bonds().filter(b => mine(b.borrowerHash)).map(b =>
           if (next < b.maturity) s"repay ${b.box.id}" else s"liquidate ${b.box.id}") ++
-        app.settlements().filter(s => app.walletHolds(s.asset)).map(s => s"claim ${s.asset}")
+        ready.filter(s => app.walletHolds(s.asset)).map(s => s"claim ${s.asset}") ++
+        app.seriesRequests().filter(r => mine(r.creatorHash)).map(r => s"cancel-series ${r.box.id}") ++
+        (app.seriesIntents().filter(i => mine(i.ownerHash)).map(_.box) ++
+          app.protectedOrders().filter(o => mine(o.ownerHash)).map(_.box)).map(b => s"cancel-series-order ${b.id}") ++
+        app.seriesPools().filter(p => app.walletHolds(p.lpId) && next > p.terms.maturity && app.seriesVerified(p)).flatMap { p =>
+          app.positions(p).collect {
+            case SeriesPosition(s, SettledPosition(v)) if v.liquidated => s"pull-slot ${s.box.id}"
+            case SeriesPosition(s, AuctionPosition) => s"buy-slot ${s.box.id}"
+          } ++
+            (if (p.empty) Nil else Seq(s"sweep-series ${p.lpId}")) :+ s"redeem-series ${p.lpId}"
+        }
     }
-    if (commands.isEmpty) say("Nothing of this wallet's is open in the ZC Standard contracts.")
+    if (commands.isEmpty) say("Nothing of this wallet's is open in the ZC Standard and series contracts.")
     else {
       say("Open boxes of this wallet, and what closes each (a claim may need a pull or liquidation to confirm first):")
       commands.foreach(c => say(s"  $c"))

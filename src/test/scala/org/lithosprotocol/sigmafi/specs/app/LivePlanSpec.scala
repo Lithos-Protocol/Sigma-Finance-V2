@@ -43,7 +43,7 @@ class LivePlanSpec extends AnyPropSpec with Matchers {
     plan.flatMap(_.reads).distinct.map(n => n -> (if (Set("T0", "M", "V")(n)) "1000000" else "ab" * 32)).toMap
 
   private val standardCommands = ExchangeCommands.Commands ++ Set("info", "orders", "bonds", "claims", "create-order",
-    "cancel-order", "refund-order", "repay", "recollateralize", "extinguish", "fill-order", "claim", "liquidate")
+    "cancel-order", "refund-order", "repay", "recollateralize", "extinguish", "fill-order", "claim", "liquidate", "sales")
 
   property("step ids are unique, and every step builds only on steps that exist") {
     plan.map(_.id).distinct.size shouldBe plan.size
@@ -152,7 +152,16 @@ class LivePlanSpec extends AnyPropSpec with Matchers {
     byId("D3").command should include("--dutch")
     byId("D5").check shouldBe Check.VaultState("vaultD", 4)
     byId("D7").check shouldBe Check.VaultState("vaultD", 2)
-    byId("E12").check shouldBe Check.VaultState("vaultE", 1)
+    byId("C11").check shouldBe Check.VaultState("vaultC", 1)
+    byId("E12").check shouldBe Check.VaultState("vaultE", 2)
+    // A loan's own sale: started, refused to the lender while it runs, bought in parts and ended.
+    byId("H3").command shouldBe "liquidate {bondH}"
+    closure(byId("H4")) should contain("H3x")
+    byId("H4").check shouldBe Check.BondVault("saleH", selling = true)
+    byId("H4b").check shouldBe Check.BondVault("saleH", selling = false)
+    // What nobody bought is pulled only once the price is down to 110%.
+    byId("C11").gate shouldBe Gate.Collectable("saleC")
+    byId("D5").gate shouldBe Gate.Collectable("saleD")
     plan.exists(s => s.kind == Kind.Refusal && s.command.startsWith("refresh")) shouldBe true
   }
 

@@ -1,0 +1,73 @@
+{
+    // EXPERIMENTAL settlement rule: sell the lot at its oracle value less a fixed discount, at any height,
+    // and return the borrower's surplus. See ZC_Series_AuctionSettlement for when a settlement rule runs,
+    // what it may rely on, and how the surplus is paid. The auction terms R8(4..8) are not read here.
+    // CONST_REPAYMENT_TOKEN: empty for ERG, SigUSD id otherwise.
+    //
+    // Its parameters are the last two of slot R8: discount in bps, then the oldest oracle age in blocks.
+    // It prices ERG and SigUSD only. A lot with any other token never passes: that one waits for the
+    // slot's last resort. So does every lot while the oracle is stale or missing.
+    // ASSUMPTIONS: SigUSD is $1 with 100 raw units per USD, as the collateral policy takes it. A price that
+    // lags the market by more than the discount lets the first buyer take the difference.
+    val sigUSD = fromBase16("03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04")
+    val oracleNFT = fromBase16("6a2b821b5727e85beb5e78b4efb9f0250d59cd48481d2ded2c23e91ba1d07c66")
+    val terms = SELF.R8[Coll[Long]].get
+    val holding = SELF.R9[Byte].get == 0.toByte
+    val erg = CONST_REPAYMENT_TOKEN == SELF.id.slice(0, 0)
+    val next = OUTPUTS(getVar[Int](0).get)
+    val base = 2000000L + terms(3)
+
+    val returning = getVar[Int](2)
+    val refund = if (returning.isDefined) OUTPUTS(returning.get) else SELF
+    val refunded = if (!returning.isDefined) 0L
+        else if (erg) refund.value
+        else if (refund.tokens.size == 1 && refund.tokens(0)._1 == CONST_REPAYMENT_TOKEN) refund.tokens(0)._2
+        else 0L
+    val kept = if (erg) next.value - (if (holding) SELF.value - terms(2) else base)
+        else if (next.tokens.size == 2) next.tokens(1)._2 else 0L
+    val after = kept + refunded
+    val divided = kept - terms(12) < (if (erg) 1000000L else 1L) &&
+        (!returning.isDefined || (kept >= terms(12) && refunded > 0L &&
+            blake2b256(refund.propositionBytes) == SELF.R7[Coll[Byte]].get.slice(32, 64) &&
+            refund.R4[Coll[Byte]].get == SELF.id))
+
+    val sold = if (holding) {
+        val asset = SELF.tokens(0)._1
+        val source = INPUTS.filter { (b: Box) => b.tokens.size > 0 && b.tokens(0) == (asset, 2L) }(0)
+        // A cash lot only divides, as in ZC_Series_AuctionSettlement.
+        val proceeds = source.tokens.slice(1, source.tokens.size)
+        if (erg) proceeds.size == 0 && after >= source.value
+        else {
+            val paid = proceeds.fold(0L, { (a: Long, t: (Coll[Byte], Long)) => a + t._2 })
+            val box = if (returning.isDefined) 1000000L else 0L
+            proceeds.forall { (t: (Coll[Byte], Long)) => t._1 == CONST_REPAYMENT_TOKEN } &&
+            source.value <= 10000000L && after >= paid &&
+            next.value >= SELF.value - terms(2) + source.value - box
+        }
+    } else {
+        val dollars = SELF.tokens.fold(0L, {
+            (a: Long, t: (Coll[Byte], Long)) => if (t._1 == sigUSD) a + t._2 else a
+        })
+        val held = if (erg) SELF.value - base else dollars
+        val oracles = CONTEXT.dataInputs.filter { (b: Box) =>
+            b.tokens.exists { (t: (Coll[Byte], Long)) => t._1 == oracleNFT && t._2 == 1L }
+        }
+        val discount = terms(terms.size - 2)
+        val known = terms.size >= 16 && discount >= 0L && discount <= 10000L && oracles.size == 1 &&
+            SELF.tokens.slice(1, SELF.tokens.size).forall { (t: (Coll[Byte], Long)) => t._1 == sigUSD }
+        known && {
+            val rate = oracles(0).R4[Long].get
+            val created = oracles(0).creationInfo._1
+            val fresh = rate > 0L && created <= HEIGHT &&
+                HEIGHT.toLong - created.toLong <= terms(terms.size - 1)
+            // The buyer takes the SigUSD of an ERG series' lot, or all the ERG the successor of a SigUSD
+            // series' lot does not keep. Cross-multiplied, so nothing is rounded against the series.
+            val paid = (after - held).toBigInt * 10000L.toBigInt
+            val part = (10000L - discount).toBigInt
+            val fair = if (erg) paid * 100L.toBigInt >= dollars.toBigInt * rate.toBigInt * part
+                else paid * rate.toBigInt >= (SELF.value - next.value).toBigInt * 100L.toBigInt * part
+            fresh && fair && after >= held
+        }
+    }
+    sigmaProp(divided && sold)
+}

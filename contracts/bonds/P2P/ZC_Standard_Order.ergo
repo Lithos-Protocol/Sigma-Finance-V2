@@ -34,7 +34,9 @@
     //   5 borrower-funded expiry batching fee, >= 2000000 nanoERG
     //   6 maturity mode: 0 fixed height, 1 on-close (start height + duration)
     //   7.. opaque borrower payload, interpreted only by the agreed liquidation expression.
-    //     ZC_Standard_ERG_SigUSD_Liquidation reads 7: minimum ratio in basis points, 8: maximum oracle age.
+    //     ZC_Standard_ERG_SigUSD_Liquidation reads 7: minimum ratio in basis points, 8: maximum oracle age,
+    //     10: the start price of a sale at maturity (9 is the fill guard's minimum).
+    //     ZC_Standard_AuctionLiquidation reads 7: that start price. Both may be left out.
     // R5: Coll[(Coll[Byte], Long)] -> bond R7: exact principal tokens: empty for ERG, or exactly
     //   one entry, the repayment token and the principal amount
     // R6: Coll[Byte] -> bond R5: blake2b256 of the borrower script
@@ -59,10 +61,15 @@
     // Exactly 3 units are minted: 2 locked in the bond, 1 circulating.
     // OUTPUTS(0): the circulating unit at tokens(0), at any lender-chosen script (a wallet, a lend
     //   offer, ZC_Standard_FractionalMint...). R4/R5: EIP-4 name/description; R6: UTF-8 "0".
-    // OUTPUTS(1): the bond. tokens(0) = (asset, 2), then SELF.tokens unchanged. Value = collateral
-    //   nanoERG + lender fee reserve bond R9(0), funded by the lender above the collateral.
+    // OUTPUTS(1): the bond. tokens(0) = (asset, 2), then SELF.tokens unchanged (at most 30 distinct
+    //   collateral tokens, so every bond fits in share vaults and standard SDK wallets can liquidate
+    //   and repay it). Value = collateral nanoERG + lender fee reserve bond R9(0), funded by the lender
+    //   above the collateral.
     // OUTPUTS(2): principal + expiry-fee refund, at the borrower script, R4 = SELF.id. The tag
     //   prevents another input's refund, collateral return or sale payout from paying this claim.
+    //   The borrower script may be no longer than the bond's own. A default returns collateral to it, and
+    //   when the collateral covers the debt that return is the only settlement: a script too long to fit
+    //   in one box with the collateral would lock the bond for good.
     //
     // START AND MATURITY
     // Bond R9(1), the start height, must lie in [HEIGHT - 8, HEIGHT]: a script cannot pin HEIGHT
@@ -154,6 +161,10 @@
                     bond.tokens.size > 0 &&
                     bond.tokens(0)._1 == SELF.id && bond.tokens(0)._2 == 2L &&
                     bond.tokens.slice(1, bond.tokens.size) == SELF.tokens &&
+                    SELF.tokens.size <= 30 &&
+                    SELF.tokens.forall { (t: (Coll[Byte], Long)) =>
+                        SELF.tokens.filter { (u: (Coll[Byte], Long)) => u._1 == t._1 }.size == 1
+                    } &&
                     fee >= 0L && bond.value >= collateralERG && bond.value - collateralERG >= fee &&
                     bond.value - fee >= 1000000L &&
                     bond.R4[Coll[Byte]].get == SELF.id &&
@@ -170,8 +181,11 @@
                     else borrower(3) >= 30L && maturity == start + borrower(3)
                 )
 
+                // A default returns collateral to this script. A script no longer than the bond's leaves room in a
+                // 4096-byte box for everything the bond can hold; a longer one could make that return impossible.
                 val principalPaid =
                     blake2b256(principal.propositionBytes) == borrowerHash &&
+                    principal.propositionBytes.size <= bond.propositionBytes.size &&
                     principal.value >= expiryFee && principal.value - expiryFee >= borrower(1) &&
                     principal.tokens == principalTokens &&
                     principal.R4[Coll[Byte]].get == SELF.id
@@ -189,8 +203,11 @@
         }
     } else {
         // Cancel: an independent borrower-authorized co-spend, valid even for malformed terms.
+        // The input must be under 1051200 blocks old: from that age the node may spend a box for storage rent
+        // without running its script, so its presence would not show that its owner agreed.
         val borrowerAuth = INPUTS.exists { (b: Box) =>
-            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash
+            b.id != SELF.id && blake2b256(b.propositionBytes) == borrowerHash &&
+            b.creationInfo._1 > HEIGHT - 1051200
         }
         if (borrowerAuth) {
             sigmaProp(true)

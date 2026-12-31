@@ -85,7 +85,8 @@ trait StandardAsks extends AppBase { self: StandardApp =>
 
   /**
    * Put `amount` raw units of a token this wallet holds up for sale, paid in `market`'s asset. A yield ask needs
-   * the token to be a standard bond unit or its shares, and is paid in that bond's own asset.
+   * the token to be a standard bond unit or its shares, and is paid in that bond's own asset. Units of a series sell at a
+   * fixed price: a yield ask reads one bond.
    */
   def sell(tokenId: String, amount: Long, market: Market, price: AskPrice, minFillAsked: Option[Long], expiry: Long,
            refundFee: Long, guard: Option[SaleGuard] = None): Prepared = {
@@ -93,13 +94,19 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val held = walletBoxes.flatMap(_.tokens).filter(_.id == token).map(_.amount).sum
     if (amount < 1L || amount > held) fail(s"this wallet holds $held of $tokenId; sell 1 to $held")
     // zcs1: shares sell in lots that pay at least one raw unit of the repayment, unless the seller says otherwise.
-    val lot = shareLot(token)
+    val pool = seriesOf(token)
+    val lot = shareLot(token).orElse(pool.map(unitLot))
     val minFill = minFillAsked.getOrElse(lot.getOrElse(1L))
     if (minFill < 1L) fail("the minimum fill must be at least 1")
     val lotNotes = lot.filter(l => amount < l || minFill < l).map(l =>
-      s"WARNING: fills under $l shares claim less than one raw unit of the bond's repayment, which rounds to nothing").toSeq
+      s"WARNING: fills under $l ${if (pool.isDefined) "raw units" else "shares"} claim less than one raw unit of the repayment, which rounds to nothing").toSeq ++
+      pool.toSeq.flatMap(unitNotes(_, amount, selling = true))
     if (expiry <= height.toLong + 1L) fail("the ask's expiry must be above the current height")
     if (refundFee < 0L) fail("the refund fee cannot be negative")
+    if (guard.isDefined || price.isInstanceOf[YieldPrice])
+      (market +: bondOf(token).flatMap { case (asset, _) => assetMarket(asset) }.toSeq).find(!_.hasOracle).foreach(m =>
+        fail(s"a claim on a loan in $m, or an ask paid in it, sells at a fixed price only: yield asks and sale guards are for " +
+          s"loans in ${Market.withOracle.mkString(" and ")}"))
     val seller = bytesValue(hashOf(myTree))
     guard.foreach { g =>
       if (g.minBps <= 0L) fail("the sale guard's minimum cover must be positive")
@@ -110,7 +117,9 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     def pricedAsk(num: Long, den: Long, line: YieldLine): (Contract, Seq[ErgoValue[_]]) = {
       if (num <= 0L || den <= 0L) fail("the price floor must be positive")
       if (!line.valid) fail("the yield cannot be negative, and its end height must be above the current height")
-      val (asset, whole) = bondOf(token).getOrElse(fail(s"$tokenId is not a standard bond unit or its shares"))
+      val (asset, whole) = bondOf(token).getOrElse(fail(
+        if (pool.isDefined) "units of a series sell at a fixed --price only: a yield ask or a sale guard reads one bond"
+        else s"$tokenId is not a standard bond unit or its shares"))
       val bondMarket = assetMarket(asset).getOrElse(fail(s"bond $asset was not minted by a standard order"))
       if (bondMarket != market) fail(s"a yield ask or a guarded ask is paid in its bond's asset: use --market $bondMarket")
       val c = protocol.market(market)
@@ -122,7 +131,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val (script, regs, note) = price match {
       case FixedPrice(total) if guard.isEmpty =>
         if (total <= 0L) fail("the price must be positive")
-        (protocol.market(market).saleOrder, Seq(seller, longsValue(total, amount, minFill, expiry)),
+        (protocol.loan(market).saleOrder, Seq(seller, longsValue(total, amount, minFill, expiry)),
           s"price: ${Units.amount(total, market)} for all $amount units")
       case FixedPrice(total) =>
         if (total <= 0L) fail("the price must be positive")
@@ -141,7 +150,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     }
     val guardNote = guard.map(g => s"sale guard: it sells only while the bond's collateral is worth at least " +
       s"${Units.percent(g.minBps)} of its repayment at an oracle price at most ${g.maxAge} blocks old; below that, " +
-      "anyone may liquidate the bond and you claim its collateral with the unit").toSeq
+      "anyone may put the bond's collateral on sale, and your unit claims what that brings").toSeq
     val ask = UTXO(script, addAmount(MinBox, refundFee), Seq(Token(token, amount)), regs)
     val feeWarnings =
       (if (refundFee > 20000000L)
@@ -242,13 +251,24 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     if (unverifiedShares(ask.token.id))
       fail(s"${ask.token.id} sits in a share vault that names a bond, but no standard share mint minted it: anyone can " +
         "make such a vault, so it claims nothing. This client does not buy it")
+    val pool = seriesOf(ask.token.id)
+    pool.map(p => unknownRules(p.market, p.rules)).filter(_.nonEmpty).foreach(r => fail(s"series ${ask.token.id} runs a ${r.mkString(" and a ")} this " +
+      "client does not know, so it cannot say what its units claim. This client does not buy them"))
+    val unitWarnings = pool.toSeq.flatMap(p => unitNotes(p, n, selling = false) ++ unitRisks(p)) ++
+      Try(bondOf(ask.token.id)).toOption.flatten.toSeq.flatMap { case (asset, _) => settlementsOf(asset).filter(_.liquidated).map(v => "WARNING: the loan was not repaid. " +
+        v.sale.fold(s"What its collateral brought is in the vault: ${Fmt.contents(v.box.value, v.proceeds)}")(s => s"Its collateral is ${saleText(s)}")) }
     val live = liveBondOf(ask.token.id)
     if (verifiedShareVault(ask.token.id).exists(_.dutch) && live.exists(_.collateral.size > MaxCollateralTokens))
       fail(s"bond ${live.get.asset} carries ${live.get.collateral.size} distinct collateral tokens (over the " +
         s"$MaxCollateralTokens-token limit for Dutch/Selective share vaults to pull under Ergo's 4,096-byte box limit); " +
         "this client does not buy its shares")
-    val coverNotes = live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
-      s"Liquidate it instead (`liquidate ${b.box.id}`): its holder, the seller, then claims all the collateral"))
+    // An order takes any liquidation rule, so a genuine bond may name one that gives its collateral to anybody.
+    live.filter(b => protocol.ruleOf(b.liqHash).isEmpty).foreach(b => fail(s"bond ${b.asset} names a liquidation expression this client " +
+      "does not know, which may leave its holder with nothing. This client does not buy a claim on it"))
+    live.filter(b => repeatsToken(b.collateral)).foreach(b => fail(s"bond ${b.asset}'s collateral lists a token twice, which this client " +
+      "cannot sign for, so it could not settle or claim it. This client does not buy a claim on it"))
+    val coverNotes = live.toSeq.flatMap(b => defaultNotes(b) ++ noOracleNotes(b.market, borrowing = false) ++ auctionNotes(b) ++ sigUsdNotes(b.market, b.collateral)) ++ live.toSeq.flatMap(b => coverCheck(b, allowLiquidatable, s"bond ${b.box.id} is",
+      s"Liquidate it instead (`liquidate ${b.box.id}`): its holder, the seller, then gets what the sale brings"))
     val (paid, bond) = askPrice(ask, n)
     // A guarded ask's expression reads the confirmed oracle after the bond; refuse here what it would refuse.
     val guardOracle = if (protocol.saleGuard(ask).isEmpty) None else Try(oracle()).toOption.flatten.map(readableOracle)
@@ -257,7 +277,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
     val outputs = askPayout(ask, n, paid) +: rest.toSeq
     prepare(s"Buy $n of ${ask.token.id}", plan(Seq(askInput(ask, 0, rest.map(_ => 1))), outputs,
       dataInputs = bond.map(_.box).toSeq ++ guardOracle.map(_.box)),
-      s"pay ${Units.amount(paid, ask.market)} to the seller for $n of ${ask.token.id}" +: coverNotes)
+      s"pay ${Units.amount(paid, ask.market)} to the seller for $n of ${ask.token.id}" +: (coverNotes ++ unitWarnings))
   }
 
   /** The live bond behind a bond unit or its shares, or None for any other token or a settled bond. */
@@ -290,6 +310,7 @@ trait StandardAsks extends AppBase { self: StandardApp =>
    */
   def sellLot(market: Market, tokens: Seq[Token], erg: Long, opening: Long, floor: Long, start: Long, end: Long,
               expiry: Long, refundFee: Long): Prepared = {
+    protocol.market(market) // Refuses a market without an oracle before anything else.
     if (tokens.isEmpty && (market.token.isEmpty || erg <= 0L))
       fail("name at least one token to sell" + market.token.fold("")(_ => ", or some ERG"))
     if (tokens.map(_.id).distinct.size != tokens.size) fail("list each token once")
