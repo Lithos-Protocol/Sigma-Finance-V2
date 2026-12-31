@@ -9,7 +9,7 @@ package standard
 object SalePricing {
   /** A whole lot, in the billionths a sale counts in. */
   val Whole: Long = 1000000000L
-  /** The least one purchase takes, unless it takes all that is left or ends the sale: 0.01% of the lot (Kirat, 30 December 2026). */
+  /** The least one purchase takes, unless it takes all that is left or ends the sale: 0.01% of the lot. */
   val SmallestPart: Long = 100000L
   /** What a defaulting borrower owes over the repayment, in basis points of it. */
   val ChargeBps: Long = 1000L

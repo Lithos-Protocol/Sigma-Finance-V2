@@ -6,7 +6,7 @@ shows bonds and shares. This document is that off-chain part of the ZC Standard,
 `zcs1`. [SigmaBonds.MD](../SigmaBonds.MD) describes the contracts.
 
 Status: **draft**. The CLI follows all of it, specced offline in `StandardOffchainSpec`. The rules for unpaid
-loans are those of 30 December 2026. **Nothing has run on mainnet with the contracts of that day:** all three
+loans are those of 30 December 2026. **One default has run on mainnet under them,** in an ERG series on the 31st. All three
 live tests are to be run again. A paid refresh needs a two-year-old
 box, so it is verified offline only. See "Open items" at the end.
 
@@ -668,7 +668,7 @@ Every contract counts SigUSD as $1. It is often worth more, and could be worth l
 - **Warns about ERG loans on SigUSD** when the SigmaUSD bank holds under 120% of what its SigUSD claims, and posts none under 100%.
 - **Warns about a series that lends more SigUSD than its market can bring in.** A series is only ever paid in SigUSD, and in a large default much of what is for sale is the
   borrower's own. The limit is the repayments it is owed over **30% of the SigUSD in that pool, or 45% when its collateral floor is 150% or more.** Warn whoever lends from it or
-  deposits. It is a warning, never a refusal (Kirat, 30 December 2026).
+  deposits. It is a warning, never a refusal.
 
 ## Defaults
 

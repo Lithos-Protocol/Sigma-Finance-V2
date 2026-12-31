@@ -8,8 +8,8 @@ Sigma Finance V2 is an open standard for decentralized P2P contracts on Ergo.
 with a tradeable bond asset, pluggable liquidation, fractional shares with a Selective or Dutch auction
 for liquidated collateral, a lot auction for selling collateral paid in kind, an exchange where a
 lender's yield-curve bid buys new and existing bonds, window orders whose lender picks the maturity,
-custody wraps for capability tokens, and a paid refresh against storage rent. It is not released: an
-outside review is under way, and the pinned contracts may still change. Every
+custody wraps for capability tokens, and a paid refresh against storage rent. It is not released:
+outside reviews are done, and the pinned contracts are frozen once the [live tests](#live-test) have passed on them. Every
 contract has offline specs, and the CLI below builds all of it: the bond lifecycle, Selective and Dutch
 shares, asks, lots, lend offers, wraps and refreshes, plus a batch scan for the work that pays whoever
 runs it. [docs/ZC_STANDARD_OFFCHAIN.md](./docs/ZC_STANDARD_OFFCHAIN.md) sets the off-chain rules
@@ -22,7 +22,7 @@ maturity grid, batching and defaults.
 | `P2P/` | `Order`, `PricedOrder`, `LendOffer`, `SaleOrder`, `PricedAsk`, `LotAuction`: borrowing, lending and trading |
 | `lender-scripts/` | `FractionalMint`, `FractionalVault`, `DutchAuctionMint`, `DutchAuctionVault` (Selective or Dutch): shares |
 | `wrappers/` | `WrapMint`, `WrapVault`: custody for capability tokens such as a LithosDex position's owner NFT |
-| `liquidations/` | `AuctionLiquidation`, `ERG_SigUSD_Liquidation`: when a bond may be liquidated, and how its collateral is shared |
+| `liquidations/` | `AuctionLiquidation`, `ERG_SigUSD_Liquidation`, `VaultSale`: when a bond may be liquidated, and how its collateral is sold |
 | `policies/` | `ERG_SigUSD_CollateralPolicy`, two-point yield and window-curve pricing, and collateral guards: risk and price policies |
 
 How it works, in brief:
@@ -49,9 +49,9 @@ A series is a shared fund that lends at one maturity at a time, and can renew. L
 the pool fills standard orders and buys bonds from asks, and holders share what comes back.
 [The guide](./docs/ZC_SERIES_POOLS.md) covers the `ZC_Series_*` contracts, prices, commands and limits, and
 [the reference](./docs/ZC_SERIES_POOLS_REFERENCE.md) lists every pinned tree. The CLI operates them, and
-[a live test](#series-pool-live-test) walks through them. An ERG series has run live, before the
-series contracts last changed. On the current ones, ERG pools have been opened and closed live, without a loan.
-SigUSD series are tested offline only.
+[a live test](#series-pool-live-test) walks through them. On the current contracts, ERG series ran live
+on 31 December 2026, from mint to close, with loans that were repaid and one that defaulted. Renewal and SigUSD series are
+tested offline only.
 
 Each series has its own rate curve, set by `create-series --rates`. A loan pays the average of the curve over the part
 of the pool it uses, so `4:10:50` earns about 7% with 80% lent, not 10%. See

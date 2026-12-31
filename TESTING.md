@@ -228,9 +228,8 @@ sbt "testOnly org.lithosprotocol.sigmafi.specs.bonds.ZcStandard* org.lithosproto
 sbt test
 ```
 
-These are offline interpreter checks, not proof of live-node admission or a deployment. Existing
-live-test flows remain available, but this session does not broadcast transactions or claim the
-new priced paths have passed a live run.
+These are offline interpreter checks, not proof of live-node admission or a deployment. The
+[live tests](./README.MD#live-test) run the same paths on mainnet.
 
 Initial pricing validation on 2026-11-14: all 461 tests across 23 suites passed, and CLI help ran successfully.
 

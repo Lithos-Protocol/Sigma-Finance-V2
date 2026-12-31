@@ -5,9 +5,9 @@ ZC Standard orders (or buys live bonds from asks), and holders share what comes 
 transferable.
 
 These are the production candidates for Product 1 of [the specification](SIGMAFI-ZC-SERIES-POOLS-SPEC.MD). ERG series
-ran from mint to close on mainnet on 23 and 25 December 2026, before the contracts last changed. On the current ones, pools have been
-opened, redeemed and closed early there, but none has made a loan. Renewal and SigUSD series are tested
-offline only. An outside review is under way, and the pins are not final. Every tree and hash is in
+ran from mint to close on mainnet on 23 and 25 December 2026. On the current contracts they did so again on 31 December, with resting deposits,
+loans that were repaid, and a default that was sold, pulled and swept. Renewal and SigUSD series are tested
+offline only. Outside reviews are done, and the pins are frozen once the live tests have passed on them. Every tree and hash is in
 [the reference](ZC_SERIES_POOLS_REFERENCE.md); test coverage is in [TESTING.md](../TESTING.md#series-pools).
 
 ## Contracts

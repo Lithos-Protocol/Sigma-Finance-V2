@@ -614,7 +614,7 @@ class StandardApp(ctx: BlockchainContext, node: NodeApi, settings: AppSettings, 
     if (!needsBuyer(b.market, b.repayment, b.collateralErg, b.collateral)) Seq.empty
     else Seq(s"if unpaid: ${owedText(b.repayment, b.market)} from the sale of the collateral, or what it raised and the collateral that is left")
 
-  /** What each side of a loan in a market without an oracle must know (update plan, 3.4). Empty in the others. */
+  /** What each side of a loan in a market without an oracle must know (docs/ZC_STANDARD_OFFCHAIN.md). Empty in the others. */
   private[standard] def noOracleNotes(m: Market, borrowing: Boolean): Seq[String] =
     if (m.hasOracle) Seq.empty
     else if (borrowing) Seq(

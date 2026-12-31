@@ -8,7 +8,7 @@ and shares at a fixed price or a moving yield, a lot auction for selling collate
 a lend offer that buys on a yield curve, window orders whose lender picks the maturity, custody wraps
 for capability tokens, and a paid refresh that keeps long-held boxes ahead of storage rent.
 
-Status: the set is **not released**. An outside review is under way, so its pins may still change. Test loans have run on mainnet
+Status: the set is **not released**. Outside reviews are done, and its pins are frozen once the live tests have passed on them. Test loans have run on mainnet
 (see "Limits and assumptions"). Every contract has offline specs (see [TESTING.md](./TESTING.md)),
 and its compiled trees are pinned in [docs/ZC_STANDARD_REFERENCE.md](./docs/ZC_STANDARD_REFERENCE.md).
 The CLI builds every contract from those pinned trees: the bond lifecycle (orders, fills, repayment
@@ -37,8 +37,9 @@ All paths are under `contracts/bonds/`. Names drop the `ZC_Standard_` prefix.
 | `lender-scripts/` | `FractionalMint`, `FractionalVault` | Turn one bond unit into N fungible shares, paid in kind |
 | `lender-scripts/` | `DutchAuctionMint`, `DutchAuctionVault` | The same, with a Selective or Dutch auction of liquidated collateral; the only shares lend offers buy |
 | `wrappers/` | `WrapMint`, `WrapVault` | Custody for a capability token (a LithosDex position's owner NFT): released only by burning its receipt |
-| `liquidations/` | `AuctionLiquidation` | Liquidation rule: from maturity, sell the collateral, pay the lender the debt and the borrower the rest |
-| `liquidations/` | `ERG_SigUSD_Liquidation` | Liquidation rule: below an oracle collateral ratio, split the collateral at the oracle price; from maturity, the same auction |
+| `liquidations/` | `AuctionLiquidation` | Liquidation rule: from maturity, put the collateral on sale, for the lender up to the debt and for the borrower beyond it |
+| `liquidations/` | `ERG_SigUSD_Liquidation` | Liquidation rule: the same sale, from maturity or earlier below an oracle collateral ratio. The oracle decides only when |
+| `liquidations/` | `VaultSale` | The sale both rules start: the lender's vault sells the collateral in parts, at a falling price, until 110% of the repayment is raised |
 | `policies/` | `ERG_SigUSD_CollateralPolicy` | The lend offer's risk rule |
 | `series/` | `ZC_Series_UnitClaim` | The lend offer's rule for units of a series pool ([the pools' guide](docs/ZC_SERIES_POOLS.md)) |
 | `policies/` | `YieldAsk_Pricing` | A priced ask's two-point simple block-yield rule |
@@ -822,9 +823,10 @@ A token with few or no decimals rounds coarsely. The debt after a default is rou
   if someone sends it within two years of its opening; a box at its floor is renewed for nothing.
 - A capability token put raw into an order, bond or ask lends its authority to whoever spends that box;
   wrap it first. Clients cannot yet tell a LithosDex owner NFT from any other token by themselves.
-- **Live runs.** The LIT market passed its live test on 27 December 2026 on the current contracts: orders, resale, Selective
-  and Dutch shares, and a default that was sold, split or left unsold. ERG orders, priced orders and bonds ran
-  inside a series on 25 December. The full ERG test, `sbt livetest`, last ran in November 2026 on earlier contracts and is to be repeated. It covers
+- **Live runs.** On the current contracts, ERG orders, bonds and vaults ran inside series on 31 December 2026: loans filled and repaid,
+  and a default whose collateral was bought in part, with the rest returned to the borrower. The LIT market passed its live test on 27 December,
+  before the rules for unpaid loans changed: orders, resale, Selective and Dutch shares, and defaults that were sold, split or left unsold.
+  The full ERG test, `sbt livetest`, last ran in November 2026. Both are to be repeated. The ERG test covers
   lend offers, priced asks, lots, wraps, extinguishing and an early oracle liquidation. A paid refresh needs a two-year-old box, so it is
   checked offline only.
 

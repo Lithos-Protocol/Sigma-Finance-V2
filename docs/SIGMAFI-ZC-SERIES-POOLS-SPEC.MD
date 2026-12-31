@@ -1,6 +1,6 @@
 # SigmaFi V2 (ZC Standard) — Fixed-Maturity Bond Series Pools Specification
 
-**Revision 16 · 30 December 2026 · What has run live on the current contracts, and what the Lithos Client built (§8.14)**
+**Revision 17 · 31 December 2026 · What has run live on the current contracts (§8.14)**
 
 **Build accrual Series first.** A pool is a closed fund with one maturity.
 Everyone who enters after the first loan pays the same price, in which each
@@ -16,9 +16,9 @@ the discounted model.
 support and a live test plan. §8.7 describes them and records where they
 differ from the design in §4 and §6. Each series also chooses its pricing and
 settlement rules at the mint (§8.8). All are signed offline in both markets.
-ERG series ran from mint to close on mainnet on 23 and 25 December 2026. Eight of
-the scripts they used changed on 27 December, and no pool has lent on the current ones
-(§8.14). Audits so far are internal. An outside review is under way.
+ERG series ran from mint to close on mainnet on 23 and 25 December 2026, and on the
+current contracts on 31 December, with a default among the loans (§8.14). Internal audits
+and outside reviews are done.
 
 The `series-pools` branch of `Sigma-Finance-V2` starts at `master` `17b7079`.
 The two committed `EXP_*` families are engineering baselines and neither is
@@ -30,7 +30,7 @@ Repository links resolve from the `docs` directory of that branch.
 | Fundraising with cash-only reopening | Implemented in `d0e7385` | [Guide](SERIES_POOLS.md) · [Pins](SERIES_POOLS_REFERENCE.md) |
 | Continuous deposits | Implemented in `adee7e8` | [Guide](CONTINUOUS_SERIES_POOLS.md) · [Pins](CONTINUOUS_SERIES_POOLS_REFERENCE.md) |
 | ZC Standard | Existing contracts, expressions and `zcs1` conventions retained | [Standard](../SigmaBonds.MD) · [Compiled reference](ZC_STANDARD_REFERENCE.md) |
-| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD. ERG ran live before the last contract change (§8.14) | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
+| Product 1 · Contracts, client and live test plan | Implemented as `ZC_Series_*`, signed offline in ERG and SigUSD. ERG has run live (§8.14) | [Guide](ZC_SERIES_POOLS.md) · [Pins](ZC_SERIES_POOLS_REFERENCE.md) · §8.7 |
 | Protected Lithos order | Contract implemented and signed. Only a Lithos miner's block can fill it | §6.7–6.10, §8.7, §8.11 |
 | Client batching and auction routing | Built in Lithos Client 1.1.2, not released. §6 is the earlier proposal | §8.14, §6.1–6.6 |
 | Product 2 · Series with integrated liquidity | Later proposal, enforceable ceiling plus a separately funded market | §4.5–4.7, §7, §8.4–8.5 |
@@ -1662,7 +1662,7 @@ The test uses stand-in scripts and tokens for the beacon, config and Holding.
 
 **What Lithos adds.** The portfolio proof itself does not depend on Lithos.
 Another builder could make the same chain under a contract of its own. The
-order asks for a Lithos producer all the same (Kirat, 27 December 2026, §8.11).
+order asks for a Lithos producer all the same (decided on 27 December 2026, §8.11).
 A producer chooses the block's contents, can place sweeps, checks and fill in
 the right order, and knows the previous root. The fill needs that block's own
 previous root, so it cannot be prepared earlier.
@@ -2602,11 +2602,11 @@ excess under one box minimum stays with the series. Since 24 December
 is the default settlement rule that enforces it, so a series on another rule
 promises only what that rule does (§8.8).
 
-**Values chosen during implementation.** Kirat confirmed the cutoff and auction
-limits on 23 December 2026. The rest are open to change. `K` is at least 30 blocks, the shortest
+**Values chosen during implementation.** The cutoff and auction
+limits were confirmed on 23 December 2026. The rest are open to change. `K` is at least 30 blocks, the shortest
 loan and a quarter of the series' life before `M`. The auction's expiry and
 its fallback are each at most 21,600 blocks (2,160 together since 27 December 2026, §8.9). The three fees are 0.002 to 1 ERG
-each, the liquidation reserve is 0.005 to 1 ERG (Kirat, 24 December 2026), and the liquidation charge is at most 50%. Client defaults are an 80%
+each, the liquidation reserve is 0.005 to 1 ERG (since 24 December 2026), and the liquidation charge is at most 50%. Client defaults are an 80%
 kink, a 95% cap, a cutoff halfway to `M`, a 5% liquidation charge, a 1 ERG
 target with a 2% refill premium, and an
 auction that falls over 720 blocks, holds to 2,160 and then falls to nothing
@@ -2700,7 +2700,7 @@ every place that relies on another input's script. Four things changed:
 - **Reserve of a bought bond.** It must now be at least the series' own term, as lend offers already require.
   Before, a borrower could sell a series a bond with no reserve, which nobody is paid to liquidate.
   The mint requires that term to be at least 0.005 ERG, so a series cannot set it to nothing.
-  Kirat decided both on 24 December 2026.
+  Both were decided on 24 December 2026.
 
 The slot, intent, protected order, default settlement rule and secondary purchase changed, and with them the
 guard and the mint. The other five operations kept their trees.
@@ -2866,7 +2866,7 @@ pool's. Loans whose totals are equal can still be exchanged. That gap is accepte
 
 ### 8.11 The protected order is Lithos only
 
-**Decided by Kirat on 27 December 2026.** The order used to carry a mode: any block, or a Lithos producer's block only. It now always asks for the
+**Decided on 27 December 2026.** The order used to carry a mode: any block, or a Lithos producer's block only. It now always asks for the
 producer. Centralized pools and other block builders can write orders of their own: a pool takes any direct deposit, so theirs need nothing from ours.
 
 | Item | Now |
@@ -2904,10 +2904,10 @@ the worst terms, with every loan repaid.
 
 ### 8.13 Queued deposits and the auction's opening
 
-**Agreed with Kirat on 29 December 2026.** No contract changes. SigmaFi.app, the CLI and the Lithos Client have the deposit rules. The site and the
+**Agreed on 29 December 2026.** No contract changes. SigmaFi.app, the CLI and the Lithos Client have the deposit rules. The site and the
 CLI open auctions at 105% by default. The Lithos Client creates no pools.
 
-**Names.** Units are named `ZC Pool Series #3FA2C1` (Kirat, 30 December 2026, with a colon for a day before), after the start of the slot token's id. The unit's own id cannot be used:
+**Names.** Units are named `ZC Pool Series #3FA2C1` (since 30 December 2026, with a colon for a day before), after the start of the slot token's id. The unit's own id cannot be used:
 it is the hash of the mint request, whose R9 holds the name. [Names](ZC_STANDARD_OFFCHAIN.md#names) has the rule.
 
 **Queued deposits.** An unswept loss still counts in full (§4.8), and any batcher may fill a `PoolIntent`. One who holds units can fill deposits
@@ -2930,16 +2930,17 @@ watched the bond's auction, the first buyer of a lot worth more keeps the differ
 
 ### 8.14 What has run live, and what the client built
 
-**State on 30 December 2026,** read from a mainnet node at height 1,949,295. No contract has changed since 27 December.
+**State on 31 December 2026,** read from a mainnet node at height 1,950,304 and its mempool. The contracts last changed that day, so only what ran since counts here.
 
 | On the current contracts | State |
 |---|---|
-| Opening a pool | 12 ERG pools, 4 of them opened by a test build of Lithos Client 1.1.2 |
-| Direct deposit | One |
-| Redemption after maturity | Two direct, and one resting one filled by the client |
-| Closing early | 10 pools, by the holder of every unit |
-| Lending, sweeping, defaults, auctions, the settlement rules | **Not yet.** Last run on 25 December, on scripts that have since changed |
-| Resting deposits | Not yet. Last run on 25 December |
+| Opening a pool | Two ERG pools, both opened by a test build of Lithos Client 1.1.2 |
+| Resting deposits | Two, filled by the client |
+| Lending | Three loans, each to an ERG order, sent by the client |
+| Repayment and sweep | Two loans |
+| A default | One. The client started the sale, a purchase of part of the collateral ended it, the borrower got the rest back, and the client pulled and swept the loan |
+| Closing | Both pools, by the holder of every unit |
+| Direct deposits, resting redemptions, bonds bought from an ask, a series' own auction | Not yet. Each ran in December on earlier versions |
 | Renewal, refills, units sold to a lend offer | Never run, on any version |
 | Anything in SigUSD | Never run, on any version |
 
@@ -2959,7 +2960,7 @@ differs from §6:
 
 ### 8.15 New rules for unpaid loans
 
-**Built on 30 December 2026, offline only.** They replace what §8.7, §8.8, §8.12 and §8.13 say about liquidation, auctions, the borrower's surplus and the auction's terms. The reasons are in the update plan, section 17.
+**Built on 30 December 2026.** They replace what §8.7, §8.8, §8.12 and §8.13 say about liquidation, auctions, the borrower's surplus and the auction's terms. The reason is in [SigmaBonds.MD](../SigmaBonds.MD#new-rules-for-unpaid-loans-2026-12-30).
 
 - **The loan's own sale comes first,** the same for every lender: the bond's vault sells the collateral in parts until 110% of the repayment is raised, and the borrower gets the rest.
 - **A pool sells only what nobody bought at 110%,** and keeps all of it. The default settlement rule returns nothing to the borrower. The interface still allows a rule that does.
@@ -2970,4 +2971,4 @@ differs from §6:
 - **The longest a default can hold a pool's money** is 332 blocks, 11.1 hours, if someone sends each step.
 - **Term 24,** the liquidation charge, no longer decides what a pool keeps. It is part of the least collateral a loan must have.
 
-The CLI's limits and defaults for new pools follow. Its commands for liquidations and lots do not yet.
+The CLI, SigmaFi.app and the Lithos Client follow these rules.
